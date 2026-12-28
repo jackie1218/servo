@@ -148,6 +148,8 @@ pub(crate) struct WebViewInner {
     back_forward_list_index: usize,
     /// The current opened context menu.
     open_context_menu: Cell<Option<EmbedderControlId>>,
+    /// Whether this WebView belongs to a private (incognito) browsing session.
+    is_private: bool,
 }
 
 impl Drop for WebViewInner {
@@ -168,6 +170,7 @@ impl WebView {
             .register_rendering_context(builder.rendering_context.clone());
 
         let id = WebViewId::new(painter_id);
+        let is_private = builder.is_private;
         let webview = Self(Rc::new(RefCell::new(WebViewInner {
             id,
             servo: servo.clone(),
@@ -200,6 +203,7 @@ impl WebView {
             back_forward_list_index: 0,
             user_content_manager: builder.user_content_manager.clone(),
             open_context_menu: Default::default(),
+            is_private,
         })));
 
         let viewport_details = webview.viewport_details();
@@ -224,6 +228,7 @@ impl WebView {
             webview_id: webview.id(),
             viewport_details,
             user_content_manager_id,
+            is_private,
         };
 
         // There are two possibilities here. Either the WebView is a new toplevel
@@ -1180,6 +1185,10 @@ impl WebViewTrait for ServoRendererWebView {
             webview.note_accessibility_viewport_changed();
         }
     }
+    /// Returns whether this [`WebView`] belongs to a private (incognito) browsing session.
+    pub fn is_private(&self) -> bool {
+        self.inner().is_private
+    }
 }
 
 /// Builder for creating a [`WebView`].
@@ -1195,6 +1204,7 @@ pub struct WebViewBuilder {
     #[cfg(feature = "gamepad")]
     gamepad_delegate: Option<Rc<dyn GamepadDelegate>>,
     geolocation_delegate: Option<Rc<dyn GeolocationDelegate>>,
+    is_private: bool,
 }
 
 impl WebViewBuilder {
@@ -1215,6 +1225,7 @@ impl WebViewBuilder {
             #[cfg(feature = "gamepad")]
             gamepad_delegate: None,
             geolocation_delegate: None,
+            is_private: false,
         }
     }
 
@@ -1226,6 +1237,13 @@ impl WebViewBuilder {
         let mut builder = Self::new(servo, rendering_context);
         builder.create_new_webview_responder = Some(responder);
         builder
+    }
+
+    /// Set whether the [`WebView`] being created uses private (incognito) browsing storage
+    /// and networking isolated from standard browsing sessions.
+    pub fn private(mut self, is_private: bool) -> Self {
+        self.is_private = is_private;
+        self
     }
 
     /// Set the [`WebViewDelegate`] that will receive notifications about the events

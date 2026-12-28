@@ -252,6 +252,27 @@ impl SiteDataManager {
         }
     }
 
+    /// Clears all cookies and web storage from the private (incognito) browsing session.
+    pub fn clear_private_data(&self) {
+        self.private_resource_threads.clear_cookies();
+        for storage_type in [WebStorageType::Local, WebStorageType::Session] {
+            let origins = self.private_storage_threads.webstorage_origins(storage_type);
+            let domains: Vec<String> = origins
+                .into_iter()
+                .filter_map(|origin| {
+                    ServoUrl::parse(&origin.name)
+                        .ok()
+                        .and_then(|url| registered_domain_name(&url).map(ToString::to_string))
+                })
+                .collect();
+            if !domains.is_empty() {
+                let domain_refs: Vec<&str> = domains.iter().map(String::as_str).collect();
+                self.private_storage_threads
+                    .clear_webstorage_for_sites(storage_type, &domain_refs);
+            }
+        }
+    }
+
     /// Delete all session cookies (cookies that have no expiry or max-age).
     ///
     /// Session cookies from both the public and private browsing session cookies are removed.
