@@ -262,7 +262,7 @@ impl SiteDataManager {
                 .filter_map(|origin| {
                     ServoUrl::parse(&origin.name)
                         .ok()
-                        .and_then(|url| registered_domain_name(&url).map(ToString::to_string))
+                        .and_then(|url| registered_domain_name(&url).map(|host| host.to_string()))
                 })
                 .collect();
             if !domains.is_empty() {
