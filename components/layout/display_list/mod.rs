@@ -1962,8 +1962,17 @@ impl<'a> BuilderForBoxFragment<'a> {
                 ResolvedImage::Image { image, size, url } => {
                     // FIXME: https://drafts.csswg.org/css-images-4/#the-image-resolution
                     let dppx = 1.0;
-                    let intrinsic =
-                        NaturalSizes::from_width_and_height(size.width / dppx, size.height / dppx);
+                    let intrinsic = match &image {
+                        net_traits::image_cache::Image::Vector(vector_image) => {
+                            NaturalSizes::from_vector_image(vector_image)
+                        },
+                        net_traits::image_cache::Image::Raster(_) => {
+                            NaturalSizes::from_width_and_height(
+                                size.width / dppx,
+                                size.height / dppx,
+                            )
+                        },
+                    };
                     let layer =
                         background::layout_layer(self, painter, builder, state, index, intrinsic);
 

@@ -265,9 +265,11 @@ pub(crate) enum ElementCreator {
     ScriptCreated,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum CustomElementCreationMode {
     Synchronous,
     Asynchronous,
+    Fragment,
 }
 
 impl ElementCreator {
@@ -1926,6 +1928,9 @@ impl Element {
         registry: Option<&CustomElementRegistry>,
         no_gc: &NoGC,
     ) {
+        if registry.is_none() && self.rare_data().is_none() {
+            return;
+        }
         self.ensure_rare_data(no_gc).custom_element_registry = registry.map(Dom::from_ref);
     }
 
@@ -2477,6 +2482,109 @@ impl Element {
         };
         let value = self.parse_attribute(&qname.ns, &qname.local, value);
         self.push_new_attribute(cx, qname.local, value, name, qname.ns, qname.prefix);
+    }
+
+    /// Fast attribute setter for a freshly-created, detached parser element (never yet inserted
+    /// into a tree or exposed to script). Skips `will_mutate_attr`, `MutationObserver` checks,
+    /// redundant duplicate scans when the tokenizer saw no duplicates, and avoids cloning
+    /// `AttrValue` / invoking `parse_plain_attribute` or `attribute_mutated` for non-custom HTML
+    /// attributes (`class`, `data-*`, and irrelevant-namespace attributes) that have no
+    /// `attribute_mutated` side effects.
+    pub(crate) fn set_attribute_from_parser_fresh(
+        &self,
+        cx: &mut JSContext,
+        qname: QualName,
+        value: DOMString,
+        check_duplicate: bool,
+    ) {
+        if check_duplicate &&
+            self.attrs
+                .borrow()
+                .iter()
+                .any(|a| *a.local_name() == qname.local && *a.namespace() == qname.ns)
+        {
+            return;
+        }
+
+        let name = match qname.prefix {
+            None => qname.local.clone(),
+            Some(ref prefix) => {
+                let name = format!("{}:{}", &**prefix, &*qname.local);
+                LocalName::from(name)
+            },
+        };
+        let is_custom = self.is_custom();
+
+        // Fast path for non-custom HTML `data-*` and `class` attributes: skip `vtable_for`
+        // `parse_plain_attribute` + `attribute_mutated` dispatch and `AttrValue` cloning.
+        if !is_custom && self.namespace == ns!(html) && qname.ns == ns!() {
+            if qname.local == local_name!("class") {
+                let parsed = parse_tokenlist_attribute_fast(value);
+                self.attrs.push_raw(ContentAttributeData {
+                    identifier: AttrName::new(qname.local, name, qname.ns, qname.prefix),
+                    value: parsed,
+                });
+                return;
+            }
+            if qname.local.starts_with("data-") {
+                self.attrs.push_raw(ContentAttributeData {
+                    identifier: AttrName::new(qname.local, name, qname.ns, qname.prefix),
+                    value: AttrValue::String(value.into()),
+                });
+                return;
+            }
+        }
+
+        let value = self.parse_attribute(&qname.ns, &qname.local, value);
+        let skip_mutated_hook = !is_custom && !is_relevant_attribute(&qname.ns, &qname.local);
+
+        let data = ContentAttributeData {
+            identifier: AttrName::new(qname.local, name, qname.ns, qname.prefix),
+            value,
+        };
+        if skip_mutated_hook {
+            self.attrs.push_raw(data);
+            return;
+        }
+
+        let attr_ref = AttrRef::Raw(&data);
+        self.attrs.push_raw(ContentAttributeData {
+            identifier: data.identifier.clone(),
+            value: data.value.clone(),
+        });
+        if is_custom {
+            let reaction = CallbackReaction::AttributeChanged(
+                attr_ref.local_name().clone(),
+                None,
+                Some(&*attr_ref.value()),
+                attr_ref.namespace().clone(),
+            );
+            ScriptThread::enqueue_callback_reaction(cx, self, reaction, None);
+        }
+        if is_relevant_attribute(attr_ref.namespace(), attr_ref.local_name()) {
+            vtable_for(self.upcast()).attribute_mutated(
+                cx,
+                attr_ref,
+                AttributeMutation::Set(None),
+            );
+        }
+    }
+
+    /// Zero-`String`-allocation setter for a freshly-created, detached non-custom HTML element's
+    /// `class` attribute parsed directly from a borrowed `&str` slice.
+    #[inline]
+    pub(crate) fn set_class_attribute_from_parser_fresh_str(&self, value: &str) {
+        debug_assert!(!self.is_custom() && self.namespace == ns!(html));
+        let parsed = parse_tokenlist_str_fast(value);
+        self.attrs.push_raw(ContentAttributeData {
+            identifier: AttrName::Unqualified(local_name!("class")),
+            value: parsed,
+        });
+    }
+
+    #[inline]
+    pub(crate) fn has_id_attribute(&self) -> bool {
+        self.id_attribute.borrow().is_some()
     }
 
     pub(crate) fn set_attribute(&self, cx: &mut JSContext, name: &LocalName, value: AttrValue) {
@@ -4222,6 +4330,33 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 3: Let fragment be the result of invoking the fragment parsing algorithm steps
         // with context and compliantString.
+        // Fast path for the common `innerHTML` case (no sanitizer, no run_scripts): parse
+        // directly into a detached root whose nodes already belong to `target`'s owner document,
+        // and splice them straight into `target` without an intermediate `DocumentFragment`.
+        let sanitizer = Sanitizer::get_sanitizer_instance_from_options(
+            cx,
+            &self.owner_window(),
+            &compliant_options,
+            false,
+        )?;
+        if sanitizer.is_none() && !compliant_options.run_scripts() {
+            if compliant_string.is_empty() {
+                Node::replace_all(cx, None, &target);
+                return Ok(());
+            }
+            if ServoParser::try_replace_all_html_fragment_fast(
+                cx,
+                self,
+                &compliant_string,
+                &target,
+            ) {
+                return Ok(());
+            }
+            let root = ServoParser::parse_html_fragment_root(cx, self, compliant_string, false);
+            Node::replace_all_from_detached_container(cx, &root, &target);
+            return Ok(());
+        }
+
         let frag = self.parse_fragment(compliant_string, &compliant_options, cx)?;
 
         // Step 5: Replace all with fragment within context.
@@ -5638,7 +5773,9 @@ impl VirtualMethods for Element {
             return;
         }
 
-        self.fullscreen_removing_steps(cx);
+        if self.fullscreen_flag() {
+            self.fullscreen_removing_steps_for_self(cx);
+        }
 
         self.unregister_current_id_and_name_attribute(cx);
 
@@ -6060,10 +6197,43 @@ impl Element {
         self.set_state(no_gc, ElementState::URLTARGET, value)
     }
 
+    /// Per-element fullscreen removing steps called from `Element::unbind_from_tree` only
+    /// when `self.fullscreen_flag()` is set. Since `complete_remove_subtree` invokes
+    /// `unbind_from_tree` on every shadow-including element in shadow-including tree order,
+    /// checking `self.fullscreen_flag()` directly avoids an O(N^2) subtree traversal on removal.
+    pub(crate) fn fullscreen_removing_steps_for_self(&self, cx: &mut JSContext) {
+        let document = self.owner_document();
+        let Some(overlay_handler) = document.maybe_overlay_handler() else {
+            return;
+        };
+
+        // Step 3.1. If node is document’s fullscreen element, exit fullscreen document.
+        if overlay_handler.fullscreen_element().as_deref() == Some(self) {
+            let _ = overlay_handler.exit_fullscreen(cx);
+        }
+        // Step 3.2. Otherwise, unfullscreen node.
+        else {
+            overlay_handler.unfullscreen_an_element(cx.no_gc(), self);
+        }
+
+        // Step 3.3. If document’s top layer contains node, remove from the top layer
+        // immediately given node.
+        if overlay_handler.top_layer_contains(self) {
+            overlay_handler.remove_an_element_from_the_top_layer_immediately(self, cx.no_gc());
+        }
+    }
+
     /// <https://fullscreen.spec.whatwg.org/#removing-steps>
+    #[allow(dead_code)]
     pub(crate) fn fullscreen_removing_steps(&self, cx: &mut JSContext) {
         // Step 1. Let document be removedNode’s node document.
         let document = self.owner_document();
+        let Some(overlay_handler) = document.maybe_overlay_handler() else {
+            return;
+        };
+        if overlay_handler.fullscreen_element().is_none() {
+            return;
+        }
 
         // Step 2. Let nodes be removedNode’s shadow-including inclusive descendants that have
         // their fullscreen flag set, in shadow-including tree order.
@@ -6076,24 +6246,7 @@ impl Element {
 
         // Step 3. For each node in nodes:
         for node in nodes.iter() {
-            // Step 3.1. If node is document’s fullscreen element, exit fullscreen document.
-            if document.overlay_handler().fullscreen_element().as_deref() == Some(node) {
-                let _ = document.overlay_handler().exit_fullscreen(cx);
-            }
-            // Step 3.2. Otherwise, unfullscreen node.
-            else {
-                document
-                    .overlay_handler()
-                    .unfullscreen_an_element(cx.no_gc(), node);
-            }
-
-            // Step 3.3. If document’s top layer contains node, remove from the top layer
-            // immediately given node.
-            if document.overlay_handler().top_layer_contains(node) {
-                document
-                    .overlay_handler()
-                    .remove_an_element_from_the_top_layer_immediately(node, cx.no_gc());
-            }
+            node.fullscreen_removing_steps_for_self(cx);
         }
     }
 
@@ -6243,6 +6396,13 @@ impl Element {
     /// 2. It is not the descendant of of that fieldset's first [`HTMLLegendElement`] child.
     pub(crate) fn is_disabled_by_ancestor_fieldset(&self, no_gc: &NoGC) -> bool {
         let node = self.upcast::<Node>();
+        if node.is_in_a_document_tree() &&
+            node.owner_document_unrooted(no_gc)
+                .disabled_fieldset_count() ==
+                0
+        {
+            return false;
+        }
         let mut previous_ancestor = UnrootedDom::from_ref(node, no_gc);
         for ancestor in previous_ancestor.ancestors_unrooted(no_gc) {
             let child = std::mem::replace(&mut previous_ancestor, ancestor.clone());
@@ -6395,15 +6555,78 @@ thread_local! {
 }
 
 /// The maximum number of selector lists in [`SELECTOR_CACHE`].
-const SELECTOR_CACHE_CAPACITY: usize = 128;
+const SELECTOR_CACHE_CAPACITY: usize = 1024;
+
+/// Maximum number of cached single-token class attribute atoms in [`CLASS_ATOM_CACHE`].
+const CLASS_ATOM_CACHE_CAPACITY: usize = 256;
 
 thread_local! {
+    /// Thread-local cache of single-token class attribute values to their interned [`Atom`],
+    /// avoiding repeated global `string_cache` lookups and `Vec` reallocation for common
+    /// class names during HTML parsing.
+    static CLASS_ATOM_CACHE: RefCell<LruCache<String, Atom, FxBuildHasher>> =
+        RefCell::new(LruCache::with_hasher(CLASS_ATOM_CACHE_CAPACITY, FxBuildHasher));
+
     /// The selector lists parsed by [`parse_a_selector`], keyed by their source text.
     ///
     /// Parsing selectors only depends on their text, so the selector lists are shared
     /// by every document of the script thread.
     static SELECTOR_CACHE: RefCell<LruCache<String, SelectorList<SelectorImpl>, FxBuildHasher>> =
         RefCell::new(LruCache::with_hasher(SELECTOR_CACHE_CAPACITY, FxBuildHasher));
+}
+
+#[inline]
+pub(crate) fn parse_tokenlist_str_fast(tokens: &str) -> AttrValue {
+    if tokens.is_empty() {
+        return AttrValue::TokenList(String::new().into(), Vec::new());
+    }
+    if !tokens
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r'))
+    {
+        let atom = CLASS_ATOM_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(atom) = cache.get(tokens) {
+                return atom.clone();
+            }
+            let atom = Atom::from(tokens);
+            cache.insert(tokens.to_owned(), atom.clone());
+            atom
+        });
+        let mut atoms = Vec::with_capacity(1);
+        atoms.push(atom);
+        // Single-token non-whitespace class name serializes identically to `tokens` lazily.
+        return AttrValue::from(atoms);
+    }
+    AttrValue::from_serialized_tokenlist(tokens.to_owned())
+}
+
+#[inline]
+fn parse_tokenlist_attribute_fast(value: DOMString) -> AttrValue {
+    let tokens = String::from(value);
+    if tokens.is_empty() {
+        return AttrValue::TokenList(tokens.into(), Vec::new());
+    }
+    if !tokens
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r'))
+    {
+        let atom = CLASS_ATOM_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(atom) = cache.get(tokens.as_str()) {
+                return atom.clone();
+            }
+            let atom = Atom::from(tokens.as_str());
+            cache.insert(tokens.clone(), atom.clone());
+            atom
+        });
+        let mut atoms = Vec::with_capacity(1);
+        atoms.push(atom);
+        return AttrValue::TokenList(tokens.into(), atoms);
+    }
+    AttrValue::from_serialized_tokenlist(tokens)
 }
 
 /// <https://drafts.csswg.org/selectors-4/#parse-a-selector>, for the DOM APIs that take a

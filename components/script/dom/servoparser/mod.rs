@@ -40,7 +40,7 @@ use profile_traits::time_profile;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::script_runtime::temp_cx;
-use script_traits::DocumentActivity;
+use script_bindings::trace::RootedTraceableBox;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_config::pref;
 use servo_constellation_traits::{TargetSnapshotParams, determine_the_origin};
@@ -60,7 +60,10 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
     ShadowRootMode, SlotAssignmentMode,
 };
-use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::inheritance::{
+    Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId, SVGElementTypeId,
+    SVGGraphicsElementTypeId,
+};
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
@@ -70,9 +73,7 @@ use crate::dom::characterdata::CharacterData;
 use crate::dom::comment::Comment;
 use crate::dom::csp::parse_csp_list_from_metadata;
 use crate::dom::customelementregistry::{CustomElementReactionStack, CustomElementRegistry};
-use crate::dom::document::{
-    AbortReason, Document, HasBrowsingContext, IsHTMLDocument, SetParserReason,
-};
+use crate::dom::document::{AbortReason, Document, SetParserReason};
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
 use crate::dom::domstringlist::DOMStringList;
@@ -84,11 +85,12 @@ use crate::dom::html::document_metadata::processingoptions::{
 };
 use crate::dom::html::htmlformelement::{FormControlElementHelpers, HTMLFormElement};
 use crate::dom::html::htmlimageelement::HTMLImageElement;
+use crate::dom::html::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::vtable_for;
+use crate::dom::node::{Node, NodeTraits};
 use crate::dom::performance::performanceentry::PerformanceEntry;
 use crate::dom::performance::performancenavigationtiming::PerformanceNavigationTiming;
 use crate::dom::processinginstruction::ProcessingInstruction;
@@ -98,13 +100,14 @@ use crate::dom::security::xframeoptions::check_a_navigation_response_adherence_t
 use crate::dom::shadowroot::IsUserAgentWidget;
 use crate::dom::text::Text;
 use crate::dom::types::{HTMLElement, HTMLMediaElement, HTMLOptionElement};
-use crate::event_loop::document_loader::{DocumentLoader, LoadType};
+use crate::event_loop::document_loader::LoadType;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::IntroductionType;
 
 mod async_html;
 pub(crate) mod encoding;
+mod fast_fragment;
 pub(crate) mod html;
 mod prefetch;
 mod xml;
@@ -241,62 +244,49 @@ impl ServoParser {
         }
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#parsing-html-fragments>
-    pub(crate) fn parse_html_fragment<'el>(
+    /// Attempt single-pass zero-copy fast-path HTML fragment parsing and direct replacement
+    /// of `target`'s children. Returns `false` with no side effects if `input` requires the
+    /// full `html5ever` parser.
+    pub(crate) fn try_replace_all_html_fragment_fast(
         cx: &mut JSContext,
-        context: &'el Element,
+        context: &Element,
+        input: &DOMString,
+        target: &Node,
+    ) -> bool {
+        fast_fragment::try_replace_all_html_fragment_fast(cx, context, input, target)
+    }
+
+    /// Parse an HTML fragment directly into a detached synthetic `<html>` root whose nodes
+    /// already belong to `context`'s target owner document (or `<template>`'s contents owner
+    /// document), avoiding allocating a throwaway `Document`, `DocumentLoader`, `ServoParser`,
+    /// or `finish_load` task.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#parsing-html-fragments>
+    pub(crate) fn parse_html_fragment_root(
+        cx: &mut JSContext,
+        context: &Element,
         input: DOMString,
         allow_declarative_shadow_roots: bool,
-    ) -> impl Iterator<Item = DomRoot<Node>> + use<'el> {
+    ) -> DomRoot<Node> {
         let context_node = context.upcast::<Node>();
         let context_document = context_node.owner_doc();
-        let window = context_document.window();
+        let target_document = if let Some(template) = context.downcast::<HTMLTemplateElement>() {
+            template.Content(cx).upcast::<Node>().owner_doc()
+        } else {
+            context_document.clone()
+        };
         let url = context_document.url();
 
-        // Step 1. Let document be a Document node whose type is "html".
-        let loader = DocumentLoader::new_with_threads(
-            context_document.loader().resource_threads().clone(),
-            Some(url.clone()),
-        );
-        let document = Document::new(
-            cx,
-            window,
-            HasBrowsingContext::No,
-            Some(url.clone()),
-            context_document.about_base_url(),
-            context_document.origin().clone(),
-            None,
-            IsHTMLDocument::HTMLDocument,
-            None,
-            None,
-            DocumentActivity::Inactive,
-            loader,
-            None,
-            None,
-            false,
-            allow_declarative_shadow_roots,
-            Some(context_document.insecure_requests_policy()),
-            context_document.has_trustworthy_ancestor_or_current_origin(),
-            context_document.custom_element_reaction_stack(),
-            context_document.creation_sandboxing_flag_set(),
-            context_document.pipeline_id(),
-            context_document.image_cache(),
-        );
-
-        // Step 2. If context's node document is in quirks mode, then set document's mode to "quirks".
-        // Step 3. Otherwise, if context's node document is in limited-quirks mode, then set document's
-        // mode to "limited-quirks".
-        document.set_quirks_mode(context_document.quirks_mode());
-
-        // NOTE: The following steps happened as part of Step 1.
-        // Step 4. If allowDeclarativeShadowRoots is true, then set document's
-        // allow declarative shadow roots to true.
-        // Step 5. Create a new HTML parser, and associate it with document.
-
         // Step 11.
-        let form = context_node
-            .inclusive_ancestors(ShadowIncluding::No)
-            .find(|element| element.is::<HTMLFormElement>());
+        let form = if !context_node.is_in_a_document_tree() ||
+            context_document.form_element_count() > 0
+        {
+            context_node
+                .inclusive_ancestors(ShadowIncluding::No)
+                .find(|element| element.is::<HTMLFormElement>())
+        } else {
+            None
+        };
 
         let fragment_context = FragmentContext {
             context_elem: context_node,
@@ -304,30 +294,47 @@ impl ServoParser {
             context_element_allows_scripting: context_document.scripting_enabled(),
         };
 
-        let parser = ServoParser::new(
-            cx,
-            &document,
-            Tokenizer::Html(self::html::Tokenizer::new(
-                &document,
-                url,
-                Some(fragment_context),
-                ParsingAlgorithm::Fragment,
-            )),
-            ParserKind::Normal,
-            None,
-            None,
-        );
-        parser.parse_complete_string_chunk(
-            cx,
-            String::from(input),
-            SetParserReason::ParsingHtmlFragment,
-        );
+        let tokenizer = RootedTraceableBox::new(self::html::Tokenizer::new_for_fragment(
+            &target_document,
+            url,
+            context_document.quirks_mode(),
+            fragment_context,
+            allow_declarative_shadow_roots,
+        ));
+
+        let input_buffer = BufferQueue::default();
+        if !input.is_empty() {
+            let input_str = input.str();
+            input_buffer.push_back(StrTendril::from(&*input_str));
+        }
+
+        loop {
+            match tokenizer.feed(&input_buffer) {
+                TokenizerResult::Done => break,
+                TokenizerResult::EncodingIndicator(_) => continue,
+                TokenizerResult::Script(script) => {
+                    // In fragment mode html5ever has already marked `<script>` as already-started,
+                    // so `prepare()` is a no-op; we only record the initial script text.
+                    script.set_initial_script_text();
+                },
+            }
+        }
+        tokenizer.end();
 
         // Step 14.
-        let root_element = document.GetDocumentElement().expect("no document element");
-        FragmentParsingResult {
-            inner: root_element.upcast::<Node>().children(),
-        }
+        tokenizer.fragment_root().expect("no fragment root element")
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#parsing-html-fragments>
+    pub(crate) fn parse_html_fragment(
+        cx: &mut JSContext,
+        context: &Element,
+        input: DOMString,
+        allow_declarative_shadow_roots: bool,
+    ) -> impl Iterator<Item = DomRoot<Node>> + use<> {
+        let root_element =
+            Self::parse_html_fragment_root(cx, context, input, allow_declarative_shadow_roots);
+        DetachedFragmentChildren { root: root_element }
     }
 
     pub(crate) fn parse_html_script_input(cx: &mut JSContext, document: &Document, url: ServoUrl) {
@@ -837,31 +844,20 @@ impl ServoParser {
     }
 }
 
-struct FragmentParsingResult<I>
-where
-    I: Iterator<Item = DomRoot<Node>>,
-{
-    inner: I,
+struct DetachedFragmentChildren {
+    root: DomRoot<Node>,
 }
 
-impl<I> Iterator for FragmentParsingResult<I>
-where
-    I: Iterator<Item = DomRoot<Node>>,
-{
+impl Iterator for DetachedFragmentChildren {
     type Item = DomRoot<Node>;
 
-    #[expect(unsafe_code)]
     fn next(&mut self) -> Option<DomRoot<Node>> {
-        let mut cx = unsafe { script_bindings::script_runtime::temp_cx() };
-        let cx = &mut cx;
-
-        let next = self.inner.next()?;
-        next.remove_self(cx);
-        Some(next)
+        self.root.pop_first_detached_child_unchecked()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
+        let len = self.root.children_count() as usize;
+        (len, Some(len))
     }
 }
 
@@ -1772,6 +1768,36 @@ fn insert_an_element_at_the_adjusted_insertion_location(
     }
 }
 
+#[inline]
+fn can_use_detached_fragment_append_fast_path(parent: &Node) -> bool {
+    let Some(parent_elem) = parent.downcast::<Element>() else {
+        return false;
+    };
+    if parent.is_connected() ||
+        parent.is_in_a_document_tree() ||
+        parent.is_in_a_shadow_tree() ||
+        parent_elem.shadow_root().is_some()
+    {
+        return false;
+    }
+    // Exclude element types whose `children_changed` updates internal state while detached
+    // during parsing.
+    !matches!(
+        parent.type_id(),
+        NodeTypeId::Element(ElementTypeId::HTMLElement(
+            HTMLElementTypeId::HTMLDetailsElement |
+                HTMLElementTypeId::HTMLFieldSetElement |
+                HTMLElementTypeId::HTMLMeterElement |
+                HTMLElementTypeId::HTMLOptGroupElement |
+                HTMLElementTypeId::HTMLOptionElement |
+                HTMLElementTypeId::HTMLSelectElement |
+                HTMLElementTypeId::HTMLTextAreaElement
+        )) | NodeTypeId::Element(ElementTypeId::SVGElement(
+            SVGElementTypeId::SVGGraphicsElement(SVGGraphicsElementTypeId::SVGSVGElement)
+        ))
+    )
+}
+
 #[cfg_attr(crown, expect(crown::unrooted_must_root))]
 fn insert(
     cx: &mut JSContext,
@@ -1781,6 +1807,48 @@ fn insert(
     parsing_algorithm: ParsingAlgorithm,
     custom_element_reaction_stack: &CustomElementReactionStack,
 ) {
+    if parsing_algorithm == ParsingAlgorithm::Fragment &&
+        reference_child.is_none() &&
+        can_use_detached_fragment_append_fast_path(parent)
+    {
+        match child {
+            NodeOrText::AppendNode(node) => {
+                let no_gc = cx.no_gc();
+                let is_fresh_child = node.get_parent_node_unrooted(no_gc).is_none() &&
+                    node.get_first_child_unrooted(no_gc).is_none() &&
+                    (node.is::<Element>() || node.is::<Text>() || node.is::<Comment>()) &&
+                    parent.owner_document_unrooted(no_gc) == node.owner_document_unrooted(no_gc);
+                if is_fresh_child {
+                    parent.append_detached_child_unchecked(&node);
+                    return;
+                }
+                insert_an_element_at_the_adjusted_insertion_location(
+                    cx,
+                    node,
+                    parent,
+                    reference_child,
+                    parsing_algorithm,
+                    custom_element_reaction_stack,
+                );
+                return;
+            },
+            NodeOrText::AppendText(t) => {
+                let no_gc = cx.no_gc();
+                if let Some(last) = parent.get_last_child_unrooted(no_gc) &&
+                    let Some(text) = last.downcast::<Text>()
+                {
+                    text.upcast::<CharacterData>()
+                        .append_data_unobserved(no_gc, &t);
+                } else {
+                    let doc = parent.owner_doc();
+                    let text = Text::new(cx, String::from(t).into(), &doc);
+                    parent.append_detached_child_unchecked(text.upcast());
+                }
+                return;
+            },
+        }
+    }
+
     match child {
         NodeOrText::AppendNode(node) => {
             // This encompasses two parts of the specification:
@@ -1827,6 +1895,12 @@ pub(crate) struct Sink {
     parsing_algorithm: ParsingAlgorithm,
     #[conditional_malloc_size_of]
     custom_element_reaction_stack: Rc<CustomElementReactionStack>,
+    /// For direct detached HTML fragment parsing (`ParsingAlgorithm::Fragment`), stores the
+    /// synthetic `<html>` root created by `TreeBuilder::new_for_fragment` instead of appending
+    /// it to `self.document`.
+    fragment_root: MutNullableDom<Node>,
+    /// Explicit override for `allow_declarative_shadow_roots` during fragment parsing.
+    allow_declarative_shadow_roots: Option<bool>,
 }
 
 impl Sink {
@@ -1895,10 +1969,6 @@ impl TreeSink for Sink {
         // TODO: https://github.com/servo/servo/issues/42839
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
-        let attrs = attrs
-            .into_iter()
-            .map(|attr| ElementAttribute::new(attr.name, DOMString::from(String::from(attr.value))))
-            .collect();
         let parsing_algorithm = if flags.template {
             ParsingAlgorithm::Fragment
         } else {
@@ -2006,6 +2076,9 @@ impl TreeSink for Sink {
     }
 
     fn set_quirks_mode(&self, mode: QuirksMode) {
+        if self.parsing_algorithm == ParsingAlgorithm::Fragment {
+            return;
+        }
         let mode = match mode {
             QuirksMode::Quirks => ServoQuirksMode::Quirks,
             QuirksMode::LimitedQuirks => ServoQuirksMode::LimitedQuirks,
@@ -2017,6 +2090,17 @@ impl TreeSink for Sink {
     #[expect(unsafe_code)]
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn append(&self, parent: &Dom<Node>, child: NodeOrText<Dom<Node>>) {
+        if self.parsing_algorithm == ParsingAlgorithm::Fragment &&
+            &**parent == self.document.upcast::<Node>()
+        {
+            if self.fragment_root.get().is_none() &&
+                let NodeOrText::AppendNode(node) = child
+            {
+                self.fragment_root.set(Some(&node));
+            }
+            return;
+        }
+
         // TODO: https://github.com/servo/servo/issues/42839
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
@@ -2052,6 +2136,9 @@ impl TreeSink for Sink {
         public_id: StrTendril,
         system_id: StrTendril,
     ) {
+        if self.parsing_algorithm == ParsingAlgorithm::Fragment {
+            return;
+        }
         // TODO: https://github.com/servo/servo/issues/42839
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
@@ -2142,7 +2229,8 @@ impl TreeSink for Sink {
     }
 
     fn allow_declarative_shadow_roots(&self, intended_parent: &Dom<Node>) -> bool {
-        intended_parent.owner_doc().allow_declarative_shadow_roots()
+        self.allow_declarative_shadow_roots
+            .unwrap_or_else(|| intended_parent.owner_doc().allow_declarative_shadow_roots())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#parsing-main-inhead>
@@ -2182,12 +2270,52 @@ impl TreeSink for Sink {
     }
 }
 
+pub(super) trait ParserAttribute {
+    fn attr_name(&self) -> &QualName;
+    fn attr_value_as_local_name(&self) -> LocalName;
+    fn into_name_and_value(self) -> (QualName, DOMString);
+}
+
+impl ParserAttribute for Attribute {
+    #[inline]
+    fn attr_name(&self) -> &QualName {
+        &self.name
+    }
+
+    #[inline]
+    fn attr_value_as_local_name(&self) -> LocalName {
+        LocalName::from(&*self.value)
+    }
+
+    #[inline]
+    fn into_name_and_value(self) -> (QualName, DOMString) {
+        (self.name, DOMString::from(String::from(self.value)))
+    }
+}
+
+impl ParserAttribute for ElementAttribute {
+    #[inline]
+    fn attr_name(&self) -> &QualName {
+        &self.name
+    }
+
+    #[inline]
+    fn attr_value_as_local_name(&self) -> LocalName {
+        LocalName::from(&self.value)
+    }
+
+    #[inline]
+    fn into_name_and_value(self) -> (QualName, DOMString) {
+        (self.name, self.value)
+    }
+}
+
 /// <https://html.spec.whatwg.org/multipage/#create-an-element-for-the-token>
 #[expect(clippy::too_many_arguments)]
-fn create_element_for_token(
+fn create_element_for_token<A: ParserAttribute>(
     cx: &mut JSContext,
     name: QualName,
-    attrs: Vec<ElementAttribute>,
+    attrs: Vec<A>,
     document: &Document,
     creator: ElementCreator,
     parsing_algorithm: ParsingAlgorithm,
@@ -2213,25 +2341,22 @@ fn create_element_for_token(
     // exists; otherwise null.
     let is = attrs
         .iter()
-        .find(|attr| attr.name.local.eq_str_ignore_ascii_case("is"))
-        .map(|attr| LocalName::from(&attr.value));
+        .find(|attr| attr.attr_name().local.eq_str_ignore_ascii_case("is"))
+        .map(ParserAttribute::attr_value_as_local_name);
 
-    // Step 6. Let registry be the result of looking up a custom element registry given intendedParent.
-    // TODO: Implement registries other than `Document`.
-
-    // Step 7. Let definition be the result of looking up a custom element definition
-    // given registry, namespace, localName, and is.
-    let definition = CustomElementRegistry::lookup_custom_element_definition(
-        document.custom_element_registry().as_deref(),
-        &name.ns,
-        &name.local,
-        is.as_ref(),
-    );
-
-    // Step 8. Let willExecuteScript be true if definition is non-null and the parser was
-    // not created as part of the HTML fragment parsing algorithm; otherwise false.
-    let will_execute_script =
-        definition.is_some() && parsing_algorithm != ParsingAlgorithm::Fragment;
+    // Step 6-8. In HTML fragment parsing, the parsing document has no custom element registry
+    // and never synchronously executes scripts during element creation.
+    let will_execute_script = if parsing_algorithm == ParsingAlgorithm::Fragment {
+        false
+    } else {
+        CustomElementRegistry::lookup_custom_element_definition(
+            document.custom_element_registry().as_deref(),
+            &name.ns,
+            &name.local,
+            is.as_ref(),
+        )
+        .is_some()
+    };
 
     // Step 9. If willExecuteScript is true:
     if will_execute_script {
@@ -2249,7 +2374,9 @@ fn create_element_for_token(
 
     // Step 10. Let element be the result of creating an element given document,
     // localName, namespace, null, is, willExecuteScript, and registry.
-    let creation_mode = if will_execute_script {
+    let creation_mode = if parsing_algorithm == ParsingAlgorithm::Fragment {
+        CustomElementCreationMode::Fragment
+    } else if will_execute_script {
         CustomElementCreationMode::Synchronous
     } else {
         CustomElementCreationMode::Asynchronous
@@ -2257,9 +2384,24 @@ fn create_element_for_token(
     let element = Element::create(cx, name, is, document, creator, creation_mode, None);
 
     // Step 11. Append each attribute in the given token to element.
-    element.attrs().reserve_exact(attrs.len());
+    if !attrs.is_empty() {
+        element.attrs().reserve_exact(attrs.len());
+    }
+    let html_input = element.downcast::<HTMLInputElement>();
+    if let Some(input) = html_input {
+        input.set_parser_creating(true);
+    }
     for attr in attrs {
-        element.set_attribute_from_parser(cx, attr.name, attr.value);
+        let (attr_name, attr_value) = attr.into_name_and_value();
+        element.set_attribute_from_parser_fresh(
+            cx,
+            attr_name,
+            attr_value,
+            had_duplicate_attributes,
+        );
+    }
+    if let Some(input) = html_input {
+        input.set_parser_creating(false);
     }
 
     // Record if the tokenizer saw duplicate attributes on this element,

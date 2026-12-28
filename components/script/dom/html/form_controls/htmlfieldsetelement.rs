@@ -25,7 +25,7 @@ use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
 use crate::dom::html::htmllegendelement::HTMLLegendElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{ChildrenMutation, Node, NodeTraits};
+use crate::dom::node::{BindContext, ChildrenMutation, Node, NodeTraits, UnbindContext};
 use crate::dom::validation::Validatable;
 use crate::dom::validitystate::{ValidityState, ValidityStateData};
 
@@ -195,6 +195,19 @@ impl VirtualMethods for HTMLFieldSetElement {
                 // Only invalidate when the disabled attribute got added or removed, changing the
                 // value does not affect the disabledness.
                 if !matches!(mutation, AttributeMutation::Set(Some(_))) {
+                    let node = self.upcast::<Node>();
+                    if node.is_in_a_document_tree() {
+                        let document = node.owner_document_unrooted(cx.no_gc());
+                        match mutation {
+                            AttributeMutation::Set(None) => {
+                                document.increment_disabled_fieldset_count();
+                            },
+                            AttributeMutation::Removed => {
+                                document.decrement_disabled_fieldset_count();
+                            },
+                            AttributeMutation::Set(Some(_)) => {},
+                        }
+                    }
                     // The disabledness of descendant optgroup and option elements might have changed.
                     self.upcast::<Element>()
                         .invalidate_descendants_disabled_state(cx);
@@ -204,6 +217,37 @@ impl VirtualMethods for HTMLFieldSetElement {
                 self.form_attribute_mutated(cx, mutation);
             },
             _ => {},
+        }
+    }
+
+    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
+        if let Some(super_type) = self.super_type() {
+            super_type.bind_to_tree(cx, context);
+        }
+        let node = self.upcast::<Node>();
+        if node.is_in_a_document_tree() {
+            let document = node.owner_document_unrooted(cx.no_gc());
+            document.increment_fieldset_element_count();
+            if self.upcast::<Element>().has_attribute(&local_name!("disabled")) {
+                document.increment_disabled_fieldset_count();
+            }
+        }
+    }
+
+    fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+        if let Some(super_type) = self.super_type() {
+            super_type.unbind_from_tree(cx, context);
+        }
+        if context.tree_is_in_a_document_tree &&
+            self.upcast::<Node>()
+                .containing_shadow_root_unrooted(cx.no_gc())
+                .is_none()
+        {
+            let document = self.owner_document_unrooted(cx.no_gc());
+            document.decrement_fieldset_element_count();
+            if self.upcast::<Element>().has_attribute(&local_name!("disabled")) {
+                document.decrement_disabled_fieldset_count();
+            }
         }
     }
 

@@ -44,6 +44,8 @@ pub(crate) trait CollectionSource: JSTraceable + MallocSizeOf {
 /// How a collection enumerates its elements.
 #[derive(JSTraceable, MallocSizeOf)]
 enum CollectionKind {
+    /// All descendant elements in tree order (`getElementsByTagName("*")`).
+    AllElements,
     /// Filter elements from a subtree traversal of the root node.
     Filter(Box<dyn CollectionFilter>),
     /// Provide elements directly via a custom iterator.
@@ -232,14 +234,14 @@ impl HTMLCollection {
     ) -> DomRoot<HTMLCollection> {
         // case 1
         if qualified_name == local_name!("*") {
-            #[derive(JSTraceable, MallocSizeOf)]
-            struct AllFilter;
-            impl CollectionFilter for AllFilter {
-                fn filter(&self, _elem: &Element, _root: &Node) -> bool {
-                    true
-                }
-            }
-            return HTMLCollection::create(cx, window, root, Box::new(AllFilter));
+            return reflect_dom_object(
+                cx,
+                Box::new(Self::new_inherited_with_kind(
+                    root,
+                    CollectionKind::AllElements,
+                )),
+                window,
+            );
         }
 
         #[derive(JSTraceable, MallocSizeOf)]
@@ -404,6 +406,11 @@ impl HTMLCollection {
         no_gc: &'b NoGC,
     ) -> Box<dyn Iterator<Item = UnrootedDom<'b, Element>> + 'b> {
         match &self.kind {
+            CollectionKind::AllElements => Box::new(
+                self.root
+                    .following_nodes_unrooted(no_gc, &self.root, ShadowIncluding::No)
+                    .filter_map(UnrootedDom::downcast),
+            ),
             CollectionKind::Filter(filter) => {
                 Box::new(self.filter_iter_after(no_gc, &self.root, filter.as_ref()))
             },
@@ -426,7 +433,14 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
             cached_length
         } else {
             // Cache miss, calculate the length
-            let length = self.elements_iter(cx.no_gc()).count() as u32;
+            let length = match &self.kind {
+                CollectionKind::AllElements => self
+                    .root
+                    .following_nodes_unrooted(cx.no_gc(), &self.root, ShadowIncluding::No)
+                    .filter(|node| node.is::<Element>())
+                    .count() as u32,
+                _ => self.elements_iter(cx.no_gc()).count() as u32,
+            };
             self.cached_length.set(OptionU32::some(length));
             length
         }
@@ -446,38 +460,74 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
 
                 // Cursor-relative traversal is only possible for filter-based
                 // collections, where elements follow tree order.
-                if let CollectionKind::Filter(ref filter) = self.kind {
-                    let node: UnrootedDom<'_, Node> = UnrootedDom::upcast(element);
-                    return if cached_index < index {
-                        // Iterate forwards from the cursor.
-                        let offset = index - (cached_index + 1);
-                        self.set_cached_cursor(
-                            index,
-                            self.filter_iter_after(cx.no_gc(), &node, filter.as_ref())
+                match &self.kind {
+                    CollectionKind::AllElements => {
+                        let node: UnrootedDom<'_, Node> = UnrootedDom::upcast(element);
+                        return if cached_index < index {
+                            let offset = index - (cached_index + 1);
+                            self.set_cached_cursor(
+                                index,
+                                node.following_nodes_unrooted(
+                                    cx.no_gc(),
+                                    &self.root,
+                                    ShadowIncluding::No,
+                                )
+                                .filter_map(UnrootedDom::downcast::<Element>)
                                 .nth(offset as usize)
                                 .map(|node| node.as_rooted()),
-                        )
-                    } else {
-                        // Iterate backwards from the cursor.
-                        let offset = cached_index - (index + 1);
-                        self.set_cached_cursor(
-                            index,
-                            self.filter_iter_before(cx.no_gc(), &node, filter.as_ref())
-                                .nth(offset as usize)
-                                .map(|node| node.as_rooted()),
-                        )
-                    };
+                            )
+                        } else {
+                            let offset = cached_index - (index + 1);
+                            self.set_cached_cursor(
+                                index,
+                                node.preceding_nodes_unrooted(cx.no_gc(), &self.root)
+                                    .filter_map(UnrootedDom::downcast::<Element>)
+                                    .nth(offset as usize)
+                                    .map(|node| node.as_rooted()),
+                            )
+                        };
+                    },
+                    CollectionKind::Filter(filter) => {
+                        let node: UnrootedDom<'_, Node> = UnrootedDom::upcast(element);
+                        return if cached_index < index {
+                            // Iterate forwards from the cursor.
+                            let offset = index - (cached_index + 1);
+                            self.set_cached_cursor(
+                                index,
+                                self.filter_iter_after(cx.no_gc(), &node, filter.as_ref())
+                                    .nth(offset as usize)
+                                    .map(|node| node.as_rooted()),
+                            )
+                        } else {
+                            // Iterate backwards from the cursor.
+                            let offset = cached_index - (index + 1);
+                            self.set_cached_cursor(
+                                index,
+                                self.filter_iter_before(cx.no_gc(), &node, filter.as_ref())
+                                    .nth(offset as usize)
+                                    .map(|node| node.as_rooted()),
+                            )
+                        };
+                    },
+                    CollectionKind::Source(_) => {},
                 }
             }
         }
 
         // Cache miss or source-based collection: iterate from the beginning.
-        self.set_cached_cursor(
-            index,
-            self.elements_iter(cx.no_gc())
+        let found = match &self.kind {
+            CollectionKind::AllElements => self
+                .root
+                .following_nodes_unrooted(cx.no_gc(), &self.root, ShadowIncluding::No)
+                .filter_map(UnrootedDom::downcast::<Element>)
                 .nth(index as usize)
                 .map(|node| node.as_rooted()),
-        )
+            _ => self
+                .elements_iter(cx.no_gc())
+                .nth(index as usize)
+                .map(|node| node.as_rooted()),
+        };
+        self.set_cached_cursor(index, found)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-htmlcollection-nameditem>

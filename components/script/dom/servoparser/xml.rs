@@ -36,6 +36,8 @@ impl Tokenizer {
             script: Default::default(),
             parsing_algorithm: ParsingAlgorithm::Normal,
             custom_element_reaction_stack: document.custom_element_reaction_stack(),
+            fragment_root: Default::default(),
+            allow_declarative_shadow_roots: None,
         };
 
         let tb = XmlTreeBuilder::new(sink, Default::default());

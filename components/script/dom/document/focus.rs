@@ -409,6 +409,48 @@ impl DocumentFocusHandler {
         no_other_document_has_focus(&document, &documents_with_focus)
     }
 
+    /// Unfocus a chain of locally-hosted descendant documents inside `iframe_element`
+    /// when focus moves away from it in the same `ScriptThread`.
+    fn unfocus_local_iframe_descendants(
+        cx: &mut JSContext,
+        iframe_element: &HTMLIFrameElement,
+        focus_trigger: FocusTrigger,
+    ) {
+        let mut next_iframe = Some(DomRoot::from_ref(iframe_element));
+        while let Some(iframe) = next_iframe.take() {
+            let Some(content_doc) = iframe
+                .GetContentWindow()
+                .and_then(|window_proxy| window_proxy.document())
+            else {
+                break;
+            };
+            let content_focus_handler = content_doc.focus_handler();
+            if !content_focus_handler.has_focus() {
+                break;
+            }
+            if let FocusableArea::IFrameViewport {
+                iframe_element: child_iframe,
+                ..
+            } = &*content_focus_handler.focused_area()
+            {
+                next_iframe = Some(DomRoot::from_ref(child_iframe));
+            }
+            let mut realm = enter_auto_realm(cx, &*content_doc);
+            let cx = &mut realm.current_realm();
+            rooted!(&in(cx) let new_focus_chain = vec![]);
+            rooted!(&in(cx) let old_focus_chain = content_focus_handler.current_focus_chain());
+            content_focus_handler.focus_update_steps(
+                cx,
+                new_focus_chain,
+                old_focus_chain,
+                &FocusableArea::Viewport,
+                false, /* for_system_focus_change */
+                focus_trigger,
+            );
+            content_doc.refresh_focus_rendering();
+        }
+    }
+
     /// Reassign the focus context to the element that last requested focus during this
     /// transaction, or the document if no elements requested it.
     pub(crate) fn focus(
@@ -417,6 +459,22 @@ impl DocumentFocusHandler {
         new_focus_target: &FocusableArea,
         focus_trigger: FocusTrigger,
     ) {
+        let previous_child_iframe = match &*self.focused_area() {
+            FocusableArea::IFrameViewport { iframe_element, .. }
+                if !matches!(
+                    new_focus_target,
+                    FocusableArea::IFrameViewport { iframe_element: new_iframe, .. }
+                        if new_iframe == iframe_element
+                ) =>
+            {
+                Some(DomRoot::from_ref(&**iframe_element))
+            },
+            _ => None,
+        };
+        if let Some(prev_iframe) = previous_child_iframe {
+            Self::unfocus_local_iframe_descendants(cx, &prev_iframe, focus_trigger);
+        }
+
         rooted!(&in(cx) let new_focus_chain = new_focus_target.focus_chain());
         rooted!(&in(cx) let old_focus_chain = self.current_focus_chain());
 
@@ -428,6 +486,64 @@ impl DocumentFocusHandler {
             false, /* for_system_focus_change */
             focus_trigger,
         );
+
+        // Synchronously propagate focus up any same-ScriptThread ancestor documents so that
+        // `definitely_has_top_level_focus()` immediately reflects the updated focus chain
+        // without waiting for an asynchronous Constellation round-trip. When the Constellation's
+        // `FocusDocumentAsPartOfFocusingSteps` later arrives, `focus_update_steps` sees identical
+        // focus chains and is a clean no-op.
+        let mut child_doc = self.window.Document();
+        while !child_doc.window().is_top_level() {
+            let window_proxy = child_doc.window().window_proxy();
+            let Some(container) = window_proxy.frame_element() else {
+                break;
+            };
+            let Some(iframe_element) = container.downcast::<HTMLIFrameElement>() else {
+                break;
+            };
+            let parent_doc = container.owner_document();
+            let parent_focus_handler = parent_doc.focus_handler();
+            let already_focused_iframe = parent_focus_handler.has_focus() &&
+                matches!(
+                    &*parent_focus_handler.focused_area(),
+                    FocusableArea::IFrameViewport { iframe_element: existing, .. }
+                        if &**existing == iframe_element
+                );
+            if !already_focused_iframe {
+                let prev_sibling_iframe = match &*parent_focus_handler.focused_area() {
+                    FocusableArea::IFrameViewport { iframe_element: existing, .. }
+                        if &**existing != iframe_element =>
+                    {
+                        Some(DomRoot::from_ref(&**existing))
+                    },
+                    _ => None,
+                };
+                if let Some(prev_sibling) = prev_sibling_iframe {
+                    Self::unfocus_local_iframe_descendants(cx, &prev_sibling, focus_trigger);
+                }
+
+                let mut realm = enter_auto_realm(cx, &*parent_doc);
+                let cx = &mut realm.current_realm();
+                rooted!(&in(cx) let focusable_area = FocusableArea::IFrameViewport {
+                    iframe_element: Dom::from_ref(iframe_element),
+                    kind: iframe_element
+                        .upcast::<Element>()
+                        .focusable_area_kind(cx),
+                });
+                rooted!(&in(cx) let parent_new_chain = focusable_area.focus_chain());
+                rooted!(&in(cx) let parent_old_chain = parent_focus_handler.current_focus_chain());
+                parent_focus_handler.focus_update_steps(
+                    cx,
+                    parent_new_chain,
+                    parent_old_chain,
+                    &focusable_area,
+                    false, /* for_system_focus_change */
+                    FocusTrigger::Script,
+                );
+                parent_doc.refresh_focus_rendering();
+            }
+            child_doc = parent_doc;
+        }
 
         // Advertise the change in the focus chain.
         // <https://html.spec.whatwg.org/multipage/#focus-chain>

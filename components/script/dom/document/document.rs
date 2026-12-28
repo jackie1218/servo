@@ -190,6 +190,7 @@ use crate::dom::html::htmlheadelement::HTMLHeadElement;
 use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
+use crate::dom::html::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmlmediaelement::HTMLMediaElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult, TracedScriptResult};
 use crate::dom::html::htmltitleelement::HTMLTitleElement;
@@ -289,7 +290,6 @@ pub(crate) enum SetParserReason {
     AboutBlankComplete,
     ParsingHtmlDocument,
     ParsingHtmlScriptInput,
-    ParsingHtmlFragment,
     ParsingXmlDocument,
     #[expect(dead_code)]
     // AbortReason is only read by the Debug impl.
@@ -848,9 +848,136 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-module-map>
     #[ignore_malloc_size_of = "mozjs"]
     module_map: DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>>,
+
+    /// Number of `<form>` elements currently in this document tree (not in shadow trees).
+    form_element_count: Cell<u32>,
+    /// Number of `<datalist>` elements currently in this document tree (not in shadow trees).
+    datalist_element_count: Cell<u32>,
+    /// Number of `<fieldset>` elements currently in this document tree (not in shadow trees).
+    fieldset_element_count: Cell<u32>,
+    /// Number of `<fieldset disabled>` elements currently in this document tree (not in shadow trees).
+    disabled_fieldset_count: Cell<u32>,
+
+    /// Connected `<input>` elements whose UA widget shadow tree creation/update is deferred until reflow.
+    pending_ua_shadow_trees: DomRefCell<Vec<Dom<HTMLInputElement>>>,
+    /// Number of live (still-connected & dirty) entries in `pending_ua_shadow_trees`.
+    pending_ua_shadow_trees_live: Cell<u32>,
 }
 
 impl Document {
+    #[inline]
+    pub(crate) fn form_element_count(&self) -> u32 {
+        self.form_element_count.get()
+    }
+
+    #[inline]
+    pub(crate) fn increment_form_element_count(&self) {
+        self.form_element_count
+            .set(self.form_element_count.get().saturating_add(1));
+    }
+
+    #[inline]
+    pub(crate) fn decrement_form_element_count(&self) {
+        self.form_element_count
+            .set(self.form_element_count.get().saturating_sub(1));
+    }
+
+    #[inline]
+    pub(crate) fn datalist_element_count(&self) -> u32 {
+        self.datalist_element_count.get()
+    }
+
+    #[inline]
+    pub(crate) fn increment_datalist_element_count(&self) {
+        self.datalist_element_count
+            .set(self.datalist_element_count.get().saturating_add(1));
+    }
+
+    #[inline]
+    pub(crate) fn decrement_datalist_element_count(&self) {
+        self.datalist_element_count
+            .set(self.datalist_element_count.get().saturating_sub(1));
+    }
+
+    #[inline]
+    pub(crate) fn fieldset_element_count(&self) -> u32 {
+        self.fieldset_element_count.get()
+    }
+
+    #[inline]
+    pub(crate) fn increment_fieldset_element_count(&self) {
+        self.fieldset_element_count
+            .set(self.fieldset_element_count.get().saturating_add(1));
+    }
+
+    #[inline]
+    pub(crate) fn decrement_fieldset_element_count(&self) {
+        self.fieldset_element_count
+            .set(self.fieldset_element_count.get().saturating_sub(1));
+    }
+
+    #[inline]
+    pub(crate) fn disabled_fieldset_count(&self) -> u32 {
+        self.disabled_fieldset_count.get()
+    }
+
+    #[inline]
+    pub(crate) fn increment_disabled_fieldset_count(&self) {
+        self.disabled_fieldset_count
+            .set(self.disabled_fieldset_count.get().saturating_add(1));
+    }
+
+    #[inline]
+    pub(crate) fn decrement_disabled_fieldset_count(&self) {
+        self.disabled_fieldset_count
+            .set(self.disabled_fieldset_count.get().saturating_sub(1));
+    }
+
+    pub(crate) fn schedule_ua_shadow_tree(&self, input: &HTMLInputElement) {
+        self.pending_ua_shadow_trees
+            .borrow_mut()
+            .push(Dom::from_ref(input));
+        self.pending_ua_shadow_trees_live
+            .set(self.pending_ua_shadow_trees_live.get().saturating_add(1));
+    }
+
+    pub(crate) fn unschedule_ua_shadow_tree(&self) {
+        let live = self.pending_ua_shadow_trees_live.get().saturating_sub(1);
+        self.pending_ua_shadow_trees_live.set(live);
+        if live == 0 {
+            self.pending_ua_shadow_trees.borrow_mut().clear();
+        } else {
+            let mut pending = self.pending_ua_shadow_trees.borrow_mut();
+            if pending.len() > 256 && pending.len() > (live as usize) * 4 {
+                pending.retain(|input| input.is_in_pending_ua_shadow_trees());
+            }
+        }
+    }
+
+    pub(crate) fn flush_pending_ua_shadow_trees(&self, cx: &mut JSContext) {
+        if self.pending_ua_shadow_trees_live.get() == 0 {
+            self.pending_ua_shadow_trees.borrow_mut().clear();
+            return;
+        }
+        loop {
+            let batch: Vec<DomRoot<HTMLInputElement>> = {
+                let mut pending = self.pending_ua_shadow_trees.borrow_mut();
+                if pending.is_empty() {
+                    self.pending_ua_shadow_trees_live.set(0);
+                    break;
+                }
+                self.pending_ua_shadow_trees_live.set(0);
+                pending.drain(..).map(|input| input.as_rooted()).collect()
+            };
+            for input in batch {
+                input.flush_ua_shadow_tree(cx);
+            }
+            if self.pending_ua_shadow_trees_live.get() == 0 {
+                break;
+            }
+        }
+    }
+
     pub(crate) fn module_map(
         &self,
     ) -> &DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>> {
@@ -1393,6 +1520,10 @@ impl Document {
 
         if !self.pending_restyles.borrow().is_empty() {
             condition.insert(RestyleReason::PendingRestyles);
+        }
+
+        if self.pending_ua_shadow_trees_live.get() > 0 {
+            condition.insert(RestyleReason::DOMChanged);
         }
 
         condition
@@ -4611,6 +4742,12 @@ impl Document {
             window_detached: Default::default(),
             live_ranges: Default::default(),
             module_map: Default::default(),
+            form_element_count: Cell::new(0),
+            datalist_element_count: Cell::new(0),
+            fieldset_element_count: Cell::new(0),
+            disabled_fieldset_count: Cell::new(0),
+            pending_ua_shadow_trees: Default::default(),
+            pending_ua_shadow_trees_live: Cell::new(0),
         }
     }
 
@@ -4654,6 +4791,12 @@ impl Document {
     /// Get the [`Document`]'s [`DocumentFocusHandler`].
     pub(crate) fn focus_handler(&self) -> &DocumentFocusHandler {
         &self.focus_handler
+    }
+
+    /// Get the [`Document`]'s [`DocumentOverlayHandler`] if it has already been initialized.
+    #[inline]
+    pub(crate) fn maybe_overlay_handler(&self) -> Option<&DocumentOverlayHandler> {
+        self.overlay_handler.get()
     }
 
     /// Get the [`Document`]'s [`DocumentOverlayHandler`].

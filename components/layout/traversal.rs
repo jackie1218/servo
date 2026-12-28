@@ -457,6 +457,19 @@ impl<'a> ElementDamageSet<'a> {
             self.node.repair_style(&layout_context.style_context);
         }
 
+        // Inline `<svg>` elements serialize computed CSS properties (such as inherited `fill`,
+        // `stroke`, and `color`) into their standalone SVG payload. If the `<svg>` or any of its
+        // descendants were restyled after an earlier serialization, re-queue serialization so
+        // dynamic style changes (e.g. class or theme changes) update the rendered SVG.
+        if let Some(svg_data) = self.node.as_svg() &&
+            svg_data.source.is_some() &&
+            !(self.on_element | self.from_children).is_empty()
+        {
+            layout_context
+                .image_resolver
+                .queue_svg_element_for_serialization(self.node);
+        }
+
         damage_for_parent
     }
 

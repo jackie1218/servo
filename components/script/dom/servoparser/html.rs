@@ -61,6 +61,8 @@ impl Tokenizer {
             script: Default::default(),
             parsing_algorithm,
             custom_element_reaction_stack,
+            fragment_root: Default::default(),
+            allow_declarative_shadow_roots: None,
         };
 
         let quirks_mode = match document.quirks_mode() {
@@ -99,6 +101,63 @@ impl Tokenizer {
         Tokenizer { inner }
     }
 
+    pub(crate) fn new_for_fragment(
+        target_document: &Document,
+        url: ServoUrl,
+        quirks_mode: StyleContextQuirksMode,
+        fragment_context: super::FragmentContext,
+        allow_declarative_shadow_roots: bool,
+    ) -> Self {
+        let custom_element_reaction_stack = target_document.custom_element_reaction_stack();
+        let iframe_srcdoc = url.as_str() == "about:srcdoc";
+        let sink = Sink {
+            base_url: url,
+            document: Dom::from_ref(target_document),
+            current_line: Cell::new(1),
+            script: Default::default(),
+            parsing_algorithm: ParsingAlgorithm::Fragment,
+            custom_element_reaction_stack,
+            fragment_root: Default::default(),
+            allow_declarative_shadow_roots: Some(allow_declarative_shadow_roots),
+        };
+
+        let quirks_mode = match quirks_mode {
+            StyleContextQuirksMode::Quirks => HTML5EverQuirksMode::Quirks,
+            StyleContextQuirksMode::LimitedQuirks => HTML5EverQuirksMode::LimitedQuirks,
+            StyleContextQuirksMode::NoQuirks => HTML5EverQuirksMode::NoQuirks,
+        };
+
+        let options = TreeBuilderOpts {
+            // HTML fragment parsing runs with scripting disabled on its parsing document.
+            scripting_enabled: false,
+            iframe_srcdoc,
+            quirks_mode,
+            ..Default::default()
+        };
+
+        let tree_builder = TreeBuilder::new_for_fragment(
+            sink,
+            Dom::from_ref(fragment_context.context_elem),
+            fragment_context.form_elem.map(Dom::from_ref),
+            options,
+        );
+
+        let tokenizer_options = TokenizerOpts {
+            initial_state: Some(tree_builder.tokenizer_state_for_context_elem(
+                fragment_context.context_element_allows_scripting,
+            )),
+            ..Default::default()
+        };
+
+        Tokenizer {
+            inner: HtmlTokenizer::new(tree_builder, tokenizer_options),
+        }
+    }
+
+    pub(crate) fn fragment_root(&self) -> Option<DomRoot<Node>> {
+        self.inner.sink.sink.fragment_root.get()
+    }
+
     pub(crate) fn feed(&self, input: &BufferQueue) -> TokenizerResult<DomRoot<HTMLScriptElement>> {
         match self.inner.feed(input) {
             TokenizerResult::Done => TokenizerResult::Done,
@@ -129,9 +188,17 @@ impl Tokenizer {
 }
 
 /// <https://html.spec.whatwg.org/multipage/#html-fragment-serialisation-algorithm>
-fn start_element<S: Serializer>(element: &Element, serializer: &mut S) -> io::Result<()> {
+fn start_element<S: Serializer>(
+    element: &Element,
+    serializer: &mut S,
+    is_xml: bool,
+) -> io::Result<()> {
     let name = QualName::new(
-        None,
+        if is_xml {
+            (*element.prefix()).clone().filter(|p| !p.is_empty())
+        } else {
+            None
+        },
         element.namespace().clone(),
         element.local_name().clone(),
     );
@@ -149,10 +216,31 @@ fn start_element<S: Serializer>(element: &Element, serializer: &mut S) -> io::Re
     }
 
     // Collect all the "normal" attributes
-    attributes.extend(element.attrs().borrow().iter().map(|attr| {
+    attributes.extend(element.attrs().borrow().iter().filter_map(|attr| {
+        if is_xml {
+            // `html5ever::adjust_foreign_attributes` stores `xmlns` with an empty prefix
+            // (`Some("")`); treat empty prefixes identically to `None`.
+            let prefix = attr.prefix().filter(|p| !p.is_empty()).cloned();
+            // `xml5ever::XmlSerializer` automatically emits `xmlns="<element.namespace()>"`
+            // from `name.ns` when the element has a non-empty namespace. Emitting an explicit
+            // unprefixed `xmlns` DOM attribute again produces invalid duplicate `xmlns` attributes.
+            if prefix.is_none() &&
+                attr.local_name() == &local_name!("xmlns") &&
+                !element.namespace().is_empty()
+            {
+                return None;
+            }
+            let attr_ns = if attr.namespace() == &ns!(xmlns) {
+                ns!()
+            } else {
+                attr.namespace().clone()
+            };
+            let qname = QualName::new(prefix, attr_ns, attr.local_name().clone());
+            return Some((qname, attr.value().clone()));
+        }
         let qname = QualName::new(None, attr.namespace().clone(), attr.local_name().clone());
         let value = attr.value().clone();
-        (qname, value)
+        Some((qname, value))
     }));
 
     let attr_refs = attributes.iter().map(|(qname, value)| {
@@ -178,6 +266,9 @@ struct SerializationIterator {
 
     /// List of shadow root objects that should be serialized
     shadow_roots: Vec<DomRoot<ShadowRoot>>,
+
+    /// Whether serializing for XML (preserving element/attribute prefixes)
+    is_xml: bool,
 }
 
 impl SerializationIterator {
@@ -187,11 +278,13 @@ impl SerializationIterator {
         skip_first: bool,
         serialize_shadow_roots: bool,
         shadow_roots: Vec<DomRoot<ShadowRoot>>,
+        is_xml: bool,
     ) -> SerializationIterator {
         let mut ret = SerializationIterator {
             stack: vec![],
             serialize_shadow_roots,
             shadow_roots,
+            is_xml,
         };
         if skip_first || node.is::<DocumentFragment>() || node.is::<Document>() {
             ret.handle_node_contents(cx, node);
@@ -202,7 +295,7 @@ impl SerializationIterator {
     }
 
     fn handle_node_contents(&mut self, cx: &mut js::context::JSContext, node: &Node) {
-        if node.downcast::<Element>().is_some_and(Element::is_void) {
+        if !self.is_xml && node.downcast::<Element>().is_some_and(Element::is_void) {
             return;
         }
 
@@ -254,7 +347,11 @@ impl Iterator for SerializationIterator {
         match &res {
             SerializationCommand::OpenElement(element) => {
                 let name = QualName::new(
-                    None,
+                    if self.is_xml {
+                        (*element.prefix()).clone().filter(|p| !p.is_empty())
+                    } else {
+                        None
+                    },
                     element.namespace().clone(),
                     element.local_name().clone(),
                 );
@@ -286,18 +383,39 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
     serialize_shadow_roots: bool,
     shadow_roots: Vec<DomRoot<ShadowRoot>>,
 ) -> io::Result<()> {
+    serialize_fragment(
+        cx,
+        node,
+        serializer,
+        traversal_scope,
+        serialize_shadow_roots,
+        shadow_roots,
+        false,
+    )
+}
+
+fn serialize_fragment<S: Serializer>(
+    cx: &mut js::context::JSContext,
+    node: &Node,
+    serializer: &mut S,
+    traversal_scope: TraversalScope,
+    serialize_shadow_roots: bool,
+    shadow_roots: Vec<DomRoot<ShadowRoot>>,
+    is_xml: bool,
+) -> io::Result<()> {
     let iter = SerializationIterator::new(
         cx,
         node,
         traversal_scope != IncludeNode,
         serialize_shadow_roots,
         shadow_roots,
+        is_xml,
     );
 
     for cmd in iter {
         match cmd {
             SerializationCommand::OpenElement(n) => {
-                start_element(&n, serializer)?;
+                start_element(&n, serializer, is_xml)?;
             },
             SerializationCommand::CloseElement(name) => {
                 serializer.end_elem(name)?;
@@ -386,6 +504,6 @@ impl Serialize for HtmlSerialize<'_> {
         // TODO: https://github.com/servo/servo/issues/42839
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
-        serialize_html_fragment(cx, self.node, serializer, traversal_scope, false, vec![])
+        serialize_fragment(cx, self.node, serializer, traversal_scope, false, vec![], true)
     }
 }

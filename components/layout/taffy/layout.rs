@@ -40,7 +40,7 @@ use crate::sizing::{
     ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
     SizeConstraint, compute_ratio_dependent_block_size,
 };
-use crate::style_ext::{Clamp, ContentBoxSizesAndPBM, LayoutStyle};
+use crate::style_ext::{Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle};
 
 const DUMMY_NODE_ID: taffy::NodeId = taffy::NodeId::new(u64::MAX);
 
@@ -193,12 +193,20 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                     containing_block_writing_mode,
                 );
 
-                // TODO: pass min- and max- size
                 let tentative_block_size = content_box_known_dimensions
                     .height
                     .filter(|_| inputs.known_dimensions_are_definite.height)
-                    .map(Au::from_f32_px)
-                    .map_or_else(SizeConstraint::default, SizeConstraint::Definite);
+                    .map(|height| Au::from_f32_px(height.max(0.0)))
+                    .map_or_else(
+                        || {
+                            content_box_sizes.block.resolve_extrinsic(
+                                Size::FitContent,
+                                Au::zero(),
+                                None,
+                            )
+                        },
+                        SizeConstraint::Definite,
+                    );
 
                 // Compute inline size
                 let inline_size = content_box_known_dimensions.width.unwrap_or_else(|| {
@@ -209,7 +217,6 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                         containing_block_writing_mode,
                     );
 
-                    // TODO: pass min- and max- size
                     let result = independent_context
                         .inline_content_sizes(self.layout_context, &constraint_space);
                     let adjusted_available_space = inputs
@@ -218,14 +225,39 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                         .map_definite_value(|width| (width - pb_sum.inline).max(0.0));
 
                     let stretch_size = adjusted_available_space.into_option().map(Au::from_f32_px);
-                    let (_, min_size, max_size) = content_box_sizes.inline.resolve_each(
+                    let (_, min_size, mut max_size) = content_box_sizes.inline.resolve_each(
                         Size::FitContent,
                         Au::zero,
                         stretch_size,
                         || result.sizes,
                         independent_context.layout_style().is_table(),
                     );
-                    Au::from_f32_px(resolve_content_size(adjusted_available_space, result.sizes))
+                    let mut inline_size = Au::from_f32_px(resolve_content_size(
+                        adjusted_available_space,
+                        result.sizes,
+                    ));
+                    // https://drafts.csswg.org/css-sizing-3/#replaced-percentage-min-contribution
+                    // If the box is replaced, a cyclic percentage in preferred or max size
+                    // resolves against zero when calculating the min-content contribution.
+                    if independent_context.is_replaced() &&
+                        adjusted_available_space == AvailableSpace::MinContent
+                    {
+                        let has_percentage =
+                            |size: Size<style::values::computed::LengthPercentage>| {
+                                matches!(size, Size::Numeric(numeric) if numeric.has_percentage())
+                            };
+                        if content_box_sizes.inline.preferred.is_initial() &&
+                            has_percentage(style.box_size(containing_block_writing_mode).inline)
+                        {
+                            inline_size = Au::zero();
+                        }
+                        if content_box_sizes.inline.max.is_initial() &&
+                            has_percentage(style.max_box_size(containing_block_writing_mode).inline)
+                        {
+                            max_size = Some(Au::zero());
+                        }
+                    }
+                    inline_size
                         .clamp_between_extremums(min_size, max_size)
                         .to_f32_px()
                 });

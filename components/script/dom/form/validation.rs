@@ -123,13 +123,19 @@ pub(crate) trait Validatable {
             form_owner.update_validity(cx);
         }
 
-        if let Some(fieldset) = element
-            .upcast::<Node>()
-            .ancestors_unrooted(cx.no_gc())
-            .find_map(UnrootedDom::downcast::<HTMLFieldSetElement>)
-            .map(|node| node.as_rooted())
+        let node = element.upcast::<Node>();
+        if !node.is_in_a_document_tree() ||
+            node.owner_doc_unrooted(cx.no_gc())
+                .fieldset_element_count() >
+                0
         {
-            fieldset.update_validity(cx);
+            if let Some(fieldset) = node
+                .ancestors_unrooted(cx.no_gc())
+                .find_map(UnrootedDom::downcast::<HTMLFieldSetElement>)
+                .map(|node| node.as_rooted())
+            {
+                fieldset.update_validity(cx);
+            }
         }
     }
 
@@ -201,6 +207,11 @@ pub(crate) trait Validatable {
 
 /// <https://html.spec.whatwg.org/multipage/#the-datalist-element%3Abarred-from-constraint-validation>
 pub(crate) fn is_barred_by_datalist_ancestor(no_gc: &NoGC, elem: &Node) -> bool {
+    if elem.is_in_a_document_tree() &&
+        elem.owner_doc_unrooted(no_gc).datalist_element_count() == 0
+    {
+        return false;
+    }
     elem.upcast::<Node>()
         .ancestors_unrooted(no_gc)
         .any(|node| node.is::<HTMLDataListElement>())

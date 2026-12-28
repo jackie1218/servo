@@ -82,6 +82,13 @@ impl CharacterData {
         self.content_changed(cx);
     }
 
+    /// Append text directly to a freshly-created detached `Text` node during HTML fragment
+    /// parsing, where no observers, live ranges, or layout state can exist yet.
+    #[inline]
+    pub(crate) fn append_data_unobserved(&self, no_gc: &js::context::NoGC, data: &str) {
+        self.data.safe_borrow_mut(no_gc).push_str(data);
+    }
+
     fn content_changed(&self, cx: &mut JSContext) {
         let node = self.upcast::<Node>();
         node.dirty(cx.no_gc(), NodeDamage::Other);

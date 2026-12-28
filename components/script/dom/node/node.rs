@@ -77,7 +77,7 @@ use crate::dom::bindings::conversions::{self, DerivedFrom};
 use crate::dom::bindings::domname::namespace_from_domstring;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::{
-    Castable, CharacterDataTypeId, EventTargetTypeId, NodeTypeId,
+    Castable, CharacterDataTypeId, ElementTypeId, EventTargetTypeId, HTMLElementTypeId, NodeTypeId,
 };
 use crate::dom::bindings::root::{
     Dom, DomRoot, DomSlice, LayoutDom, MutNullableDom, ToLayout, UnrootedDom,
@@ -89,7 +89,7 @@ use crate::dom::context::{BindContext, IsShadowTree, MoveContext, UnbindContext}
 use crate::dom::css::cssstylesheet::CSSStyleSheet;
 use crate::dom::css::stylesheetlist::StyleSheetListOwner;
 use crate::dom::customelementregistry::{
-    CallbackReaction, CustomElementRegistry, try_upgrade_element,
+    CallbackReaction, CustomElementRegistry, CustomElementState, try_upgrade_element,
 };
 use crate::dom::document::{Document, HasBrowsingContext, IsHTMLDocument};
 use crate::dom::documentfragment::DocumentFragment;
@@ -102,7 +102,9 @@ use crate::dom::html::htmlbuttonelement::{ButtonType, CommandState, HTMLButtonEl
 use crate::dom::html::htmlcollection::HTMLCollection;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::FormControl;
+use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
+use crate::dom::html::htmlscriptelement::HTMLScriptElement;
 use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
 use crate::dom::html::htmlstyleelement::HTMLStyleElement;
 use crate::dom::htmlelement::PopoverState;
@@ -206,7 +208,8 @@ bitflags! {
         /// animating image. This flag is never cleared once it is set.
         const HAS_EVER_ANIMATED = 1 << 3;
 
-        // There is one free bit here.
+        /// Whether this element currently has an `accesskey` attribute set.
+        const HAS_ACCESSKEY_ATTRIBUTE = 1 << 4;
 
         /// Whether the style declarations mapped from attributes (presentational hints)
         /// have been resolved already and are up-to-date.
@@ -312,14 +315,92 @@ impl Node {
 
     /// Adds a new child to the end of this node's list of children.
     ///
+    /// Append a brand-new, detached child directly to a detached parent during HTML fragment
+    /// parsing, skipping pre-insertion validation, tree-binding, observers, and dirty tracking.
+    /// The caller must guarantee neither node is connected or in a document/shadow tree,
+    /// `new_child` has no parent/siblings, and both share the same owner document.
+    #[inline]
+    pub(crate) fn append_detached_child_unchecked(&self, new_child: &Node) {
+        debug_assert!(new_child.parent_node.get().is_none());
+        debug_assert!(new_child.prev_sibling.get().is_none());
+        debug_assert!(new_child.next_sibling.get().is_none());
+        debug_assert!(!self.is_connected() && !self.is_in_a_document_tree() && !self.is_in_a_shadow_tree());
+
+        match self.last_child.get() {
+            None => self.first_child.set(Some(new_child)),
+            Some(ref last_child) => {
+                debug_assert!(last_child.next_sibling.get().is_none());
+                last_child.next_sibling.set(Some(new_child));
+                new_child.prev_sibling.set(Some(last_child));
+            },
+        }
+        self.last_child.set(Some(new_child));
+        new_child.parent_node.set(Some(self));
+        self.children_count.set(self.children_count.get() + 1);
+    }
+
+    /// Pop and unlink the first child of a detached, never-exposed container (such as the
+    /// synthetic `<html>` root created during HTML fragment parsing) without running full
+    /// `Node::remove` / `unbind_from_tree`.
+    #[inline]
+    pub(crate) fn pop_first_detached_child_unchecked(&self) -> Option<DomRoot<Node>> {
+        debug_assert!(!self.is_connected() && !self.is_in_a_document_tree() && !self.is_in_a_shadow_tree());
+        let first = self.first_child.get()?;
+        let next = first.next_sibling.get();
+        match next {
+            None => {
+                self.first_child.set(None);
+                self.last_child.set(None);
+            },
+            Some(ref next) => {
+                next.prev_sibling.set(None);
+                self.first_child.set(Some(next));
+            },
+        }
+        first.prev_sibling.set(None);
+        first.next_sibling.set(None);
+        first.parent_node.set(None);
+        self.children_count.set(self.children_count.get() - 1);
+        Some(first)
+    }
+
+    /// Returns true for common HTML elements that do not override `bind_to_tree` or
+    /// `unbind_from_tree` beyond `HTMLElement`/`Element` and are not form controls or disabled-state
+    /// elements (`div`, `li`, `label`, `span`, `p`, `ul`, `ol`, `h1`-`h6`, `a`, `br`, `hr`, generic
+    /// `HTMLElement`).
+    #[inline]
+    fn is_plain_html_element_without_tree_hooks(node: &Node) -> bool {
+        matches!(
+            node.type_id(),
+            NodeTypeId::Element(ElementTypeId::HTMLElement(
+                HTMLElementTypeId::HTMLDivElement |
+                    HTMLElementTypeId::HTMLLIElement |
+                    HTMLElementTypeId::HTMLLabelElement |
+                    HTMLElementTypeId::HTMLSpanElement |
+                    HTMLElementTypeId::HTMLParagraphElement |
+                    HTMLElementTypeId::HTMLUListElement |
+                    HTMLElementTypeId::HTMLOListElement |
+                    HTMLElementTypeId::HTMLHeadingElement |
+                    HTMLElementTypeId::HTMLAnchorElement |
+                    HTMLElementTypeId::HTMLBRElement |
+                    HTMLElementTypeId::HTMLHRElement |
+                    HTMLElementTypeId::HTMLElement
+            ))
+        )
+    }
+
     /// Fails unless `new_child` is disconnected from the tree.
+    /// When `operation` is `MoveOrInsert::Insert`, returns `true` if `new_child` or any light-DOM
+    /// descendant may require Step 7.7 processing (custom elements, shadow roots, scoped
+    /// registries, `<iframe>`, `<script>`, or header-CSP `[nonce]` elements).
     fn add_child(
         &self,
         cx: &mut JSContext,
         operation: MoveOrInsert,
         new_child: &Node,
         before: Option<&Node>,
-    ) {
+        parent_doc_has_header_csp: bool,
+    ) -> bool {
         assert!(new_child.parent_node.get().is_none());
         assert!(new_child.prev_sibling.get().is_none());
         assert!(new_child.next_sibling.get().is_none());
@@ -365,6 +446,90 @@ impl Node {
         let parent_in_shadow_tree = self.is_in_a_shadow_tree();
         let parent_is_connected = self.is_connected();
         let parent_is_in_ua_widget = self.is_in_ua_widget();
+
+        // Fast path for leaf `CharacterData` nodes (e.g. `Text`, `Comment`): they have no
+        // children, no `bind_to_tree` hook, and no id/name/shadow-root registrations.
+        if matches!(new_child.type_id(), NodeTypeId::CharacterData(_)) {
+            if parent_in_shadow_tree {
+                if let Some(shadow_root) = self.containing_shadow_root() {
+                    new_child.set_containing_shadow_root(Some(&*shadow_root));
+                }
+                debug_assert!(new_child.containing_shadow_root().is_some());
+            }
+            new_child.set_flag(
+                NodeFlags::IS_IN_A_DOCUMENT_TREE,
+                parent_is_in_a_document_tree,
+            );
+            new_child.set_flag(NodeFlags::IS_IN_SHADOW_TREE, parent_in_shadow_tree);
+            new_child.set_flag(NodeFlags::IS_CONNECTED, parent_is_connected);
+            new_child.set_flag(NodeFlags::IS_IN_UA_WIDGET, parent_is_in_ua_widget);
+            debug_assert!(!new_child.get_flag(NodeFlags::HAS_DIRTY_DESCENDANTS));
+            return false;
+        }
+
+        if matches!(operation, MoveOrInsert::Insert) {
+            // Unrooted single pass sets tree flags on all descendants without pushing/popping
+            // `DomRoot` for `CharacterData` or plain HTML elements whose `bind_to_tree` is a no-op,
+            // while simultaneously detecting whether Step 7.7 needs to inspect this subtree.
+            let mut needs_step77 = false;
+            rooted_vec!(let mut to_bind);
+            {
+                let no_gc = cx.no_gc();
+                let containing_shadow = if parent_in_shadow_tree {
+                    self.containing_shadow_root_unrooted(no_gc)
+                } else {
+                    None
+                };
+                for node in new_child.traverse_preorder_unrooted(no_gc, ShadowIncluding::No) {
+                    if let Some(ref shadow_root) = containing_shadow {
+                        node.set_containing_shadow_root(Some(&**shadow_root));
+                    }
+                    node.set_flag(
+                        NodeFlags::IS_IN_A_DOCUMENT_TREE,
+                        parent_is_in_a_document_tree,
+                    );
+                    node.set_flag(NodeFlags::IS_IN_SHADOW_TREE, parent_in_shadow_tree);
+                    node.set_flag(NodeFlags::IS_CONNECTED, parent_is_connected);
+                    node.set_flag(NodeFlags::IS_IN_UA_WIDGET, parent_is_in_ua_widget);
+                    debug_assert!(!node.get_flag(NodeFlags::HAS_DIRTY_DESCENDANTS));
+
+                    if matches!(node.type_id(), NodeTypeId::CharacterData(_)) {
+                        continue;
+                    }
+                    if let Some(element) = node.downcast::<Element>() {
+                        let has_rare_data = element.rare_data().is_some();
+                        if !needs_step77 &&
+                            (has_rare_data ||
+                                (parent_is_connected &&
+                                    (node.is::<HTMLIFrameElement>() ||
+                                        node.is::<HTMLScriptElement>() ||
+                                        (parent_doc_has_header_csp &&
+                                            element.has_attribute(&local_name!("nonce"))))))
+                        {
+                            needs_step77 = true;
+                        }
+                        if !has_rare_data &&
+                            Self::is_plain_html_element_without_tree_hooks(&node) &&
+                            !node.get_flag(NodeFlags::HAS_ACCESSKEY_ATTRIBUTE) &&
+                            !element.has_id_attribute()
+                        {
+                            continue;
+                        }
+                    } else if node.is::<ShadowRoot>() {
+                        needs_step77 = true;
+                    }
+                    to_bind.push(Dom::from_ref(&**node));
+                }
+            }
+            if !to_bind.is_empty() {
+                let context = BindContext::new(self, IsShadowTree::No);
+                for node in to_bind.iter() {
+                    vtable_for(node).bind_to_tree(cx, &context);
+                }
+            }
+            return needs_step77;
+        }
+
         let context = LazyCell::new(|| BindContext::new(self, IsShadowTree::No));
 
         for node in new_child.traverse_preorder(ShadowIncluding::No) {
@@ -384,6 +549,10 @@ impl Node {
 
             // Out-of-document elements never have the descendants flag set.
             debug_assert!(!node.get_flag(NodeFlags::HAS_DIRTY_DESCENDANTS));
+
+            if matches!(node.type_id(), NodeTypeId::CharacterData(_)) {
+                continue;
+            }
 
             match operation {
                 MoveOrInsert::Move => {
@@ -412,15 +581,17 @@ impl Node {
                 MoveOrInsert::Insert => vtable_for(&node).bind_to_tree(cx, &context),
             }
         }
+        true
     }
 
     /// Clean up flags and runs steps 11-14 of remove a node.
+    /// Returns whether `root` had any light-DOM inclusive descendant that is an `HTMLSlotElement`.
     /// <https://dom.spec.whatwg.org/#concept-node-remove>
     pub(crate) fn complete_remove_subtree(
         cx: &mut JSContext,
         root: &Node,
         context: &UnbindContext,
-    ) {
+    ) -> bool {
         // Flags that reset when a node is disconnected
         const RESET_FLAGS: NodeFlags = NodeFlags::IS_IN_A_DOCUMENT_TREE
             .union(NodeFlags::IS_CONNECTED)
@@ -430,17 +601,81 @@ impl Node {
             .union(NodeFlags::OVERLAPS_DOCUMENT_SELECTION)
             .union(NodeFlags::SELECTION_INHIBITED);
 
-        for node in root.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No) {
-            node.set_flag(RESET_FLAGS | NodeFlags::IS_IN_SHADOW_TREE, false);
+        // Fast path for leaf `CharacterData` nodes (`Text`, `Comment`, etc.): no children,
+        // no `unbind_from_tree` override, not a custom element, no shadow root, and not a `<slot>`.
+        if matches!(root.type_id(), NodeTypeId::CharacterData(_)) {
+            let no_gc = cx.no_gc();
+            root.set_flag(RESET_FLAGS | NodeFlags::IS_IN_SHADOW_TREE, false);
+            let document = root.owner_document_unrooted(no_gc);
+            document.cancel_animations_for_node(root);
+            root.clear_layout_data();
+            if root.containing_shadow_root_unrooted(no_gc).is_some() {
+                root.set_containing_shadow_root(None);
+            }
+            if document.accessibility_active() {
+                document
+                    .accessibility_data_mut()
+                    .root_removed_node(no_gc, root);
+            }
+            return false;
+        }
 
-            // If the element has a shadow root attached to it then we traverse that as well,
-            // but without touching the IS_IN_SHADOW_TREE flags of the children
-            if let Some(shadow_root) = node.downcast::<Element>().and_then(Element::shadow_root) {
-                for node in shadow_root
-                    .upcast::<Node>()
-                    .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes)
+        let mut has_slot_descendant = false;
+        rooted_vec!(let mut nodes);
+        {
+            let no_gc = cx.no_gc();
+            let document = root.owner_document_unrooted(no_gc);
+            let focused_element = document
+                .focus_handler()
+                .focused_area()
+                .element()
+                .map(|el| el as *const Element);
+            for node in root.traverse_preorder_unrooted(no_gc, ShadowIncluding::No) {
+                node.set_flag(RESET_FLAGS | NodeFlags::IS_IN_SHADOW_TREE, false);
+
+                if matches!(node.type_id(), NodeTypeId::CharacterData(_)) {
+                    document.cancel_animations_for_node(&node);
+                    node.clear_layout_data();
+                    if node.containing_shadow_root_unrooted(no_gc).is_some() {
+                        node.set_containing_shadow_root(None);
+                    }
+                    continue;
+                }
+
+                if Self::is_plain_html_element_without_tree_hooks(&node) &&
+                    !node.get_flag(NodeFlags::HAS_ACCESSKEY_ATTRIBUTE) &&
+                    let Some(element) = node.downcast::<Element>() &&
+                    element.rare_data().is_none() &&
+                    !element.has_id_attribute() &&
+                    !element.focus_within_state() &&
+                    !element.fullscreen_flag() &&
+                    !element.popover_visibility_state_showing() &&
+                    focused_element != Some(&*element as *const Element)
                 {
-                    node.set_flag(RESET_FLAGS, false);
+                    document.cancel_animations_for_node(&node);
+                    document.clean_up_style_and_layout_data_for_node(&node);
+                    if node.containing_shadow_root_unrooted(no_gc).is_some() {
+                        node.set_containing_shadow_root(None);
+                    }
+                    continue;
+                }
+
+                if node.is::<HTMLSlotElement>() {
+                    has_slot_descendant = true;
+                }
+
+                nodes.push(Dom::from_ref(&**node));
+
+                // If the element has a shadow root attached to it then we traverse that as well,
+                // but without touching the IS_IN_SHADOW_TREE flags of the children
+                if let Some(shadow_root) = node.downcast::<Element>().and_then(Element::shadow_root)
+                {
+                    for node in shadow_root
+                        .upcast::<Node>()
+                        .traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes)
+                    {
+                        node.set_flag(RESET_FLAGS, false);
+                    }
                 }
             }
         }
@@ -473,7 +708,6 @@ impl Node {
             }
         };
 
-        rooted_vec!(let nodes <- root.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No).map(|node| Dom::from_ref(&**node)));
         for node in nodes.iter() {
             cleanup_node(cx, node);
 
@@ -506,6 +740,8 @@ impl Node {
                 .accessibility_data_mut()
                 .root_removed_node(no_gc, root);
         }
+
+        has_slot_descendant
     }
 
     pub(crate) fn complete_move_subtree(cx: &mut JSContext, root: &Node) {
@@ -557,9 +793,10 @@ impl Node {
     }
 
     /// Removes the given child from this node's list of children.
+    /// Returns whether the removed subtree contained a light-DOM `<slot>` element.
     ///
     /// Fails unless `child` is a child of this node.
-    fn remove_child(&self, cx: &mut JSContext, child: &Node) {
+    fn remove_child(&self, cx: &mut JSContext, child: &Node) -> bool {
         assert!(child.parent_node.get().as_deref() == Some(self));
 
         if let Some(element) = self.downcast::<Element>() {
@@ -597,7 +834,7 @@ impl Node {
         child.parent_node.set(None);
         self.children_count.set(self.children_count.get() - 1);
 
-        Self::complete_remove_subtree(cx, child, &context);
+        Self::complete_remove_subtree(cx, child, &context)
     }
 
     fn move_child(&self, cx: &mut JSContext, child: &Node) {
@@ -1599,7 +1836,7 @@ impl Node {
 
         // Step 20. If child is null, then append node to newParent’s children.
         // Step 21. Otherwise, insert node into newParent’s children before child’s index.
-        new_parent.add_child(cx, MoveOrInsert::Move, node, child);
+        new_parent.add_child(cx, MoveOrInsert::Move, node, child, false);
 
         // Step 22. If newParent is a shadow host whose shadow root’s slot assignment is "named" and
         // node is a slottable, then assign a slot for node.
@@ -2662,9 +2899,13 @@ impl Node {
                     // registry’s is scoped is false, then set inclusiveDescendant’s
                     // custom element registry to document’s effective global
                     // custom element registry.
-                    if element
-                        .custom_element_registry()
-                        .is_none_or(|registry| !registry.is_scoped())
+                    // Note: Uncustomized elements intentionally leave `custom_element_registry`
+                    // unset to avoid allocating `ElementRareData` (matching `create_html_element`).
+                    if (element.get_custom_element_state() != CustomElementState::Uncustomized ||
+                        element.rare_data().is_some()) &&
+                        element
+                            .custom_element_registry()
+                            .is_none_or(|registry| !registry.is_scoped())
                     {
                         element.set_custom_element_registry(
                             document
@@ -2970,6 +3211,37 @@ impl Node {
             MutationObserver::queue_a_mutation_record(cx, node, mutation);
         }
 
+        Self::insert_nodes_into_parent(
+            cx,
+            new_nodes,
+            parent,
+            &parent_document,
+            child,
+            suppress_observers,
+            false,
+        );
+
+        parent_document.remove_script_and_layout_blocker(cx);
+        from_document.remove_script_and_layout_blocker(cx);
+    }
+
+    /// Steps 5-12 of <https://dom.spec.whatwg.org/#concept-node-insert> for an already-collected
+    /// slice of nodes. When `already_detached_same_doc` is true, nodes that have no parent and
+    /// already share `parent_document` skip `Node::adopt`.
+    fn insert_nodes_into_parent(
+        cx: &mut JSContext,
+        new_nodes: &[&Node],
+        parent: &Node,
+        parent_document: &Document,
+        child: Option<&Node>,
+        suppress_observers: SuppressObserver,
+        already_detached_same_doc: bool,
+    ) {
+        let count = new_nodes.len();
+        if count == 0 {
+            return;
+        }
+
         // Step 5. If child is non-null:
         if let Some(child) = child {
             // Step 5.1. The live range insert steps.
@@ -2990,24 +3262,47 @@ impl Node {
         };
 
         // Step 10. Let staticNodeList be a list of nodes, initially « ».
-        //
-        // This is incredibly hot code, so in an effort to avoiding rooting every single
-        // node in the `static_node_list`, this code only roots the entire list itself.
+        // Only nodes that have non-trivial `post_connection_steps` (`HTMLIFrameElement`,
+        // `HTMLScriptElement`, or nonce-bearing elements in documents with a header-delivered CSP)
+        // need to be collected into `static_node_list`.
         let mut static_node_list: Option<RootedTraceableBox<TraceableSmallVec<[Dom<Node>; 4]>>> =
             None;
 
         let parent_shadow_root = parent.downcast::<Element>().and_then(Element::shadow_root);
+        let parent_is_in_a_document_tree = parent.is_in_a_document_tree();
         let parent_in_shadow_tree = parent.is_in_a_shadow_tree();
         let parent_as_slot = parent.downcast::<HTMLSlotElement>();
+        let parent_is_connected = parent.is_connected();
+        let parent_doc_has_header_csp = parent_is_connected &&
+            parent_document.has_browsing_context() &&
+            parent_document
+                .window()
+                .as_global_scope()
+                .call_on_csp_list(|csp_list| {
+                    csp_list.as_ref().is_some_and(|csp_list| {
+                        csp_list.contains_a_header_delivered_content_security_policy()
+                    })
+                });
 
         // Step 7. For each node in nodes, in tree order:
         for kid in new_nodes {
             // Step 7.1. Adopt node into parent’s node document.
-            Node::adopt(cx, kid, &parent_document);
+            if !already_detached_same_doc ||
+                kid.GetParentNode().is_some() ||
+                *kid.owner_document_unrooted(cx.no_gc()) != parent_document
+            {
+                Node::adopt(cx, kid, parent_document);
+            }
 
             // Step 7.2. If child is null, then append node to parent’s children.
             // Step 7.3. Otherwise, insert node into parent’s children before child’s index.
-            parent.add_child(cx, MoveOrInsert::Insert, kid, child);
+            let needs_step77 = parent.add_child(
+                cx,
+                MoveOrInsert::Insert,
+                kid,
+                child,
+                parent_doc_has_header_csp,
+            );
 
             // Step 7.4 If parent is a shadow host whose shadow root’s slot assignment is "named"
             // and node is a slottable, then assign a slot for node.
@@ -3029,80 +3324,83 @@ impl Node {
             }
 
             // Step 7.6 Run assign slottables for a tree with node’s root.
-            kid.GetRootNode(&GetRootNodeOptions::empty())
-                .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            // When `parent` is in a document tree, `kid`'s root is `Document`, which is neither
+            // a `ShadowRoot` nor an `HTMLSlotElement`, so `Skip` reconciliation is always a no-op.
+            if !parent_is_in_a_document_tree {
+                kid.GetRootNode(&GetRootNodeOptions::empty())
+                    .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            }
+
+            // Skip Step 7.7 when `add_child` already verified this subtree contains no custom
+            // elements, shadow roots, scoped registries, iframes, scripts, or header-CSP nonces.
+            if !needs_step77 {
+                continue;
+            }
 
             // Step 7.7. For each shadow-including inclusive descendant inclusiveDescendant of node,
             // in shadow-including tree order:
-            rooted_vec!(let descendants <- kid.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes).map(|node| Dom::from_ref(&**node)));
-            for descendant in descendants.iter() {
-                // Step 7.7.1. Run the insertion steps with inclusiveDescendant.
-                // This is done in `parent.add_child()`.
-
-                // From <https://github.com/whatwg/dom/issues/833>:
-                // try_upgrade_element fires even for disconnected elements.
-                if let Some(element) = descendant.downcast::<Element>() &&
-                    !element.is_custom()
-                {
-                    try_upgrade_element(cx, element);
-                }
-
-                // Step 7.7.2. If inclusiveDescendant is not connected, then continue.
-                if !descendant.is_connected() {
-                    continue;
-                }
-
-                // Step 7.7.3. If inclusiveDescendant is an element
-                if let Some(element) = descendant.downcast::<Element>() {
-                    // and inclusiveDescendant’s custom element registry is non-null:
-                    if let Some(registry) = element.custom_element_registry() {
-                        // Step 7.7.3.1. If inclusiveDescendant’s custom element
-                        // registry’s is scoped is true, then append
-                        // inclusiveDescendant’s node document to inclusiveDescendant’s
-                        // custom element registry’s scoped document set.
-                        if registry.is_scoped() {
-                            registry
-                                .add_scoped_document(&element.owner_document_unrooted(cx.no_gc()));
+            let mut needs_custom_element_pass = false;
+            {
+                let no_gc = cx.no_gc();
+                for descendant in kid.traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes) {
+                    if let Some(element) = descendant.downcast::<Element>() {
+                        if element.get_custom_element_state() != CustomElementState::Uncustomized {
+                            needs_custom_element_pass = true;
                         }
+                        if descendant.is_connected() {
+                            if let Some(registry) = element.custom_element_registry() &&
+                                registry.is_scoped()
+                            {
+                                registry.add_scoped_document(
+                                    &element.owner_document_unrooted(no_gc),
+                                );
+                            }
+                            let needs_post_connection = descendant.is::<HTMLIFrameElement>() ||
+                                descendant.is::<HTMLScriptElement>() ||
+                                (parent_doc_has_header_csp &&
+                                    element.has_attribute(&local_name!("nonce")));
+                            if needs_post_connection {
+                                static_node_list
+                                    .get_or_insert_default()
+                                    .push(Dom::from_ref(&**descendant));
+                            }
+                        }
+                    } else if descendant.is_connected() &&
+                        let Some(shadow_root) = descendant.downcast::<ShadowRoot>() &&
+                        let Some(custom_element_registry) = shadow_root.custom_element_registry() &&
+                        custom_element_registry.is_scoped()
+                    {
+                        custom_element_registry.add_scoped_document(shadow_root.owner_doc());
                     }
-                    // TODO: As per the spec, following steps should only be
-                    // executed for non-null custom element registry. But, it
-                    // causes some WPT tests to fail. Needs Investigation.
-                    //
-                    // Step 7.7.3.2. If inclusiveDescendant is custom, then enqueue
-                    // a custom element callback reaction with inclusiveDescendant,
-                    // callback name "connectedCallback", and « ».
+                }
+            }
+
+            if needs_custom_element_pass {
+                rooted_vec!(let custom_elements <- kid
+                    .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes)
+                    .filter_map(UnrootedDom::downcast::<Element>)
+                    .filter(|element| {
+                        element.get_custom_element_state() != CustomElementState::Uncustomized
+                    })
+                    .map(|element| Dom::from_ref(&**element)));
+                for element in custom_elements.iter() {
                     if element.is_custom() {
-                        ScriptThread::custom_element_reaction_stack().enqueue_callback_reaction(
-                            cx,
-                            element,
-                            CallbackReaction::Connected,
-                            None,
-                        );
-                    }
-                    // Step 7.7.3.3. Otherwise, try to upgrade inclusiveDescendant.
-                    else {
+                        if element.upcast::<Node>().is_connected() {
+                            // Step 7.7.3.2. Enqueue connectedCallback reaction.
+                            ScriptThread::custom_element_reaction_stack()
+                                .enqueue_callback_reaction(
+                                    cx,
+                                    element,
+                                    CallbackReaction::Connected,
+                                    None,
+                                );
+                        }
+                    } else if element.get_custom_element_state() == CustomElementState::Undefined {
+                        // From <https://github.com/whatwg/dom/issues/833>:
+                        // try_upgrade_element fires even for disconnected elements.
                         try_upgrade_element(cx, element);
                     }
                 }
-                // Step 7.7.4. Otherwise, if inclusiveDescendant is a shadow
-                // root, inclusiveDescendant’s custom element registry is
-                // non-null, and inclusiveDescendant’s custom element registry’s
-                // is scoped is true, then append inclusiveDescendant’s node
-                // document to inclusiveDescendant’s custom element registry’s
-                // scoped document set.
-                else if let Some(shadow_root) = descendant.clone().downcast::<ShadowRoot>() &&
-                    let Some(custom_element_registry) = shadow_root.custom_element_registry() &&
-                    custom_element_registry.is_scoped()
-                {
-                    custom_element_registry.add_scoped_document(shadow_root.owner_doc());
-                }
-
-                // Step 11.1 For each shadow-including inclusive descendant inclusiveDescendant of node,
-                //           in shadow-including tree order, append inclusiveDescendant to staticNodeList.
-                static_node_list
-                    .get_or_insert_default()
-                    .push(descendant.clone());
             }
         }
 
@@ -3145,14 +3443,78 @@ impl Node {
                     //
                     // Note: We only add the nodes to the static_node_list which are connected.
                     for node in static_node_list.iter() {
-                        vtable_for(node).post_connection_steps(cx);
+                        if node.is_connected() {
+                            vtable_for(node).post_connection_steps(cx);
+                        }
                     }
                 }),
             );
         }
+    }
 
-        parent_document.remove_script_and_layout_blocker(cx);
-        from_document.remove_script_and_layout_blocker(cx);
+    /// Replace all children of `parent` directly with `added_nodes`, which must be detached
+    /// nodes already belonging to `parent`'s owner document.
+    pub(crate) fn replace_all_from_detached_nodes(
+        cx: &mut JSContext,
+        added_nodes: &[&Node],
+        parent: &Node,
+    ) {
+        let document = parent.owner_document();
+        document.add_script_and_layout_blocker();
+
+        // Step 1. Let removedNodes be parent’s children.
+        rooted_vec!(let removed_nodes <- parent.children_unrooted(cx.no_gc()).map(|node| Dom::from_ref(&**node)));
+
+        // Step 5. Remove all parent’s children, in tree order, with suppressObservers set to true.
+        for child in &*removed_nodes {
+            Node::remove(cx, child, parent, SuppressObserver::Suppressed);
+        }
+
+        // Step 6. Insert all new children directly into parent with suppressObservers set to true.
+        if !added_nodes.is_empty() {
+            Self::insert_nodes_into_parent(
+                cx,
+                added_nodes,
+                parent,
+                &document,
+                None,
+                SuppressObserver::Suppressed,
+                true,
+            );
+        }
+
+        vtable_for(parent).children_changed(cx, &ChildrenMutation::ReplaceAll);
+
+        // Step 7. If either addedNodes or removedNodes is not empty, then queue a tree mutation record
+        // for parent with addedNodes, removedNodes, null, and null.
+        if !removed_nodes.is_empty() || !added_nodes.is_empty() {
+            let mutation = LazyCell::new(|| Mutation::ChildList {
+                added: Some(added_nodes),
+                removed: Some(removed_nodes.as_ref_slice()),
+                prev: None,
+                next: None,
+            });
+            MutationObserver::queue_a_mutation_record(cx, parent, mutation);
+        }
+
+        document.remove_script_and_layout_blocker(cx);
+    }
+
+    /// Replace all children of `parent` directly with the children of a detached, never-exposed
+    /// fragment root `container` (such as the synthetic `<html>` root returned by
+    /// `ServoParser::parse_html_fragment_root`), avoiding intermediate `DocumentFragment` creation,
+    /// `remove_self` / `unbind_from_tree` on the detached root, and redundant `Node::adopt`.
+    pub(crate) fn replace_all_from_detached_container(
+        cx: &mut JSContext,
+        container: &Node,
+        parent: &Node,
+    ) {
+        // Unlink and collect all children from the detached fragment container in O(k).
+        rooted_vec!(let mut added_nodes);
+        while let Some(kid) = container.pop_first_detached_child_unchecked() {
+            added_nodes.push(Dom::from_ref(&*kid));
+        }
+        Self::replace_all_from_detached_nodes(cx, added_nodes.as_ref_slice(), parent);
     }
 
     /// If insertion of any of the given nodes happened within an existing visible
@@ -3305,7 +3667,7 @@ impl Node {
 
         // Step 7. Remove node from its parent's children.
         // Step 11-14. Run removing steps and enqueue disconnected custom element reactions for the subtree.
-        parent.remove_child(cx, node);
+        let has_slot_descendant = parent.remove_child(cx, node);
 
         // Step 8. If node is assigned, then run assign slottables for node’s assigned slot.
         if let Some(slot) = node.assigned_slot() {
@@ -3322,9 +3684,6 @@ impl Node {
         }
 
         // Step 10. If node has an inclusive descendant that is a slot:
-        let has_slot_descendant = node
-            .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No)
-            .any(|elem| elem.is::<HTMLSlotElement>());
         if has_slot_descendant {
             // Step 10.1 Run assign slottables for a tree with parent’s root.
             parent
@@ -3824,7 +4183,7 @@ impl Node {
         self.get_first_child_unrooted(no_gc)
     }
 
-    fn get_last_child_unrooted<'b>(&self, no_gc: &'b NoGC) -> Option<UnrootedDom<'b, Node>> {
+    pub(crate) fn get_last_child_unrooted<'b>(&self, no_gc: &'b NoGC) -> Option<UnrootedDom<'b, Node>> {
         self.last_child.get_unrooted(no_gc)
     }
 

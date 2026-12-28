@@ -194,6 +194,32 @@ fn create_html_element(
 ) -> DomRoot<Element> {
     assert_eq!(name.ns, ns!(html));
 
+    // HTML fragment parsing runs as if into a browsing-context-less document whose custom
+    // element registry is null: skip definition lookup and premature upgrade reactions, and
+    // leave valid custom-element names / `is` elements in `Undefined` state so insertion into
+    // the target tree upgrades them in spec order.
+    if mode == CustomElementCreationMode::Fragment {
+        let result = create_native_html_element(cx, name.clone(), prefix, document, creator, proto);
+        match is {
+            Some(is) => {
+                result.set_is(is, cx.no_gc());
+                result.set_custom_element_state(CustomElementState::Undefined, cx.no_gc());
+                let registry = document.effective_global_custom_element_registry();
+                result.set_custom_element_registry(registry.as_deref(), cx.no_gc());
+            },
+            None => {
+                if is_valid_custom_element_name(&name.local) {
+                    result.set_custom_element_state(CustomElementState::Undefined, cx.no_gc());
+                    let registry = document.effective_global_custom_element_registry();
+                    result.set_custom_element_registry(registry.as_deref(), cx.no_gc());
+                } else {
+                    result.set_initial_custom_element_state_to_uncustomized();
+                }
+            },
+        }
+        return result;
+    }
+
     // Step 2. If registry is "default", then set registry
     // to the result of looking up a custom element registry given document.
     // TODO: We don't pass in any other value than "default" atm
@@ -232,6 +258,7 @@ fn create_html_element(
                 CustomElementCreationMode::Asynchronous => {
                     ScriptThread::enqueue_upgrade_reaction(cx, &element, definition)
                 },
+                CustomElementCreationMode::Fragment => unreachable!(),
             }
             return element;
         } else {
@@ -294,6 +321,7 @@ fn create_html_element(
                     ScriptThread::enqueue_upgrade_reaction(cx, &result, definition);
                     return result;
                 },
+                CustomElementCreationMode::Fragment => unreachable!(),
             }
         }
     }

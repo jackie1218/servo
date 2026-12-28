@@ -151,6 +151,13 @@ pub(crate) struct HTMLInputElement {
 
     /// <https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event>
     has_scheduled_selectionchange_event: Cell<bool>,
+
+    /// Whether this element is currently queued in `Document::pending_ua_shadow_trees`.
+    in_pending_ua_shadow_trees: Cell<bool>,
+    /// True while `create_element_for_token` is bulk-applying initial parser attributes before `reset()`.
+    parser_creating: Cell<bool>,
+    /// Whether constraint validity state & `:valid`/`:invalid` pseudo-classes have been computed.
+    validity_up_to_date: Cell<bool>,
 }
 
 #[derive(JSTraceable)]
@@ -212,6 +219,9 @@ impl HTMLInputElement {
             validity_state: Default::default(),
             pending_webdriver_response: Default::default(),
             has_scheduled_selectionchange_event: Default::default(),
+            in_pending_ua_shadow_trees: Cell::new(false),
+            parser_creating: Cell::new(false),
+            validity_up_to_date: Cell::new(false),
         }
     }
 
@@ -2228,6 +2238,66 @@ impl HTMLInputElement {
         self.does_readonly_apply() && self.ReadOnly()
     }
 
+    pub(crate) fn set_parser_creating(&self, value: bool) {
+        self.parser_creating.set(value);
+    }
+
+    #[inline]
+    pub(crate) fn is_in_pending_ua_shadow_trees(&self) -> bool {
+        self.in_pending_ua_shadow_trees.get()
+    }
+
+    /// Schedule creation/update of this input's UA widget shadow tree to run at the start of
+    /// `Window::reflow`, avoiding eager shadow tree allocation for transient `<input>` elements.
+    pub(crate) fn schedule_ua_shadow_tree_update(&self, cx: &mut JSContext) {
+        let node = self.upcast::<Node>();
+        if !node.is_connected() {
+            return;
+        }
+        let no_gc = cx.no_gc();
+        match *self.input_type() {
+            InputType::Hidden(_) => return,
+            InputType::Checkbox(_) | InputType::Radio(_) => {
+                if self.upcast::<Element>().shadow_root().is_none() &&
+                    node.get_first_child_unrooted(no_gc).is_none()
+                {
+                    return;
+                }
+            },
+            InputType::Image(_) => {
+                // `<input type="image">` loads its image through the inner `<img>` in its UA
+                // shadow tree, so keep it eager for immediate image loading.
+                self.input_type().as_specific().update_shadow_tree(cx, self);
+                return;
+            },
+            _ => {},
+        }
+        let doc = node.owner_document_unrooted(no_gc);
+        if !doc.has_browsing_context() {
+            return;
+        }
+        if !self.in_pending_ua_shadow_trees.replace(true) {
+            doc.schedule_ua_shadow_tree(self);
+        }
+    }
+
+    /// Flush a deferred UA widget shadow tree update during `Window::reflow`.
+    pub(crate) fn flush_ua_shadow_tree(&self, cx: &mut JSContext) {
+        if !self.in_pending_ua_shadow_trees.replace(false) {
+            return;
+        }
+        if !self.upcast::<Node>().is_connected() {
+            return;
+        }
+        self.input_type().as_specific().update_shadow_tree(cx, self);
+        if !self.placeholder.borrow().is_empty() || self.upcast::<Element>().shadow_root().is_some()
+        {
+            self.input_type()
+                .as_specific()
+                .update_placeholder_contents(cx, self);
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#the-input-element:concept-form-reset-control>:
     ///
     /// > The reset algorithm for input elements is to set its user validity, dirty value
@@ -2247,6 +2317,7 @@ impl HTMLInputElement {
         self.text_input
             .safe_borrow_mut(cx.no_gc())
             .set_content(value);
+        self.update_placeholder_shown_state(cx.no_gc());
 
         let input_type = &*self.input_type();
         if matches!(input_type, InputType::Radio(_) | InputType::Checkbox(_)) {
@@ -2419,6 +2490,7 @@ impl HTMLInputElement {
                 self.perform_validation_and_update(cx, ValidationFlags::all());
             },
         }
+        self.validity_up_to_date.set(true);
         self.update_user_valid_state(cx.no_gc());
     }
 
@@ -2428,7 +2500,7 @@ impl HTMLInputElement {
         self.maybe_update_shared_selection();
         self.update_related_validity_states(cx);
         if self.upcast::<Node>().is_connected() {
-            self.input_type().as_specific().update_shadow_tree(cx, self);
+            self.schedule_ua_shadow_tree_update(cx);
         }
         self.maybe_queue_compositionend_event_for_interrupted_composition();
     }
@@ -2584,7 +2656,7 @@ impl HTMLInputElement {
 
         if matches!(*self.input_type(), InputType::File(_)) && self.upcast::<Node>().is_connected()
         {
-            self.input_type().as_specific().update_shadow_tree(cx, self);
+            self.schedule_ua_shadow_tree_update(cx);
         }
     }
 }
@@ -2606,9 +2678,12 @@ impl VirtualMethods for HTMLInputElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
 
+        let parser_creating = self.parser_creating.get();
+        let mut needs_value_changed = false;
+
         match *attr.local_name() {
             local_name!("checked") => {
-                if !self.checked_changed.get() {
+                if !parser_creating && !self.checked_changed.get() {
                     let checked_state = match mutation {
                         AttributeMutation::Set(None) => true,
                         AttributeMutation::Set(Some(_)) => {
@@ -2620,9 +2695,14 @@ impl VirtualMethods for HTMLInputElement {
                     self.update_checkedness(cx, checked_state, false);
                 }
                 self.update_default_state_indirectly(cx.no_gc());
+                needs_value_changed = true;
             },
-            local_name!("min") | local_name!("max") => {
-                self.perform_validation_and_update(cx, ValidationFlags::all());
+            local_name!("min") |
+            local_name!("max") |
+            local_name!("step") |
+            local_name!("pattern") |
+            local_name!("disabled") => {
+                needs_value_changed = true;
             },
             local_name!("size") => {
                 let new_size = mutation
@@ -2651,79 +2731,101 @@ impl VirtualMethods for HTMLInputElement {
                             return;
                         }
 
-                        let (old_value_mode, old_idl_value) = (self.value_mode(), self.Value());
-                        let previously_selectable = self.selection_api_applies();
+                        if parser_creating {
+                            *self.input_type.safe_borrow_mut(cx.no_gc()) =
+                                InputType::new_from_atom(attr.value().as_atom());
+                            self.is_textual_or_password
+                                .set(self.input_type().is_textual_or_password());
 
-                        *self.input_type.safe_borrow_mut(cx.no_gc()) =
-                            InputType::new_from_atom(attr.value().as_atom());
-                        self.is_textual_or_password
-                            .set(self.input_type().is_textual_or_password());
+                            if self.input_type().is_textual() {
+                                let read_write = !self.is_read_only_or_disabled();
+                                element.set_read_write_state(cx.no_gc(), read_write);
+                            } else {
+                                element.set_read_write_state(cx.no_gc(), false);
+                            }
 
-                        if self.input_type().is_textual() {
-                            let read_write = !self.is_read_only_or_disabled();
-                            element.set_read_write_state(cx.no_gc(), read_write);
+                            if self.does_minmaxlength_apply() {
+                                let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
+                                text_input
+                                    .set_min_length(self.MinLength().to_u32().map(Utf16CodeUnits));
+                                text_input
+                                    .set_max_length(self.MaxLength().to_u32().map(Utf16CodeUnits));
+                            }
                         } else {
-                            element.set_read_write_state(cx.no_gc(), false);
-                        }
+                            let (old_value_mode, old_idl_value) = (self.value_mode(), self.Value());
+                            let previously_selectable = self.selection_api_applies();
 
-                        let new_value_mode = self.value_mode();
-                        match (&old_value_mode, old_idl_value.is_empty(), new_value_mode) {
-                            // Step 1
-                            (&ValueMode::Value, false, ValueMode::Default) |
-                            (&ValueMode::Value, false, ValueMode::DefaultOn) => {
-                                self.SetValue(cx, old_idl_value)
-                                    .expect("Failed to set input value on type change to a default ValueMode.");
-                            },
+                            *self.input_type.safe_borrow_mut(cx.no_gc()) =
+                                InputType::new_from_atom(attr.value().as_atom());
+                            self.is_textual_or_password
+                                .set(self.input_type().is_textual_or_password());
 
-                            // Step 2
-                            (_, _, ValueMode::Value) if old_value_mode != ValueMode::Value => {
-                                self.SetValue(
-                                    cx,
-                                    self.upcast::<Element>()
-                                        .get_attribute_string_value(&local_name!("value"))
-                                        .unwrap_or_default()
-                                        .into(),
-                                )
-                                .expect(
-                                    "Failed to set input value on type change to ValueMode::Value.",
-                                );
-                                self.value_dirty.set(false);
-                            },
+                            if self.input_type().is_textual() {
+                                let read_write = !self.is_read_only_or_disabled();
+                                element.set_read_write_state(cx.no_gc(), read_write);
+                            } else {
+                                element.set_read_write_state(cx.no_gc(), false);
+                            }
 
-                            // Step 3
-                            (_, _, ValueMode::Filename)
-                                if old_value_mode != ValueMode::Filename =>
-                            {
-                                self.SetValue(cx, DOMString::new())
-                                    .expect("Failed to set input value on type change to ValueMode::Filename.");
-                            },
-                            _ => {},
-                        }
+                            let new_value_mode = self.value_mode();
+                            match (&old_value_mode, old_idl_value.is_empty(), new_value_mode) {
+                                // Step 1
+                                (&ValueMode::Value, false, ValueMode::Default) |
+                                (&ValueMode::Value, false, ValueMode::DefaultOn) => {
+                                    self.SetValue(cx, old_idl_value)
+                                        .expect("Failed to set input value on type change to a default ValueMode.");
+                                },
 
-                        // Step 5
-                        self.input_type().as_specific().signal_type_change(cx, self);
+                                // Step 2
+                                (_, _, ValueMode::Value) if old_value_mode != ValueMode::Value => {
+                                    self.SetValue(
+                                        cx,
+                                        self.upcast::<Element>()
+                                            .get_attribute_string_value(&local_name!("value"))
+                                            .unwrap_or_default()
+                                            .into(),
+                                    )
+                                    .expect(
+                                        "Failed to set input value on type change to ValueMode::Value.",
+                                    );
+                                    self.value_dirty.set(false);
+                                },
 
-                        // Step 6
-                        let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
-                        let mut value = text_input.get_content();
-                        self.sanitize_value(&mut value);
-                        text_input.set_content(value);
-                        self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+                                // Step 3
+                                (_, _, ValueMode::Filename)
+                                    if old_value_mode != ValueMode::Filename =>
+                                {
+                                    self.SetValue(cx, DOMString::new())
+                                        .expect("Failed to set input value on type change to ValueMode::Filename.");
+                                },
+                                _ => {},
+                            }
 
-                        // Set or remove the length restrictions depending on whether they apply
-                        if self.does_minmaxlength_apply() {
-                            text_input
-                                .set_min_length(self.MinLength().to_u32().map(Utf16CodeUnits));
-                            text_input
-                                .set_max_length(self.MaxLength().to_u32().map(Utf16CodeUnits));
-                        } else {
-                            text_input.set_min_length(None);
-                            text_input.set_max_length(None);
-                        }
+                            // Step 5
+                            self.input_type().as_specific().signal_type_change(cx, self);
 
-                        // Steps 7-9
-                        if !previously_selectable && self.selection_api_applies() {
-                            text_input.clear_selection_to_start();
+                            // Step 6
+                            let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
+                            let mut value = text_input.get_content();
+                            self.sanitize_value(&mut value);
+                            text_input.set_content(value);
+                            self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+
+                            // Set or remove the length restrictions depending on whether they apply
+                            if self.does_minmaxlength_apply() {
+                                text_input
+                                    .set_min_length(self.MinLength().to_u32().map(Utf16CodeUnits));
+                                text_input
+                                    .set_max_length(self.MaxLength().to_u32().map(Utf16CodeUnits));
+                            } else {
+                                text_input.set_min_length(None);
+                                text_input.set_max_length(None);
+                            }
+
+                            // Steps 7-9
+                            if !previously_selectable && self.selection_api_applies() {
+                                text_input.clear_selection_to_start();
+                            }
                         }
                     },
                     AttributeMutation::Removed => {
@@ -2739,11 +2841,6 @@ impl VirtualMethods for HTMLInputElement {
                 }
 
                 self.update_placeholder_shown_state(cx.no_gc());
-                self.input_type()
-                    .as_specific()
-                    .update_placeholder_contents(cx, self);
-
-                self.perform_validation_and_update(cx, ValidationFlags::all());
                 self.update_checked_state(cx.no_gc());
                 self.update_indeterminate_state(cx.no_gc());
                 if was_radio && !matches!(*self.input_type(), InputType::Radio(_)) {
@@ -2762,44 +2859,54 @@ impl VirtualMethods for HTMLInputElement {
                 element.set_focusring_state(cx.no_gc(), element.focus_state());
                 self.update_required_and_optional_state(cx.no_gc());
                 self.maybe_queue_compositionend_event_for_interrupted_composition();
+                needs_value_changed = true;
             },
-            local_name!("value") if !self.value_dirty.get() => {
-                // This is only run when the `value` or `defaultValue` attribute is set. It
-                // has a different behavior than `SetValue` which is triggered by setting the
-                // value property in script.
-                let value = mutation.new_value(attr).map(|value| (**value).to_owned());
-                let mut value = value.map_or(DOMString::new(), DOMString::from);
+            local_name!("value") => {
+                if !parser_creating && !self.value_dirty.get() {
+                    // This is only run when the `value` or `defaultValue` attribute is set. It
+                    // has a different behavior than `SetValue` which is triggered by setting the
+                    // value property in script.
+                    let value = mutation.new_value(attr).map(|value| (**value).to_owned());
+                    let mut value = value.map_or(DOMString::new(), DOMString::from);
 
-                self.sanitize_value(&mut value);
-                self.text_input
-                    .safe_borrow_mut(cx.no_gc())
-                    .set_content(value);
-                self.update_placeholder_shown_state(cx.no_gc());
-                self.maybe_queue_compositionend_event_for_interrupted_composition();
+                    self.sanitize_value(&mut value);
+                    self.text_input
+                        .safe_borrow_mut(cx.no_gc())
+                        .set_content(value);
+                    self.update_placeholder_shown_state(cx.no_gc());
+                    self.maybe_queue_compositionend_event_for_interrupted_composition();
+                }
+                needs_value_changed = true;
             },
-            local_name!("maxlength") if self.does_minmaxlength_apply() => match *attr.value() {
-                AttrValue::Int(_, value) => {
-                    let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
+            local_name!("maxlength") if self.does_minmaxlength_apply() => {
+                match *attr.value() {
+                    AttrValue::Int(_, value) => {
+                        let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
 
-                    if value < 0 {
-                        text_input.set_max_length(None);
-                    } else {
-                        text_input.set_max_length(Some(Utf16CodeUnits(value as u32)))
-                    }
-                },
-                _ => panic!("Expected an AttrValue::Int"),
+                        if value < 0 {
+                            text_input.set_max_length(None);
+                        } else {
+                            text_input.set_max_length(Some(Utf16CodeUnits(value as u32)))
+                        }
+                    },
+                    _ => panic!("Expected an AttrValue::Int"),
+                }
+                needs_value_changed = true;
             },
-            local_name!("minlength") if self.does_minmaxlength_apply() => match *attr.value() {
-                AttrValue::Int(_, value) => {
-                    let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
+            local_name!("minlength") if self.does_minmaxlength_apply() => {
+                match *attr.value() {
+                    AttrValue::Int(_, value) => {
+                        let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
 
-                    if value < 0 {
-                        text_input.set_min_length(None);
-                    } else {
-                        text_input.set_min_length(Some(Utf16CodeUnits(value as u32)))
-                    }
-                },
-                _ => panic!("Expected an AttrValue::Int"),
+                        if value < 0 {
+                            text_input.set_min_length(None);
+                        } else {
+                            text_input.set_min_length(Some(Utf16CodeUnits(value as u32)))
+                        }
+                    },
+                    _ => panic!("Expected an AttrValue::Int"),
+                }
+                needs_value_changed = true;
             },
             local_name!("placeholder") => {
                 {
@@ -2811,9 +2918,9 @@ impl VirtualMethods for HTMLInputElement {
                     }
                 }
                 self.update_placeholder_shown_state(cx.no_gc());
-                self.input_type()
-                    .as_specific()
-                    .update_placeholder_contents(cx, self);
+                if !parser_creating {
+                    self.schedule_ua_shadow_tree_update(cx);
+                }
             },
             local_name!("readonly") => {
                 if self.input_type().is_textual() {
@@ -2827,12 +2934,24 @@ impl VirtualMethods for HTMLInputElement {
                         },
                     }
                 }
+                needs_value_changed = true;
             },
             local_name!("form") => {
                 self.form_attribute_mutated(cx, mutation);
+                needs_value_changed = true;
             },
             local_name!("required") => {
                 self.update_required_and_optional_state(cx.no_gc());
+                needs_value_changed = true;
+            },
+            local_name!("multiple") |
+            local_name!("name") |
+            local_name!("alpha") |
+            local_name!("colorspace") => {
+                self.input_type()
+                    .as_specific()
+                    .attribute_mutated(cx, self, attr, mutation);
+                needs_value_changed = true;
             },
             _ => {
                 self.input_type()
@@ -2841,7 +2960,9 @@ impl VirtualMethods for HTMLInputElement {
             },
         }
 
-        self.value_changed(cx, false);
+        if needs_value_changed && !parser_creating {
+            self.value_changed(cx, false);
+        }
 
         if could_have_had_embedder_control && !self.may_have_embedder_control() {
             self.owner_document()
@@ -2879,7 +3000,21 @@ impl VirtualMethods for HTMLInputElement {
         self.input_type()
             .as_specific()
             .run_shared_bind_to_tree_or_moving_steps(cx, self, BindOrMoveOperation::BindToTree);
-        self.value_changed(cx, false);
+
+        let node = self.upcast::<Node>();
+        let no_gc = cx.no_gc();
+        let needs_validity = !self.validity_up_to_date.get() ||
+            matches!(*self.input_type(), InputType::Radio(_)) ||
+            self.form_owner_unrooted(no_gc).is_some() ||
+            !node.is_in_a_document_tree() ||
+            node.owner_document_unrooted(no_gc).datalist_element_count() > 0 ||
+            node.owner_document_unrooted(no_gc).fieldset_element_count() > 0;
+        if needs_validity {
+            self.update_related_validity_states(cx);
+        }
+        if node.is_connected() {
+            self.schedule_ua_shadow_tree_update(cx);
+        }
     }
 
     fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
@@ -2897,19 +3032,39 @@ impl VirtualMethods for HTMLInputElement {
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
-        // Always attempt to hide IME when unbinding input elements from the tree.
-        self.owner_document_unrooted(cx.no_gc())
-            .embedder_controls()
-            .hide_embedder_control_for_element(self.upcast());
+        {
+            let no_gc = cx.no_gc();
+            let document = self.owner_document_unrooted(no_gc);
+
+            if self.in_pending_ua_shadow_trees.replace(false) {
+                document.unschedule_ua_shadow_tree();
+            }
+
+            // Always attempt to hide IME when unbinding input elements from the tree.
+            document
+                .embedder_controls()
+                .hide_embedder_control_for_element(self.upcast());
+        }
 
         let form_owner = self.form_owner();
+        let had_form_owner = form_owner.is_some();
         self.super_type().unwrap().unbind_from_tree(cx, context);
 
         self.input_type()
             .as_specific()
             .unbind_from_tree(cx, self, form_owner, context);
 
-        self.perform_validation_and_update(cx, ValidationFlags::all());
+        let needs_validity = {
+            let document = self.owner_document_unrooted(cx.no_gc());
+            matches!(*self.input_type(), InputType::Radio(_)) ||
+                had_form_owner ||
+                !context.tree_is_in_a_document_tree ||
+                document.datalist_element_count() > 0 ||
+                document.fieldset_element_count() > 0
+        };
+        if needs_validity {
+            self.perform_validation_and_update(cx, ValidationFlags::all());
+        }
     }
 
     // This represents behavior for which the UIEvents spec and the
@@ -3041,6 +3196,50 @@ impl Validatable for HTMLInputElement {
         cx: &mut JSContext,
         validate_flags: ValidationFlags,
     ) -> ValidationFlags {
+        // Fast path for input types that cannot suffer TYPE_MISMATCH, BAD_INPUT, or RANGE issues
+        // when no constraint attributes are present, avoiding a heap-allocated `self.Value()` copy.
+        {
+            let input_type = self.input_type();
+            match *input_type {
+                InputType::Hidden(_) |
+                InputType::Button(_) |
+                InputType::Reset(_) |
+                InputType::Submit(_) => {
+                    return ValidationFlags::empty();
+                },
+                InputType::Checkbox(_) => {
+                    return if validate_flags.contains(ValidationFlags::VALUE_MISSING) &&
+                        self.Required() &&
+                        !self.Checked()
+                    {
+                        ValidationFlags::VALUE_MISSING
+                    } else {
+                        ValidationFlags::empty()
+                    };
+                },
+                InputType::Text(_) |
+                InputType::Password(_) |
+                InputType::Search(_) |
+                InputType::Tel(_) => {
+                    let elem = self.upcast::<Element>();
+                    let has_required =
+                        validate_flags.contains(ValidationFlags::VALUE_MISSING) && self.Required();
+                    let has_pattern = validate_flags.contains(ValidationFlags::PATTERN_MISMATCH) &&
+                        elem.has_attribute(&local_name!("pattern"));
+                    let check_length = validate_flags
+                        .intersects(ValidationFlags::TOO_LONG | ValidationFlags::TOO_SHORT) &&
+                        self.value_dirty.get() &&
+                        !self.text_input.borrow().was_last_change_by_set_content() &&
+                        (self.MinLength() != DEFAULT_MIN_LENGTH ||
+                            self.MaxLength() != DEFAULT_MAX_LENGTH);
+                    if !has_required && !has_pattern && !check_length {
+                        return ValidationFlags::empty();
+                    }
+                },
+                _ => {},
+            }
+        }
+
         let mut failed_flags = ValidationFlags::empty();
         let value = self.Value();
 

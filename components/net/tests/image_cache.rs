@@ -803,3 +803,98 @@ fn test_svg_rasterize_zero_size_fallback() {
         RasterizationResult::InvalidSvgParameters
     ));
 }
+
+#[test]
+fn test_svg_natural_dimensions_extraction() {
+    let load_svg = |url_str: &str, svg_xml: &str| {
+        let (cache, key_receiver) = create_test_image_cache();
+        let url = ServoUrl::parse(url_str).unwrap();
+        let origin = mock_origin();
+
+        let id = match cache.get_cached_image_status(url.clone(), &origin, None) {
+            ImageCacheResult::ReadyForRequest(id) => id,
+            _ => panic!("Expected ReadyForRequest"),
+        };
+
+        cache.notify_pending_response(
+            id,
+            FetchResponseMsg::ProcessResponse(
+                create_request_id(),
+                Ok(create_test_metadata(Some(mime::IMAGE_SVG))),
+            ),
+        );
+        cache.notify_pending_response(
+            id,
+            FetchResponseMsg::ProcessResponseChunk(
+                create_request_id(),
+                svg_xml.as_bytes().to_vec().into(),
+            ),
+        );
+        cache.notify_pending_response(
+            id,
+            FetchResponseMsg::ProcessResponseEOF(create_request_id(), Ok(()), create_timing()),
+        );
+
+        loop {
+            handle_pending_key_requests(&cache, &key_receiver);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let result = cache.get_cached_image_status(url.clone(), &origin, None);
+            let ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
+                image,
+                ..
+            }) = result
+            else {
+                continue;
+            };
+            let net_traits::image_cache::Image::Vector(vec_img) = image else {
+                panic!("Expected vector image");
+            };
+            return vec_img;
+        }
+    };
+
+    // viewBox-only SVG (no width/height): no natural width/height, only natural aspect ratio.
+    let viewbox_only = load_svg(
+        "http://example.com/firefox.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512"/></svg>"#,
+    );
+    assert_eq!(viewbox_only.natural_width, None);
+    assert_eq!(viewbox_only.natural_height, None);
+    assert_eq!(viewbox_only.natural_ratio, Some(1.0));
+
+    // Negative viewBox (e.g. Material icons / webassembly.org external.svg).
+    let negative_viewbox = load_svg(
+        "http://example.com/external.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -960 960 960"><path d="M0-960h960v960H0z"/></svg>"#,
+    );
+    assert_eq!(negative_viewbox.natural_width, None);
+    assert_eq!(negative_viewbox.natural_height, None);
+    assert_eq!(negative_viewbox.natural_ratio, Some(1.0));
+
+    // Percentage width/height + viewBox: percentages do not create natural dimensions.
+    let pct_svg = load_svg(
+        "http://example.com/pct.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 200 100"><rect width="200" height="100"/></svg>"#,
+    );
+    assert_eq!(pct_svg.natural_width, None);
+    assert_eq!(pct_svg.natural_height, None);
+    assert_eq!(pct_svg.natural_ratio, Some(2.0));
+
+    // Explicit absolute width and height.
+    let explicit_svg = load_svg(
+        "http://example.com/explicit.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="64"><rect width="32" height="64"/></svg>"#,
+    );
+    assert_eq!(explicit_svg.natural_width, Some(32.0));
+    assert_eq!(explicit_svg.natural_height, Some(64.0));
+    assert_eq!(explicit_svg.natural_ratio, Some(0.5));
+
+    // Single explicit dimension + viewBox.
+    let single_dim_svg = load_svg(
+        "http://example.com/single.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100px" viewBox="0 0 200 100"><rect width="200" height="100"/></svg>"#,
+    );
+    assert_eq!(single_dim_svg.natural_width, Some(100.0));
+    assert_eq!(single_dim_svg.natural_height, None);
+    assert_eq!(single_dim_svg.natural_ratio, Some(2.0));
+}

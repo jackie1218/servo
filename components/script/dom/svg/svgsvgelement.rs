@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::fmt::Write as _;
 use std::rc::Rc;
 
 use atomic_refcell::AtomicRefCell;
@@ -15,11 +16,18 @@ use js::rust::HandleObject;
 use layout_api::SVGElementData;
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, parse_double};
+use style::color::{AbsoluteColor, ColorSpace};
 use style::parser::ParserContext;
+use style::properties::ComputedValues;
+use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::str::char_is_whitespace;
 use style::stylesheets::Origin;
+use style::values::computed::SVGPaint as ComputedSVGPaint;
+use style::values::generics::svg::{
+    SVGOpacity, SVGPaintFallback, SVGPaintKind, SVGStrokeDashArray,
+};
 use style::values::specified::LengthPercentage;
-use style_traits::ParsingMode;
+use style_traits::{ParsingMode, ToCss};
 use uuid::Uuid;
 use xml5ever::serialize::TraversalScope;
 
@@ -39,6 +47,51 @@ use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+
+fn format_svg_color(color: &AbsoluteColor) -> String {
+    let srgb = color.to_color_space(ColorSpace::Srgb);
+    let r = (srgb.components.0.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (srgb.components.1.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (srgb.components.2.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let a = (srgb.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if a == 255 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    }
+}
+
+fn format_svg_paint(paint: &ComputedSVGPaint, current_color: &AbsoluteColor) -> Option<String> {
+    let mut out = match &paint.kind {
+        SVGPaintKind::None => "none".to_string(),
+        SVGPaintKind::Color(color) => {
+            format_svg_color(&color.resolve_to_absolute(current_color))
+        },
+        SVGPaintKind::PaintServer(url) => {
+            let fragment = url.url().and_then(|u| u.fragment())?;
+            format!("url(#{fragment})")
+        },
+        SVGPaintKind::ContextFill => "context-fill".to_string(),
+        SVGPaintKind::ContextStroke => "context-stroke".to_string(),
+    };
+    match &paint.fallback {
+        SVGPaintFallback::Unset => {},
+        SVGPaintFallback::None => out.push_str(" none"),
+        SVGPaintFallback::Color(color) => {
+            let resolved = format_svg_color(&color.resolve_to_absolute(current_color));
+            let _ = write!(out, " {resolved}");
+        },
+    }
+    Some(out)
+}
+
+fn format_svg_opacity(opacity: &SVGOpacity<f32>) -> String {
+    match opacity {
+        SVGOpacity::Opacity(value) => format!("{value}"),
+        SVGOpacity::ContextFillOpacity => "context-fill-opacity".to_string(),
+        SVGOpacity::ContextStrokeOpacity => "context-stroke-opacity".to_string(),
+    }
+}
 
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
@@ -83,7 +136,9 @@ impl SVGSVGElement {
         )
     }
 
-    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+    /// Serialize the SVG subtree into a base64 `data:image/svg+xml` URL and cache it.
+    /// Returns `true` if the cached URL changed and layout needs to be dirtied.
+    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) -> bool {
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
             cx,
@@ -99,23 +154,285 @@ impl SVGSVGElement {
         {
             error!("Unable to clone SVG tree");
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
+            return false;
         }
+
+        // Propagate Stylo's computed CSS SVG styles (including inherited `fill`, `stroke`,
+        // `color`, custom properties, and stylesheet rules) into the standalone cloned tree
+        // before `<use>` targets are appended.
+        Self::apply_computed_styles_recursive(cx, self.upcast(), &cloned_node, true, None);
 
         self.process_use_elements(cx, &cloned_node);
 
+        // If any descendant uses `xlink:*` attributes (common in HTML5 inline SVGs without
+        // an explicit `xmlns:xlink` declaration), add `xmlns:xlink` on the cloned root so
+        // strict XML parsing in `usvg` succeeds.
+        Self::ensure_xlink_namespace_if_needed(cx, &cloned_node);
+
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
+            return false;
         };
 
         let xml_source: String = xml_source.into();
         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
         let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
         match ServoUrl::parse(&data_url) {
-            Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
-            Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
+            Ok(url) => {
+                let is_unchanged = matches!(
+                    &*self.cached_serialized_data_url.borrow(),
+                    Some(Ok(existing)) if *existing == url
+                );
+                if is_unchanged {
+                    return false;
+                }
+                self.evict_cached_image_entries();
+                *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url));
+                true
+            },
+            Err(error) => {
+                error!("Unable to parse serialized SVG data url: {error}");
+                false
+            },
+        }
+    }
+
+    fn apply_computed_styles_recursive(
+        cx: &mut JSContext,
+        orig_node: &Node,
+        cloned_node: &Node,
+        is_root_svg: bool,
+        parent_style: Option<&ComputedValues>,
+    ) {
+        let mut current_style = None;
+        if let (Some(orig_el), Some(cloned_el)) = (
+            orig_node.downcast::<Element>(),
+            cloned_node.downcast::<Element>(),
+        ) && orig_el.namespace() == &ns!(svg)
+        {
+            if let Some(style) = orig_el.style_without_reflow() {
+                Self::apply_computed_style_to_cloned_element(
+                    cx,
+                    orig_el,
+                    cloned_el,
+                    &style,
+                    is_root_svg,
+                    parent_style,
+                );
+                current_style = Some(style);
+            }
+        }
+
+        let next_parent = current_style.as_deref().or(parent_style);
+        for (orig_child, cloned_child) in orig_node.children().zip(cloned_node.children()) {
+            Self::apply_computed_styles_recursive(cx, &orig_child, &cloned_child, false, next_parent);
+        }
+    }
+
+    fn apply_computed_style_to_cloned_element(
+        cx: &mut JSContext,
+        orig_el: &Element,
+        cloned_el: &Element,
+        style: &ComputedValues,
+        is_root_svg: bool,
+        parent_style: Option<&ComputedValues>,
+    ) {
+        let mut decls = String::new();
+        let has_inline_style = orig_el.has_attribute(&local_name!("style"));
+        let current_color = style.slow_clone_color();
+        let parent_color = parent_style.map(|p| p.slow_clone_color());
+        let inherited = style.get_inherited_svg();
+        let parent_inherited = parent_style.map(|p| p.get_inherited_svg());
+
+        // `color`
+        let emit_color = match parent_color {
+            Some(ref p) => *p != current_color || has_inline_style || orig_el.has_attribute(&local_name!("color")),
+            None => current_color != AbsoluteColor::BLACK || has_inline_style || orig_el.has_attribute(&local_name!("color")),
         };
+        if emit_color {
+            let _ = write!(decls, "color:{};", format_svg_color(&current_color));
+        }
+
+        // `fill`
+        let fill_str = format_svg_paint(&inherited.fill, &current_color);
+        let parent_fill_str = parent_inherited
+            .zip(parent_color.as_ref())
+            .and_then(|(p_inh, p_col)| format_svg_paint(&p_inh.fill, p_col));
+        let emit_fill = match (&fill_str, &parent_fill_str) {
+            (Some(f), Some(pf)) => f != pf || has_inline_style || orig_el.has_attribute(&local_name!("fill")),
+            (Some(f), None) => f != "#000000" || has_inline_style || orig_el.has_attribute(&local_name!("fill")),
+            _ => false,
+        };
+        if emit_fill && let Some(ref f) = fill_str {
+            let _ = write!(decls, "fill:{f};");
+        }
+
+        // `fill-opacity`
+        let emit_fill_opacity = match parent_inherited {
+            Some(p) => p.fill_opacity != inherited.fill_opacity || has_inline_style || orig_el.has_attribute(&local_name!("fill-opacity")),
+            None => inherited.fill_opacity != SVGOpacity::Opacity(1.0) || has_inline_style || orig_el.has_attribute(&local_name!("fill-opacity")),
+        };
+        if emit_fill_opacity {
+            let _ = write!(decls, "fill-opacity:{};", format_svg_opacity(&inherited.fill_opacity));
+        }
+
+        // `fill-rule`
+        let emit_fill_rule = match parent_inherited {
+            Some(p) => p.fill_rule != inherited.fill_rule || has_inline_style || orig_el.has_attribute(&local_name!("fill-rule")),
+            None => inherited.fill_rule != Default::default() || has_inline_style || orig_el.has_attribute(&local_name!("fill-rule")),
+        };
+        if emit_fill_rule {
+            let _ = write!(decls, "fill-rule:{};", inherited.fill_rule.to_css_string());
+        }
+
+        // `clip-rule`
+        let emit_clip_rule = match parent_inherited {
+            Some(p) => p.clip_rule != inherited.clip_rule || has_inline_style || orig_el.has_attribute(&local_name!("clip-rule")),
+            None => inherited.clip_rule != Default::default() || has_inline_style || orig_el.has_attribute(&local_name!("clip-rule")),
+        };
+        if emit_clip_rule {
+            let _ = write!(decls, "clip-rule:{};", inherited.clip_rule.to_css_string());
+        }
+
+        // `stroke`
+        let stroke_str = format_svg_paint(&inherited.stroke, &current_color);
+        let parent_stroke_str = parent_inherited
+            .zip(parent_color.as_ref())
+            .and_then(|(p_inh, p_col)| format_svg_paint(&p_inh.stroke, p_col));
+        let emit_stroke = match (&stroke_str, &parent_stroke_str) {
+            (Some(s), Some(ps)) => s != ps || has_inline_style || orig_el.has_attribute(&local_name!("stroke")),
+            (Some(s), None) => s != "none" || has_inline_style || orig_el.has_attribute(&local_name!("stroke")),
+            _ => false,
+        };
+        if emit_stroke && let Some(ref s) = stroke_str {
+            let _ = write!(decls, "stroke:{s};");
+        }
+
+        // `stroke-opacity`
+        let emit_stroke_opacity = match parent_inherited {
+            Some(p) => p.stroke_opacity != inherited.stroke_opacity || has_inline_style || orig_el.has_attribute(&local_name!("stroke-opacity")),
+            None => inherited.stroke_opacity != SVGOpacity::Opacity(1.0) || has_inline_style || orig_el.has_attribute(&local_name!("stroke-opacity")),
+        };
+        if emit_stroke_opacity {
+            let _ = write!(decls, "stroke-opacity:{};", format_svg_opacity(&inherited.stroke_opacity));
+        }
+
+        // `stroke-width`
+        let emit_stroke_width = match parent_inherited {
+            Some(p) => p.stroke_width != inherited.stroke_width || has_inline_style || orig_el.has_attribute(&local_name!("stroke-width")),
+            None => inherited.stroke_width != style::values::computed::SVGWidth::one() || has_inline_style || orig_el.has_attribute(&local_name!("stroke-width")),
+        };
+        if emit_stroke_width {
+            let _ = write!(decls, "stroke-width:{};", inherited.stroke_width.to_css_string());
+        }
+
+        // `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`
+        let emit_linecap = match parent_inherited {
+            Some(p) => p.stroke_linecap != inherited.stroke_linecap,
+            None => inherited.stroke_linecap != style::values::computed::StrokeLinecap::Butt,
+        };
+        if emit_linecap {
+            let _ = write!(decls, "stroke-linecap:{};", inherited.stroke_linecap.to_css_string());
+        }
+        let emit_linejoin = match parent_inherited {
+            Some(p) => p.stroke_linejoin != inherited.stroke_linejoin,
+            None => inherited.stroke_linejoin != style::values::computed::StrokeLinejoin::Miter,
+        };
+        if emit_linejoin {
+            let _ = write!(decls, "stroke-linejoin:{};", inherited.stroke_linejoin.to_css_string());
+        }
+        let emit_miterlimit = match parent_inherited {
+            Some(p) => p.stroke_miterlimit != inherited.stroke_miterlimit,
+            None => (inherited.stroke_miterlimit.0 - 4.0).abs() > f32::EPSILON,
+        };
+        if emit_miterlimit {
+            let _ = write!(decls, "stroke-miterlimit:{};", inherited.stroke_miterlimit.0);
+        }
+
+        // `stroke-dasharray`, `stroke-dashoffset`
+        let emit_dasharray = match parent_inherited {
+            Some(p) => p.stroke_dasharray != inherited.stroke_dasharray,
+            None => !matches!(&inherited.stroke_dasharray, SVGStrokeDashArray::Values(v) if v.is_empty()),
+        };
+        if emit_dasharray {
+            let _ = write!(decls, "stroke-dasharray:{};", inherited.stroke_dasharray.to_css_string());
+        }
+        let emit_dashoffset = match parent_inherited {
+            Some(p) => p.stroke_dashoffset != inherited.stroke_dashoffset,
+            None => inherited.stroke_dashoffset != style::values::computed::SVGLength::zero(),
+        };
+        if emit_dashoffset {
+            let _ = write!(decls, "stroke-dashoffset:{};", inherited.stroke_dashoffset.to_css_string());
+        }
+
+        if is_root_svg {
+            // Servo's outer display list already applies CSS `opacity` on the root `<svg>`
+            // fragment; avoid double-applying an inline `opacity` inside `usvg`.
+            if has_inline_style || orig_el.has_attribute(&local_name!("opacity")) {
+                decls.push_str("opacity:1;");
+            }
+        } else {
+            let opacity = style.get_effects().opacity;
+            if (opacity - 1.0).abs() > f32::EPSILON || has_inline_style || orig_el.has_attribute(&local_name!("opacity")) {
+                let _ = write!(decls, "opacity:{opacity};");
+            }
+            let visibility = style.get_inherited_box().visibility;
+            let parent_visibility = parent_style.map(|p| p.get_inherited_box().visibility);
+            if parent_visibility.map_or(visibility != Visibility::Visible, |pv| pv != visibility) {
+                let _ = write!(decls, "visibility:{};", visibility.to_css_string());
+            }
+            if orig_el.local_name() == &local_name!("stop") {
+                let svg = style.get_svg();
+                let stop_color = format_svg_color(&svg.stop_color.resolve_to_absolute(&current_color));
+                let _ = write!(decls, "stop-color:{stop_color};stop-opacity:{};", svg.stop_opacity);
+            }
+        }
+
+        if !decls.is_empty() {
+            let existing = cloned_el.get_string_attribute(&local_name!("style"));
+            let merged = if existing.is_empty() {
+                decls
+            } else {
+                let existing_view = existing.str();
+                let trimmed: &str = &existing_view;
+                if trimmed.trim_end().ends_with(';') {
+                    format!("{trimmed}{decls}")
+                } else {
+                    format!("{trimmed};{decls}")
+                }
+            };
+            cloned_el.set_attribute(cx, &local_name!("style"), AttrValue::String(merged));
+        }
+    }
+
+    fn ensure_xlink_namespace_if_needed(cx: &mut JSContext, root_node: &Node) {
+        let Some(root_el) = root_node.downcast::<Element>() else {
+            return;
+        };
+        let has_xlink_ns = root_el.attrs().borrow().iter().any(|attr| {
+            attr.namespace() == &ns!(xmlns) && attr.local_name() == &local_name!("xlink")
+        });
+        if has_xlink_ns {
+            return;
+        }
+        let uses_xlink = root_node.traverse_preorder(ShadowIncluding::No).any(|node| {
+            node.downcast::<Element>().is_some_and(|el| {
+                el.attrs()
+                    .borrow()
+                    .iter()
+                    .any(|attr| attr.namespace() == &ns!(xlink))
+            })
+        });
+        if uses_xlink {
+            root_el.set_attribute_with_namespace(
+                cx,
+                local_name!("xlink"),
+                AttrValue::String("http://www.w3.org/1999/xlink".to_string()),
+                LocalName::from("xmlns:xlink"),
+                ns!(xmlns),
+                Some(Prefix::from("xmlns")),
+            );
+        }
     }
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
@@ -168,10 +485,11 @@ impl SVGSVGElement {
             CloneChildrenFlag::CloneChildren,
             None,
         );
+        Self::apply_computed_styles_recursive(cx, referenced_node, &cloned_node, false, None);
         let _ = root_node.AppendChild(cx, &cloned_node);
     }
 
-    fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
+    fn evict_cached_image_entries(&self) {
         let owner_window = self.owner_window();
         owner_window
             .image_cache()
@@ -184,7 +502,10 @@ impl SVGSVGElement {
                 &None,
             );
         }
+    }
 
+    fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
+        self.evict_cached_image_entries();
         *self.cached_serialized_data_url.borrow_mut() = None;
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
@@ -260,6 +581,17 @@ impl VirtualMethods for SVGSVGElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
 
+        if attr.local_name() == &local_name!("viewBox") {
+            let ratio = match mutation {
+                AttributeMutation::Set(_) => {
+                    let value = DOMString::from(&**attr.value());
+                    self.ratio_from_view_box(Some(&value))
+                },
+                AttributeMutation::Removed => None,
+            };
+            self.viewbox_ratio.set(ratio);
+        }
+
         self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
     }
 
@@ -327,5 +659,20 @@ impl VirtualMethods for SVGSVGElement {
         }
 
         self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+    }
+
+    fn cloning_steps(
+        &self,
+        cx: &mut JSContext,
+        copy: &Node,
+        maybe_doc: Option<&Document>,
+        clone_children: CloneChildrenFlag,
+    ) {
+        if let Some(s) = self.super_type() {
+            s.cloning_steps(cx, copy, maybe_doc, clone_children);
+        }
+        if let Some(copy_svg) = copy.downcast::<SVGSVGElement>() {
+            copy_svg.viewbox_ratio.set(self.viewbox_ratio.get());
+        }
     }
 }

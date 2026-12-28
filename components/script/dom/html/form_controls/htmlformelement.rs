@@ -82,7 +82,9 @@ use crate::dom::html::links::relations::{
     LinkRelations, get_element_target, valid_navigable_target_name_or_keyword,
 };
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeFlags, NodeTraits, UnbindContext, VecPreOrderInsertionHelper};
+use crate::dom::node::{
+    BindContext, Node, NodeFlags, NodeTraits, UnbindContext, VecPreOrderInsertionHelper,
+};
 use crate::dom::nodelist::{NodeList, RadioListMode};
 use crate::dom::radionodelist::RadioNodeList;
 use crate::dom::submitevent::SubmitEvent;
@@ -1863,6 +1865,13 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
         let node = elem.upcast::<Node>();
         let old_owner = self.form_owner();
         let has_form_id = elem.has_attribute(&local_name!("form"));
+        if old_owner.is_none() &&
+            !has_form_id &&
+            node.is_in_a_document_tree() &&
+            node.owner_document_unrooted(cx.no_gc()).form_element_count() == 0
+        {
+            return;
+        }
         let nearest_form_ancestor = node
             .ancestors_unrooted(cx.no_gc())
             .find_map(UnrootedDom::downcast::<HTMLFormElement>)
@@ -1947,9 +1956,9 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
     /// <https://html.spec.whatwg.org/multipage/#association-of-controls-and-forms>
     fn register_if_necessary(&self) {
         let elem = self.to_element();
-        let form_id = elem
-            .get_attribute_string_ref(&local_name!("form"))
-            .unwrap_or_default();
+        let Some(form_id) = elem.get_attribute_string_ref(&local_name!("form")) else {
+            return;
+        };
 
         let form_id = form_id.value();
         let node = elem.upcast::<Node>();
@@ -1962,9 +1971,9 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
 
     fn unregister_if_necessary(&self) {
         let elem = self.to_element();
-        let form_id = elem
-            .get_attribute_string_ref(&local_name!("form"))
-            .unwrap_or_default();
+        let Some(form_id) = elem.get_attribute_string_ref(&local_name!("form")) else {
+            return;
+        };
 
         let form_id = form_id.value();
         if self.is_listed() && !form_id.is_empty() {
@@ -1986,6 +1995,14 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
         node.set_flag(NodeFlags::PARSER_ASSOCIATED_FORM_OWNER, false);
 
         if !must_skip_reset {
+            let no_gc = cx.no_gc();
+            if self.form_owner_unrooted(no_gc).is_none() &&
+                node.is_in_a_document_tree() &&
+                node.owner_document_unrooted(no_gc).form_element_count() == 0 &&
+                !elem.has_attribute(&local_name!("form"))
+            {
+                return;
+            }
             self.form_attribute_mutated(cx, AttributeMutation::Set(None));
         }
     }
@@ -1998,7 +2015,9 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
             .form_owner()
             .is_none_or(|form| element.is_in_same_home_subtree(&*form));
 
-        self.unregister_if_necessary();
+        if has_form_attr {
+            self.unregister_if_necessary();
+        }
 
         // Since this control has been unregistered from the id->listener map
         // in the previous step, reset_form_owner will not be invoked on it
@@ -2077,8 +2096,26 @@ impl VirtualMethods for HTMLFormElement {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
     }
 
+    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
+        self.super_type().unwrap().bind_to_tree(cx, context);
+
+        if self.upcast::<Node>().is_in_a_document_tree() {
+            self.owner_document_unrooted(cx.no_gc())
+                .increment_form_element_count();
+        }
+    }
+
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
         self.super_type().unwrap().unbind_from_tree(cx, context);
+
+        if context.tree_is_in_a_document_tree &&
+            self.upcast::<Node>()
+                .containing_shadow_root_unrooted(cx.no_gc())
+                .is_none()
+        {
+            self.owner_document_unrooted(cx.no_gc())
+                .decrement_form_element_count();
+        }
 
         // Collect the controls to reset because reset_form_owner
         // will mutably borrow self.controls

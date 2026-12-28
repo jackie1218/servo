@@ -2345,7 +2345,11 @@ impl VirtualMethods for HTMLElement {
             .attribute_mutated(cx, attr, mutation);
         let element = self.as_element();
         match (attr.local_name(), mutation) {
-            (&local_name!("accesskey"), ..) => {
+            (&local_name!("accesskey"), mutation) => {
+                self.upcast::<Node>().set_flag(
+                    NodeFlags::HAS_ACCESSKEY_ATTRIBUTE,
+                    !matches!(mutation, AttributeMutation::Removed),
+                );
                 self.update_assigned_access_key();
             },
             // https://html.spec.whatwg.org/multipage/#the-popover-attribute
@@ -2425,7 +2429,7 @@ impl VirtualMethods for HTMLElement {
             super_type.bind_to_tree(cx, context);
         }
         self.element.invalidate_disabled_state(cx);
-        if self.element.has_attribute(&local_name!("accesskey")) {
+        if self.upcast::<Node>().get_flag(NodeFlags::HAS_ACCESSKEY_ATTRIBUTE) {
             self.update_assigned_access_key();
         }
     }
@@ -2435,7 +2439,7 @@ impl VirtualMethods for HTMLElement {
             super_type.unbind_from_tree(cx, context);
         }
         self.element.invalidate_disabled_state(cx);
-        if self.as_element().has_attribute(&local_name!("accesskey")) {
+        if self.upcast::<Node>().get_flag(NodeFlags::HAS_ACCESSKEY_ATTRIBUTE) {
             self.owner_document()
                 .event_handler()
                 .unassign_access_key(self);
@@ -2444,7 +2448,8 @@ impl VirtualMethods for HTMLElement {
         // https://html.spec.whatwg.org/multipage/#dom-trees
         // > If removedNode's popover attribute is not in the No Popover state, then run the hide
         // > popover algorithm given removedNode, false, false, false, and null.
-        if self.popover_state() != PopoverState::NoPopover {
+        // `hide_popover` immediately returns when the popover is not currently showing.
+        if self.as_element().popover_visibility_state_showing() {
             let _ = self.hide_popover(cx, false, false, false, None);
         }
     }

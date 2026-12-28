@@ -1202,6 +1202,9 @@ fn run_upgrade_constructor(
 
 /// <https://html.spec.whatwg.org/multipage/#concept-try-upgrade>
 pub(crate) fn try_upgrade_element(cx: &JSContext, element: &Element) {
+    if element.get_custom_element_state() != CustomElementState::Undefined {
+        return;
+    }
     // Step 1. Let definition be the result of looking up a custom element
     // definition given element's custom element registry, element's namespace,
     // element's local name, and element's is value.
@@ -1579,10 +1582,11 @@ pub(crate) fn is_valid_custom_element_name(name: &str) -> bool {
     // - name does not contain any ASCII upper alphas;
     // - name contains a U+002D (-); and
     // - name is not one of the following: [see list below]
-    is_valid_element_local_name(name) &&
-        name.starts_with(|c: char| c.is_ascii_lowercase()) &&
-        !name.contains(|c: char| c.is_ascii_uppercase()) &&
-        name.contains('-') &&
+    let bytes = name.as_bytes();
+    bytes.contains(&b'-') &&
+        bytes.first().is_some_and(|b| b.is_ascii_lowercase()) &&
+        !bytes.iter().any(|b| b.is_ascii_uppercase()) &&
+        is_valid_element_local_name(name) &&
         !matches!(
             name,
             "annotation-xml" |

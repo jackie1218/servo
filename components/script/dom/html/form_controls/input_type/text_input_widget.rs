@@ -49,6 +49,9 @@ impl TextInputWidget {
         cx: &mut JSContext,
         element: &(impl TextControlElement + DerivedFrom<Element>),
     ) {
+        if self.shadow_tree.borrow().is_none() && element.placeholder_text().is_empty() {
+            return;
+        }
         self.ensure_shadow_tree(cx, element.upcast())
             .update_placeholder(cx, element);
     }

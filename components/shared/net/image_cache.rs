@@ -42,6 +42,12 @@ pub struct VectorImage {
     pub id: VectorImageId,
     pub svg_id: Option<Uuid>,
     pub metadata: ImageMetadata,
+    /// Natural width in CSS px if the root `<svg>` specifies an absolute `width`.
+    pub natural_width: Option<f32>,
+    /// Natural height in CSS px if the root `<svg>` specifies an absolute `height`.
+    pub natural_height: Option<f32>,
+    /// Natural aspect ratio (`width / height`) from explicit dimensions or `viewBox`.
+    pub natural_ratio: Option<f32>,
     pub cors_status: CorsStatus,
     pub load_time: Option<CrossProcessInstant>,
 }

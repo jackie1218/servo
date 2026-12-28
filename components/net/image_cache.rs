@@ -88,11 +88,64 @@ const MAX_SVG_PIXMAP_DIMENSION: u32 = 5000;
 // Helper functions.
 // ======================================================================
 
+fn has_absolute_svg_length_attr(svg_node: usvg::roxmltree::Node, attr_name: &str) -> bool {
+    let Some(raw) = svg_node.attribute(attr_name) else {
+        return false;
+    };
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    // Per SVG 2 / CSS Images 3, only literal numbers or absolute CSS length units
+    // establish a natural width/height on an `<svg>` image (percentages like `100%`,
+    // relative units, or `auto` do not).
+    let lower = s.to_ascii_lowercase();
+    let number_part = lower
+        .strip_suffix("px")
+        .or_else(|| lower.strip_suffix("in"))
+        .or_else(|| lower.strip_suffix("cm"))
+        .or_else(|| lower.strip_suffix("mm"))
+        .or_else(|| lower.strip_suffix("pt"))
+        .or_else(|| lower.strip_suffix("pc"))
+        .or_else(|| lower.strip_suffix('q'))
+        .unwrap_or(&lower)
+        .trim();
+    number_part
+        .parse::<f64>()
+        .is_ok_and(|value| value.is_finite() && value >= 0.0)
+}
+
+fn parse_svg_viewbox_ratio(svg_node: usvg::roxmltree::Node) -> Option<f32> {
+    let view_box = svg_node.attribute("viewBox")?;
+    let mut iter = view_box
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|part| !part.is_empty());
+    let _min_x = iter.next()?.parse::<f64>().ok()?;
+    let _min_y = iter.next()?.parse::<f64>().ok()?;
+    let width = iter.next()?.parse::<f64>().ok()?;
+    let height = iter.next()?.parse::<f64>().ok()?;
+    if iter.next().is_some() {
+        return None;
+    }
+    if width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite() {
+        Some((width / height) as f32)
+    } else {
+        None
+    }
+}
+
+struct ParsedSvgDocument {
+    svg_tree: usvg::Tree,
+    natural_width: Option<f32>,
+    natural_height: Option<f32>,
+    natural_ratio: Option<f32>,
+}
+
 fn parse_svg_document_in_memory(
     bytes: &[u8],
     usvg_options: Arc<usvg::Options>,
     font_resolver: Arc<dyn FontResolver>,
-) -> Result<usvg::Tree, &'static str> {
+) -> Result<ParsedSvgDocument, &'static str> {
     let image_string_href_resolver =
         Box::new(move |_: &str, _: &usvg::Options, _: &usvg::Resolvers| {
             // Do not try to load `href` in <image> as local file path.
@@ -106,11 +159,63 @@ fn parse_svg_document_in_memory(
         font: font_resolver.as_ref(),
     };
 
-    usvg::Tree::from_data(bytes, &usvg_options, &resolvers)
+    // For uncompressed UTF-8 SVG, parse XML once via `roxmltree` so we can inspect
+    // the root `<svg>` attributes for natural dimensions before handing off to `usvg`.
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            let xml_opt = usvg::roxmltree::ParsingOptions {
+                allow_dtd: true,
+                ..Default::default()
+            };
+            let xml = usvg::roxmltree::Document::parse_with_options(text, xml_opt)
+                .map_err(usvg::Error::ParsingFailed)
+                .inspect_err(|error| {
+                    warn!("Error when parsing SVG data: {error}");
+                })
+                .map_err(|_| "Not a valid SVG document")?;
+
+            let root = xml.root_element();
+            let has_width = has_absolute_svg_length_attr(root, "width");
+            let has_height = has_absolute_svg_length_attr(root, "height");
+            let viewbox_ratio = parse_svg_viewbox_ratio(root);
+
+            let svg_tree = usvg::Tree::from_xmltree(&xml, &usvg_options, &resolvers)
+                .inspect_err(|error| {
+                    warn!("Error when parsing SVG data: {error}");
+                })
+                .map_err(|_| "Not a valid SVG document")?;
+
+            let tree_size = svg_tree.size();
+            let natural_width = has_width.then_some(tree_size.width());
+            let natural_height = has_height.then_some(tree_size.height());
+            let natural_ratio = match (natural_width, natural_height) {
+                (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+                _ => viewbox_ratio,
+            };
+
+            return Ok(ParsedSvgDocument {
+                svg_tree,
+                natural_width,
+                natural_height,
+                natural_ratio,
+            });
+        }
+    }
+
+    let svg_tree = usvg::Tree::from_data(bytes, &usvg_options, &resolvers)
         .inspect_err(|error| {
             warn!("Error when parsing SVG data: {error}");
         })
-        .map_err(|_| "Not a valid SVG document")
+        .map_err(|_| "Not a valid SVG document")?;
+    let tree_size = svg_tree.size();
+    let natural_ratio = (tree_size.width() > 0.0 && tree_size.height() > 0.0)
+        .then_some(tree_size.width() / tree_size.height());
+    Ok(ParsedSvgDocument {
+        svg_tree,
+        natural_width: Some(tree_size.width()),
+        natural_height: Some(tree_size.height()),
+        natural_ratio,
+    })
 }
 
 fn decode_bytes_sync(
@@ -133,9 +238,12 @@ fn decode_bytes_sync(
     let image = if is_svg_document {
         parse_svg_document_in_memory(bytes, usvg_options, font_resolver)
             .ok()
-            .map(|svg_tree| {
+            .map(|parsed| {
                 RasterOrVectorImage::Vector(VectorImageData {
-                    svg_tree: Arc::new(svg_tree),
+                    svg_tree: Arc::new(parsed.svg_tree),
+                    natural_width: parsed.natural_width,
+                    natural_height: parsed.natural_height,
+                    natural_ratio: parsed.natural_ratio,
                     cors_status: cors,
                 })
             })
@@ -271,6 +379,9 @@ impl CompletedLoad {
 struct VectorImageData {
     #[conditional_malloc_size_of]
     svg_tree: Arc<usvg::Tree>,
+    natural_width: Option<f32>,
+    natural_height: Option<f32>,
+    natural_ratio: Option<f32>,
     cors_status: CorsStatus,
 }
 
@@ -719,6 +830,9 @@ impl ImageCacheStore {
                     id: key,
                     svg_id: None,
                     metadata,
+                    natural_width: vector_image.natural_width,
+                    natural_height: vector_image.natural_height,
+                    natural_ratio: vector_image.natural_ratio,
                     cors_status: vector_image.cors_status,
                     load_time: pending_load.response_end,
                 };
@@ -1144,9 +1258,10 @@ impl ImageCache for ImageCacheImpl {
 
         let store = self.store.clone();
         self.thread_pool.spawn(move || {
+            let svg_size = vector_image.svg_tree.size();
             let transform = tiny_skia::Transform::from_scale(
-                tinyskia_requested_size.width() as f32 / natural_size.width() as f32,
-                tinyskia_requested_size.height() as f32 / natural_size.height() as f32,
+                tinyskia_requested_size.width() as f32 / svg_size.width(),
+                tinyskia_requested_size.height() as f32 / svg_size.height(),
             );
             let mut pixmap = tiny_skia::Pixmap::new(
                 tinyskia_requested_size.width(),

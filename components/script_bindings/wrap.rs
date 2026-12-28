@@ -70,7 +70,11 @@ unsafe fn wrap_object(
     unsafe {
         assert!(!scope.get().is_null());
         assert!(((*get_object_class(scope.get())).flags & JSCLASS_IS_GLOBAL) != 0);
-        let _ac = JSAutoRealm::new(cx.raw_cx(), scope.get());
+        let _ac = if get_context_realm(cx.raw_cx()) != get_object_realm(scope.get()) {
+            Some(JSAutoRealm::new(cx.raw_cx(), scope.get()))
+        } else {
+            None
+        };
 
         rooted!(&in(cx) let mut canonical_proto = ptr::null_mut::<JSObject>());
         (config.proto_object_fn)(cx, *scope, canonical_proto.handle_mut());
@@ -101,20 +105,29 @@ unsafe fn wrap_object(
 
             assert!(!rval.is_null());
             SetProxyReservedSlot(rval.get(), 0, &PrivateValue(raw));
-        } else {
-            rooted!(&in(cx) let mut proto = ptr::null_mut::<JSObject>());
-            if let Some(given) = given_proto {
-                proto.set(*given);
-                if get_context_realm(cx.raw_cx()) != get_object_realm(*given) {
-                    assert!(JS_WrapObject(cx, proto.handle_mut()));
-                }
+        } else if let Some(given) = given_proto {
+            if get_context_realm(cx.raw_cx()) != get_object_realm(*given) {
+                rooted!(&in(cx) let mut wrapped_proto = *given);
+                assert!(JS_WrapObject(cx, wrapped_proto.handle_mut()));
+                rval.set(JS_NewObjectWithGivenProto(
+                    cx,
+                    Some(config.class.unwrap()),
+                    wrapped_proto.handle(),
+                ));
             } else {
-                proto.set(*canonical_proto);
+                rval.set(JS_NewObjectWithGivenProto(
+                    cx,
+                    Some(config.class.unwrap()),
+                    given,
+                ));
             }
+            assert!(!rval.is_null());
+            JS_SetReservedSlot(rval.get(), DOM_OBJECT_SLOT, &PrivateValue(raw));
+        } else {
             rval.set(JS_NewObjectWithGivenProto(
                 cx,
                 Some(config.class.unwrap()),
-                proto.handle(),
+                canonical_proto.handle(),
             ));
             assert!(!rval.is_null());
             JS_SetReservedSlot(rval.get(), DOM_OBJECT_SLOT, &PrivateValue(raw));

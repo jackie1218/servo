@@ -73,6 +73,11 @@ impl SpecificInputType for CheckboxInputType {
     }
 
     fn update_shadow_tree(&self, cx: &mut JSContext, input: &HTMLInputElement) {
+        if input.upcast::<crate::dom::element::Element>().shadow_root().is_none() &&
+            input.upcast::<Node>().get_first_child_unrooted(cx.no_gc()).is_none()
+        {
+            return;
+        }
         self.text_value_widget
             .borrow()
             .update_shadow_tree(cx, input)

@@ -21,7 +21,7 @@ use script_traits::MouseButtons;
 use servo_base::generic_channel::GenericCallback;
 use servo_base::id::WebViewId;
 use servo_base::text::{AssumeUnder4GB, RangeAny, Utf8CodeUnits, Utf16CodeUnits, Utf32CodeUnits};
-use servo_base::{Rope, RopeIndex, RopeMovement, RopeSlice};
+use servo_base::{Rope, RopeIndex, RopeMovement};
 
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::str::DOMString;
@@ -99,16 +99,198 @@ pub enum Lines {
 
 impl Lines {
     fn normalize(&self, contents: impl Into<String>) -> String {
-        let contents = contents.into().replace("\r\n", "\n");
+        let contents = contents.into();
+        if !contents.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+            return contents;
+        }
+        let contents = contents.replace("\r\n", "\n");
         match self {
             Self::Multiple => {
                 // https://html.spec.whatwg.org/multipage/#textarea-line-break-normalisation-transformation
-                contents.replace("\r", "\n")
+                contents.replace('\r', "\n")
             },
             // https://infra.spec.whatwg.org/#strip-newlines
             //
             // Browsers generally seem to convert newlines to spaces, so we do the same.
             Lines::Single => contents.replace(['\r', '\n'], " "),
+        }
+    }
+}
+
+/// Storage backing [`TextInput`]. Most `<input>` elements hold a single line (or empty string)
+/// and are never interactively edited, so keeping them in a plain `String` avoids allocating
+/// `Vec<String>` and running `Rope::new` (`split('\n')` + `format!`) on every `<input>`.
+#[derive(MallocSizeOf)]
+enum TextInputBuffer {
+    SingleLine(String),
+    Rope(Rope),
+}
+
+impl TextInputBuffer {
+    fn new(contents: DOMString) -> Self {
+        if !contents.str().as_bytes().contains(&b'\n') {
+            Self::SingleLine(String::from(contents))
+        } else {
+            Self::Rope(Rope::new(contents))
+        }
+    }
+
+    fn as_rope_mut(&mut self) -> &mut Rope {
+        if let Self::SingleLine(s) = self {
+            let owned = std::mem::take(s);
+            *self = Self::Rope(Rope::new(owned));
+        }
+        match self {
+            Self::Rope(rope) => rope,
+            Self::SingleLine(_) => unreachable!(),
+        }
+    }
+
+    #[inline]
+    fn first_index(&self) -> RopeIndex {
+        RopeIndex::new(0, 0)
+    }
+
+    #[inline]
+    fn last_index(&self) -> RopeIndex {
+        match self {
+            Self::SingleLine(s) => RopeIndex::new(0, s.len()),
+            Self::Rope(r) => r.last_index(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::SingleLine(s) => s.is_empty(),
+            Self::Rope(r) => r.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn len_utf16(&self) -> Utf16CodeUnits {
+        match self {
+            Self::SingleLine(s) => Utf16CodeUnits::length_of(AssumeUnder4GB, s),
+            Self::Rope(r) => r.len_utf16(),
+        }
+    }
+
+    #[inline]
+    fn len_utf8(&self) -> Utf8CodeUnits {
+        match self {
+            Self::SingleLine(s) => Utf8CodeUnits(s.len().min(u32::MAX as usize) as u32),
+            Self::Rope(r) => r.index_to_utf8_offset(r.last_index()),
+        }
+    }
+
+    #[inline]
+    fn contents(&self) -> DOMString {
+        match self {
+            Self::SingleLine(s) => DOMString::from(s.as_str()),
+            Self::Rope(r) => r.contents().into(),
+        }
+    }
+
+    #[inline]
+    fn normalize_index(&self, rope_index: RopeIndex) -> RopeIndex {
+        match self {
+            Self::SingleLine(s) => {
+                if rope_index.line == 0 && rope_index.code_point == 0 {
+                    return rope_index;
+                }
+                let mut code_point = rope_index.code_point.min(s.len());
+                while code_point < s.len() && !s.is_char_boundary(code_point) {
+                    code_point += 1;
+                }
+                RopeIndex::new(0, code_point)
+            },
+            Self::Rope(r) => r.normalize_index(rope_index),
+        }
+    }
+
+    #[inline]
+    fn index_to_utf16_offset(&self, index: RopeIndex) -> Utf16CodeUnits {
+        match self {
+            Self::SingleLine(s) => {
+                let end = self.normalize_index(index).code_point;
+                Utf16CodeUnits::length_of(AssumeUnder4GB, &s[..end])
+            },
+            Self::Rope(r) => r.index_to_utf16_offset(index),
+        }
+    }
+
+    #[inline]
+    fn index_to_utf8_offset(&self, index: RopeIndex) -> Utf8CodeUnits {
+        match self {
+            Self::SingleLine(_s) => {
+                let end = self.normalize_index(index).code_point;
+                Utf8CodeUnits(end.min(u32::MAX as usize) as u32)
+            },
+            Self::Rope(r) => r.index_to_utf8_offset(index),
+        }
+    }
+
+    #[inline]
+    fn index_to_character_offset(&self, index: RopeIndex) -> Utf32CodeUnits {
+        match self {
+            Self::SingleLine(s) => {
+                let end = self.normalize_index(index).code_point;
+                Utf32CodeUnits(s[..end].chars().count().min(u32::MAX as usize) as u32)
+            },
+            Self::Rope(r) => r.index_to_character_offset(index),
+        }
+    }
+
+    #[inline]
+    fn utf16_offset_to_utf8_offset(&self, utf16_offset: Utf16CodeUnits) -> Utf8CodeUnits {
+        match self {
+            Self::SingleLine(s) => utf16_offset.to_utf8_code_units_in(AssumeUnder4GB, s),
+            Self::Rope(r) => r.utf16_offset_to_utf8_offset(utf16_offset),
+        }
+    }
+
+    #[inline]
+    fn utf8_offset_to_rope_index(&self, utf8_offset: Utf8CodeUnits) -> RopeIndex {
+        match self {
+            Self::SingleLine(s) => {
+                let offset = usize::from(utf8_offset);
+                if offset >= s.len() {
+                    RopeIndex::new(0, s.len())
+                } else {
+                    self.normalize_index(RopeIndex::new(0, offset))
+                }
+            },
+            Self::Rope(r) => r.utf8_offset_to_rope_index(utf8_offset),
+        }
+    }
+
+    fn slice_to_string(&self, start: RopeIndex, end: RopeIndex) -> String {
+        match self {
+            Self::SingleLine(s) => {
+                let start = self.normalize_index(start).code_point;
+                let end = self.normalize_index(end).code_point;
+                if start >= end {
+                    String::new()
+                } else {
+                    s[start..end].to_owned()
+                }
+            },
+            Self::Rope(r) => r.slice(Some(start), Some(end)).into(),
+        }
+    }
+
+    fn slice_len_utf16(&self, start: RopeIndex, end: RopeIndex) -> Utf16CodeUnits {
+        match self {
+            Self::SingleLine(s) => {
+                let start = self.normalize_index(start).code_point;
+                let end = self.normalize_index(end).code_point;
+                if start >= end {
+                    Utf16CodeUnits(0)
+                } else {
+                    Utf16CodeUnits::length_of(AssumeUnder4GB, &s[start..end])
+                }
+            },
+            Self::Rope(r) => r.slice(Some(start), Some(end)).len_utf16(),
         }
     }
 }
@@ -130,7 +312,7 @@ struct CompositionRange {
 #[derive(JSTraceable, MallocSizeOf)]
 pub struct TextInput<T: ClipboardProvider> {
     #[no_trace]
-    rope: Rope,
+    rope: TextInputBuffer,
 
     /// The type of [`TextInput`] this is. When in multi-line mode, the [`TextInput`] will
     /// automatically split all inserted text into lines and incorporate them into
@@ -224,7 +406,7 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// Instantiate a new text input control
     pub fn new(lines: Lines, initial: DOMString, clipboard_provider: T) -> TextInput<T> {
         Self {
-            rope: Rope::new(initial),
+            rope: TextInputBuffer::new(initial),
             mode: lines,
             edit_point: Default::default(),
             selection_origin: None,
@@ -405,13 +587,10 @@ impl<T: ClipboardProvider> TextInput<T> {
         }
     }
 
-    fn selection_slice(&self) -> RopeSlice<'_> {
-        self.rope
-            .slice(Some(self.selection_start()), Some(self.selection_end()))
-    }
-
     pub(crate) fn selection_content(&self) -> Option<String> {
-        let text: String = self.selection_slice().into();
+        let text = self
+            .rope
+            .slice_to_string(self.selection_start(), self.selection_end());
         if text.is_empty() {
             return None;
         }
@@ -420,7 +599,8 @@ impl<T: ClipboardProvider> TextInput<T> {
 
     /// The length of the selected text in UTF-16 code units.
     fn selection_utf16_len(&self) -> Utf16CodeUnits {
-        self.selection_slice().len_utf16()
+        self.rope
+            .slice_len_utf16(self.selection_start(), self.selection_end())
     }
 
     /// Replace the current selection with the given [`DOMString`]. If the [`Rope`] is in
@@ -447,7 +627,10 @@ impl<T: ClipboardProvider> TextInput<T> {
 
         let start = self.selection_start();
         let end = self.selection_end();
-        let end_index_of_insertion = self.rope.replace_range(start..end, string_to_insert);
+        let end_index_of_insertion = self
+            .rope
+            .as_rope_mut()
+            .replace_range(start..end, string_to_insert);
 
         self.was_last_change_by_set_content = false;
         self.clear_selection();
@@ -463,7 +646,10 @@ impl<T: ClipboardProvider> TextInput<T> {
         // the edit point from its position.
         if matches!(movement, RopeMovement::Line) || !self.has_uncollapsed_selection() {
             self.clear_selection();
-            self.edit_point = self.rope.move_by(self.edit_point, movement, amount);
+            self.edit_point = self
+                .rope
+                .as_rope_mut()
+                .move_by(self.edit_point, movement, amount);
             return;
         }
 
@@ -480,7 +666,10 @@ impl<T: ClipboardProvider> TextInput<T> {
 
     pub fn modify_selection(&mut self, amount: isize, movement: RopeMovement) {
         let old_edit_point = self.edit_point;
-        self.edit_point = self.rope.move_by(old_edit_point, movement, amount);
+        self.edit_point = self
+            .rope
+            .as_rope_mut()
+            .move_by(old_edit_point, movement, amount);
 
         if self.selection_origin.is_none() {
             self.selection_origin = Some(old_edit_point);
@@ -561,12 +750,10 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// `None` if there was no active composition.
     pub fn end_composition(&mut self) -> Option<String> {
         self.composition_range.take().map(|range| {
-            self.rope
-                .slice(
-                    Some(self.rope.normalize_index(range.start)),
-                    Some(self.rope.normalize_index(range.end)),
-                )
-                .into()
+            self.rope.slice_to_string(
+                self.rope.normalize_index(range.start),
+                self.rope.normalize_index(range.end),
+            )
         })
     }
 
@@ -733,12 +920,12 @@ impl<T: ClipboardProvider> TextInput<T> {
         true
     }
 
-    fn edit_point_for_hit_test_result(&self, hit_test_result: &HitTestResult) -> RopeIndex {
+    fn edit_point_for_hit_test_result(&mut self, hit_test_result: &HitTestResult) -> RopeIndex {
         hit_test_result
             .dom_position_for_selection
             .as_ref()
             .map(|boundary| {
-                self.rope.move_by(
+                self.rope.as_rope_mut().move_by(
                     Default::default(),
                     RopeMovement::Character,
                     boundary.utf32_offset().0 as isize,
@@ -759,7 +946,7 @@ impl<T: ClipboardProvider> TextInput<T> {
             .owner_window()
             .text_index_query_on_node_for_event(cx, element.upcast(), point_in_viewport)
             .map(|(_, character_offset)| {
-                self.rope.move_by(
+                self.rope.as_rope_mut().move_by(
                     Default::default(),
                     RopeMovement::Character,
                     character_offset.0 as isize,
@@ -785,8 +972,13 @@ impl<T: ClipboardProvider> TextInput<T> {
         let selection_changed = match MouseButtonSelectionAction::from_mouse_event(mouse_event) {
             Some(MouseButtonSelectionAction::SelectRange(granularity)) => {
                 let boundaries = match granularity {
-                    SegmentGranularity::Word => self.rope.relevant_word_boundaries(self.edit_point),
-                    SegmentGranularity::HardLineBreak => self.rope.line_boundaries(self.edit_point),
+                    SegmentGranularity::Word => self
+                        .rope
+                        .as_rope_mut()
+                        .relevant_word_boundaries(self.edit_point),
+                    SegmentGranularity::HardLineBreak => {
+                        self.rope.as_rope_mut().line_boundaries(self.edit_point)
+                    },
                 };
                 self.edit_point = boundaries.end;
                 self.selection_origin = Some(boundaries.start);
@@ -827,7 +1019,7 @@ impl<T: ClipboardProvider> TextInput<T> {
 
     /// Get the current contents of the text input. Multiple lines are joined by \n.
     pub fn get_content(&self) -> DOMString {
-        self.rope.contents().into()
+        self.rope.contents()
     }
 
     fn cancel_composition(&mut self) {
@@ -850,7 +1042,19 @@ impl<T: ClipboardProvider> TextInput<T> {
     pub fn set_content(&mut self, content: DOMString) {
         self.cancel_composition();
 
-        self.rope = Rope::new(content.str().replace("\r\n", "\n").replace("\r", "\n"));
+        let (has_cr, has_lf) = {
+            let bytes = content.str();
+            let bytes = bytes.as_bytes();
+            (bytes.contains(&b'\r'), bytes.contains(&b'\n'))
+        };
+        if !has_cr && !has_lf {
+            self.rope = TextInputBuffer::SingleLine(String::from(content));
+        } else if !has_cr {
+            self.rope = TextInputBuffer::Rope(Rope::new(content));
+        } else {
+            self.rope =
+                TextInputBuffer::Rope(Rope::new(content.str().replace("\r\n", "\n").replace('\r', "\n")));
+        }
         self.was_last_change_by_set_content = true;
 
         self.edit_point = self.rope.normalize_index(self.edit_point());
@@ -878,7 +1082,7 @@ impl<T: ClipboardProvider> TextInput<T> {
         mut end: Utf8CodeUnits,
         direction: SelectionDirection,
     ) {
-        let text_end = self.get_content().len_utf8();
+        let text_end = self.rope.len_utf8();
         if end > text_end {
             end = text_end;
         }

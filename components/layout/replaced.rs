@@ -116,6 +116,14 @@ impl NaturalSizes {
         Self::from_width_and_height(width, height)
     }
 
+    pub(crate) fn from_vector_image(vector_image: &VectorImage) -> Self {
+        Self {
+            width: vector_image.natural_width.map(Au::from_f32_px),
+            height: vector_image.natural_height.map(Au::from_f32_px),
+            ratio: vector_image.natural_ratio,
+        }
+    }
+
     pub(crate) fn empty() -> Self {
         Self {
             width: None,
@@ -188,10 +196,13 @@ impl ReplacedContents {
                 if let Some(content_image) = Self::from_content_property(node, context) {
                     return Some(content_image);
                 }
-                (
-                    ReplacedContentKind::Image(image_info),
-                    NaturalSizes::from_natural_size_in_dots(natural_size_in_dots),
-                )
+                let natural_size = match &image_info.image {
+                    Some(Image::Vector(vector_image)) => {
+                        NaturalSizes::from_vector_image(vector_image)
+                    },
+                    _ => NaturalSizes::from_natural_size_in_dots(natural_size_in_dots),
+                };
+                (ReplacedContentKind::Image(image_info), natural_size)
             } else if let Some((canvas_info, natural_size_in_dots)) = node.as_canvas() {
                 (
                     ReplacedContentKind::Canvas(canvas_info),
@@ -355,7 +366,7 @@ impl ReplacedContents {
         let ComputedUrl::Valid(image_url) = image_url else {
             return None;
         };
-        let (image, width, height) = match context.image_resolver.get_or_request_image_or_meta(
+        let (image, natural_size) = match context.image_resolver.get_or_request_image_or_meta(
             node.opaque(),
             image_url.clone().into(),
             LayoutImageDestination::BoxTreeConstruction,
@@ -363,17 +374,30 @@ impl ReplacedContents {
         ) {
             LayoutImageCacheResult::DataAvailable(img_or_meta) => match img_or_meta {
                 ImageOrMetadataAvailable::ImageAvailable { image, .. } => {
-                    if let Image::Raster(image) = &image {
-                        context
-                            .image_resolver
-                            .handle_animated_image(node.opaque(), image.clone());
-                    }
-                    let metadata = image.metadata();
-                    (Some(image), metadata.width as f32, metadata.height as f32)
+                    let natural_size = match &image {
+                        Image::Raster(raster_image) => {
+                            context
+                                .image_resolver
+                                .handle_animated_image(node.opaque(), raster_image.clone());
+                            let metadata = raster_image.metadata;
+                            NaturalSizes::from_width_and_height(
+                                metadata.width as f32,
+                                metadata.height as f32,
+                            )
+                        },
+                        Image::Vector(vector_image) => {
+                            NaturalSizes::from_vector_image(vector_image)
+                        },
+                    };
+                    (Some(image), natural_size)
                 },
-                ImageOrMetadataAvailable::MetadataAvailable(metadata, _id) => {
-                    (None, metadata.width as f32, metadata.height as f32)
-                },
+                ImageOrMetadataAvailable::MetadataAvailable(metadata, _id) => (
+                    None,
+                    NaturalSizes::from_width_and_height(
+                        metadata.width as f32,
+                        metadata.height as f32,
+                    ),
+                ),
             },
             LayoutImageCacheResult::Pending | LayoutImageCacheResult::LoadError => return None,
         };
@@ -388,7 +412,7 @@ impl ReplacedContents {
             is_content_replacement: false,
             selected: Arc::new(AtomicBool::new(node.replaced_is_selected())),
             selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
-            natural_size: NaturalSizes::from_width_and_height(width, height),
+            natural_size,
         })
     }
 
