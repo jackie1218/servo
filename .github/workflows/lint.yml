@@ -55,6 +55,4 @@ jobs:
         run: |
           ./mach clippy --locked --github-annotations -- -- --deny warnings
       - name: Tidy
-        env:
-          CI_PULL_REQUEST_BODY: ${{ github.event.pull_request.body }}
         run: ./mach test-tidy --no-progress --all --github-annotations
