@@ -10,6 +10,7 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use pixels::Snapshot;
 use script_bindings::cformat;
+use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::WebGPUBinding::{
     GPUDeviceMethods, GPUTextureFormat, GPUTextureUsageConstants,
 };
@@ -17,7 +18,9 @@ use script_bindings::reflector::{Reflector, reflect_weak_referenceable_dom_objec
 use script_bindings::trace::RootedTraceableBox;
 use script_webgpu::gpuconvert::convert_texture_descriptor;
 use servo_base::{Epoch, generic_channel};
-use webgpu_traits::{ContextConfiguration, PendingTexture, WebGPU, WebGPUContextId, WebGPURequest};
+use webgpu_traits::{
+    ContextConfiguration, PendingTexture, WebGPU, WebGPUContextId, WebGPUDevice, WebGPURequest,
+};
 use webrender_api::{ImageFormat, ImageKey};
 
 use super::gputexture::GPUTexture;
@@ -33,6 +36,21 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::USVString;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::htmlcanvaselement::HTMLCanvasElement;
+
+/// Number of reusable textures in the canvas swapchain ring.
+/// Three slots safely cover 1 texture rendering on GPU, 1 texture downloading/presenting,
+/// and 1 texture acquired by the next CPU frame without per-frame allocation or `DestroyTexture` stalls.
+const SWAPCHAIN_RING_SIZE: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, MallocSizeOf)]
+struct SwapchainKey {
+    device: WebGPUDevice,
+    width: u32,
+    height: u32,
+    format: GPUTextureFormat,
+    usage: u32,
+    view_formats: Vec<GPUTextureFormat>,
+}
 
 /// <https://gpuweb.github.io/gpuweb/#supported-context-formats>
 fn supported_context_format(format: GPUTextureFormat) -> bool {
@@ -75,6 +93,13 @@ pub(crate) struct GPUCanvasContext {
     texture_descriptor: RefCell<Option<GPUTextureDescriptor>>,
     /// <https://gpuweb.github.io/gpuweb/#dom-gpucanvascontext-currenttexture-slot>
     current_texture: MutNullableDom<GPUTexture>,
+    /// Reusable swapchain ring of up to [`SWAPCHAIN_RING_SIZE`] textures matching [`Self::swapchain_key`].
+    swapchain_ring: DomRefCell<Vec<Dom<GPUTexture>>>,
+    /// Configuration key corresponding to [`Self::swapchain_ring`].
+    #[no_trace]
+    swapchain_key: RefCell<Option<SwapchainKey>>,
+    /// Next slot index in [`Self::swapchain_ring`] to acquire on the next frame.
+    swapchain_next_slot: Cell<usize>,
     /// Set if image is cleared
     /// (usually done by [`GPUCanvasContext::replace_drawing_buffer`])
     cleared: Cell<bool>,
@@ -100,6 +125,9 @@ impl GPUCanvasContext {
             configuration: RefCell::new(None),
             texture_descriptor: RefCell::new(None),
             current_texture: MutNullableDom::default(),
+            swapchain_ring: DomRefCell::new(Vec::new()),
+            swapchain_key: RefCell::new(None),
+            swapchain_next_slot: Cell::new(0),
             cleared: Cell::new(true),
             droppable: DroppableGPUCanvasContext {
                 context_id,
@@ -155,8 +183,10 @@ impl GPUCanvasContext {
             );
         }
 
-        // 1. Expire the current texture of context.
-        self.expire_current_texture(true);
+        // Release the current frame's swapchain texture without destroying it so the
+        // 3-texture swapchain ring can reuse it on future frames without triggering
+        // `DestroyTexture` -> `snatchable_lock.write()` stalls on the WGPU thread.
+        self.current_texture.set(None);
 
         true
     }
@@ -188,33 +218,44 @@ impl GPUCanvasContext {
         }
     }
 
-    /// <https://gpuweb.github.io/gpuweb/#abstract-opdef-expire-the-current-texture>
-    fn expire_current_texture(&self, skip_dirty: bool) {
-        // 1. If context.[[currentTexture]] is not null:
-
-        if let Some(current_texture) = self.current_texture.take() {
-            // 1.2 Set context.[[currentTexture]] to null.
-
-            // 1.1 Call context.[[currentTexture]].destroy()
-            // (without destroying context.[[drawingBuffer]])
-            // to terminate write access to the image.
-            current_texture.Destroy()
-            // we can safely destroy content here,
-            // because we already copied content when doing present
-            // or current texture is getting cleared
+    fn swapchain_key(&self, configuration: &GPUCanvasConfiguration) -> SwapchainKey {
+        let size = self.size();
+        SwapchainKey {
+            device: configuration.device.id(),
+            width: size.width,
+            height: size.height,
+            format: configuration.format,
+            usage: configuration.usage | GPUTextureUsageConstants::COPY_SRC,
+            view_formats: configuration.viewFormats.clone(),
         }
-        // We skip marking the canvas as dirty again if we are already
-        // in the process of updating the rendering.
-        if !skip_dirty {
-            // texture is either cleared or applied to canvas
-            self.mark_as_dirty();
+    }
+
+    fn destroy_swapchain_ring(&self) {
+        let current = self.current_texture.take();
+        let ring: Vec<DomRoot<GPUTexture>> = self
+            .swapchain_ring
+            .borrow_mut()
+            .drain(..)
+            .map(|tex| DomRoot::from_ref(&*tex))
+            .collect();
+        self.swapchain_key.borrow_mut().take();
+        self.swapchain_next_slot.set(0);
+        for tex in ring {
+            if !tex.is_destroyed() {
+                tex.Destroy();
+            }
+        }
+        if let Some(current) = current && !current.is_destroyed() {
+            current.Destroy();
         }
     }
 
     /// <https://gpuweb.github.io/gpuweb/#abstract-opdef-replace-the-drawing-buffer>
     fn replace_drawing_buffer(&self) {
-        // 1. Expire the current texture of context.
-        self.expire_current_texture(false);
+        // 1. Clear the current texture slot without destroying reusable ring textures
+        // (callers that invalidate the configuration/size call `destroy_swapchain_ring`).
+        self.current_texture.set(None);
+        self.mark_as_dirty();
         // 2. Let configuration be context.[[configuration]].
         // 3. Set context.[[drawingBuffer]] to
         // a transparent black image of the same size as context.canvas
@@ -259,6 +300,7 @@ impl CanvasContext for GPUCanvasContext {
 
     /// <https://gpuweb.github.io/gpuweb/#abstract-opdef-update-the-canvas-size>
     fn resize(&self) {
+        self.destroy_swapchain_ring();
         // 1. Replace the drawing buffer of context.
         self.replace_drawing_buffer();
         // 2. Let configuration be context.[[configuration]]
@@ -290,7 +332,7 @@ impl CanvasContext for GPUCanvasContext {
                 .send(WebGPURequest::GetImage {
                     context_id: self.context_id(),
                     // We need to read from the pending texture, if one exists.
-                    pending_texture: self.pending_texture(),
+                    pending_texture: self.pending_texture().map(Box::new),
                     sender,
                 })
                 .ok()?;
@@ -344,6 +386,11 @@ impl GPUCanvasContextMethods<crate::DomTypeHolder> for GPUCanvasContext {
             ));
         }
 
+        let new_key = self.swapchain_key(configuration);
+        if self.swapchain_key.borrow().as_ref() != Some(&new_key) {
+            self.destroy_swapchain_ring();
+        }
+
         // 7. Let this.[[configuration]] to configuration.
         self.configuration.replace(Some(configuration.clone()));
 
@@ -360,7 +407,7 @@ impl GPUCanvasContextMethods<crate::DomTypeHolder> for GPUCanvasContext {
             .0
             .send(WebGPURequest::ValidateTextureDescriptor {
                 device_id: device.id().0,
-                descriptor: wgpu_descriptor,
+                descriptor: Box::new(wgpu_descriptor),
             })
             .expect("Failed to create WebGPU SwapChain");
 
@@ -372,7 +419,9 @@ impl GPUCanvasContextMethods<crate::DomTypeHolder> for GPUCanvasContext {
         // 1. Set this.[[configuration]] to null.
         self.configuration.take();
         // 2. Set this.[[textureDescriptor]] to null.
-        self.current_texture.take();
+        self.texture_descriptor.take();
+        // Destroy all swapchain ring textures on unconfigure.
+        self.destroy_swapchain_ring();
         // 3. Replace the drawing buffer of this.
         self.replace_drawing_buffer();
     }
@@ -402,14 +451,47 @@ impl GPUCanvasContextMethods<crate::DomTypeHolder> for GPUCanvasContext {
         let current_texture = if let Some(current_texture) = self.current_texture.get() {
             current_texture
         } else {
-            // If this.[[currentTexture]] is null:
-            // 4.1. Replace the drawing buffer of this.
-            self.replace_drawing_buffer();
-            // 4.2. Set this.[[currentTexture]] to the result of calling device.createTexture() with this.[[textureDescriptor]],
-            // except with the GPUTexture’s underlying storage pointing to this.[[drawingBuffer]].
-            let current_texture = device.CreateTexture(cx, texture_descriptor)?;
-            self.current_texture.set(Some(&current_texture));
+            // Acquire the next texture from the 3-texture swapchain ring for matching
+            // `(device, size, format, usage, view_formats)`, lazily allocating up to
+            // `SWAPCHAIN_RING_SIZE` textures on startup/resize/reconfigure.
+            let key = self.swapchain_key(configuration);
+            if self.swapchain_key.borrow().as_ref() != Some(&key) {
+                self.destroy_swapchain_ring();
+                *self.swapchain_key.borrow_mut() = Some(key);
+            }
 
+            let (slot, existing) = {
+                let ring = self.swapchain_ring.borrow();
+                let slot = if ring.len() < SWAPCHAIN_RING_SIZE {
+                    ring.len()
+                } else {
+                    self.swapchain_next_slot.get() % SWAPCHAIN_RING_SIZE
+                };
+                let existing = ring
+                    .get(slot)
+                    .map(|tex| DomRoot::from_ref(&**tex))
+                    .filter(|tex| !tex.is_destroyed());
+                (slot, existing)
+            };
+
+            let current_texture = if let Some(tex) = existing {
+                tex
+            } else {
+                let tex = device.CreateTexture(cx, texture_descriptor)?;
+                let mut ring = self.swapchain_ring.borrow_mut();
+                if slot < ring.len() {
+                    ring[slot] = Dom::from_ref(&*tex);
+                } else {
+                    ring.push(Dom::from_ref(&*tex));
+                }
+                tex
+            };
+
+            self.swapchain_next_slot
+                .set((slot + 1) % SWAPCHAIN_RING_SIZE);
+            self.current_texture.set(Some(&current_texture));
+            // Mark canvas dirty so `Document::update_the_rendering` presents this frame.
+            self.mark_as_dirty();
             // The content of the texture is the content of the canvas.
             self.cleared.set(false);
 

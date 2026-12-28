@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
+
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
 use log::warn;
@@ -64,6 +66,7 @@ pub struct GPUTexture<D: DomTypes> {
     dimension: GPUTextureDimension,
     format: GPUTextureFormat,
     texture_usage: u32,
+    destroyed: Cell<bool>,
     droppable: DroppableGPUTexture,
     default_view: MutNullableDom<GPUTextureView<D>>,
 }
@@ -92,6 +95,7 @@ impl<D: Equivalence> GPUTexture<D> {
             dimension,
             format,
             texture_usage,
+            destroyed: Cell::new(false),
             droppable: DroppableGPUTexture { channel, texture },
             default_view: MutNullableDom::new(None),
         }
@@ -141,6 +145,10 @@ where
         self.droppable.texture
     }
 
+    pub fn is_destroyed(&self) -> bool {
+        self.destroyed.get()
+    }
+
     pub fn wgpu_texture_descriptor(&self) -> TextureDescriptor<'static> {
         TextureDescriptor {
             label: Some(self.label.borrow().to_string().into()),
@@ -172,7 +180,7 @@ where
             .send(WebGPURequest::CreateTexture {
                 device_id: device.id().0,
                 texture_id,
-                descriptor: desc,
+                descriptor: Box::new(desc),
             })
             .expect("Failed to create WebGPU Texture");
 
@@ -259,7 +267,7 @@ where
                 texture_id: self.id().0,
                 texture_view_id,
                 device_id: self.device.id().0,
-                descriptor: desc,
+                descriptor: Box::new(desc),
             })
             .expect("Failed to create WebGPU texture view");
 
@@ -277,6 +285,7 @@ where
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gputexture-destroy>
     fn Destroy(&self) {
+        self.destroyed.set(true);
         if let Err(e) = self
             .droppable
             .channel

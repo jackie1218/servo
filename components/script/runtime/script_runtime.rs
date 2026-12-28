@@ -557,6 +557,61 @@ pub(crate) struct Runtime {
     runtime_callback_data: Box<RuntimeCallbackData>,
 }
 
+/// Disables `mozilla::sse_private::avx2_enabled` once after C++ static constructors
+/// have initialized it, avoiding an upstream `mozjs_sys` (`mozglue/misc/SIMD_avx2.cpp`)
+/// codegen bug where `SIMD::memchr{8,16,32,64}AVX2` sibling tail-calls `Check4x32Bytes`
+/// without emitting `vzeroupper`. Leaving the upper 128 bits of `YMM` registers dirty
+/// causes ~100–200 cycle AVX-SSE transition stalls on every mixed SSE/VEX FP instruction
+/// emitted by SpiderMonkey's x86-64 Ion JIT (200x FP slowdown).
+///
+/// Across all of `mozjs`, `mozilla::sse_private::avx2_enabled` is only read by
+/// `mozglue/misc/SIMD.cpp::SupportsAVX2()` to select `memchr*AVX2` (SpiderMonkey's Ion
+/// JIT uses its own `CPUInfo::Init()`). Clearing it falls back to pure-SSE2
+/// `memchr8SSE2`/`memchr16SSE2` and naive 32/64-bit loops that never dirty `YMM`.
+/// On Windows MSVC, `SIMD.cpp` already disables `SupportsAVX2()` (`defined(__x86_64__)`
+/// is false on MSVC).
+#[cfg(all(target_arch = "x86_64", unix, not(target_feature = "avx2")))]
+#[expect(unsafe_code)]
+fn disable_mozjs_broken_avx2_memchr() {
+    use std::sync::Once;
+
+    static DISABLE_MOZJS_AVX2_SIMD: Once = Once::new();
+    DISABLE_MOZJS_AVX2_SIMD.call_once(|| {
+        unsafe extern "C" {
+            #[link_name = "_ZN7mozilla11sse_private12avx2_enabledE"]
+            static mut MOZILLA_SSE_PRIVATE_AVX2_ENABLED: bool;
+        }
+        // SAFETY: Runs once during JS runtime initialization after C++ static
+        // constructors have run and before any script invokes `SIMD::memchr*`.
+        unsafe {
+            MOZILLA_SSE_PRIVATE_AVX2_ENABLED = false;
+        }
+    });
+}
+
+#[cfg(not(all(target_arch = "x86_64", unix, not(target_feature = "avx2"))))]
+fn disable_mozjs_broken_avx2_memchr() {}
+
+/// Clears the upper halves of `YMM` registers on x86-64 CPUs with AVX support as
+/// defense-in-depth against AVX-to-SSE transition stalls before running JS/rAF frames.
+#[inline]
+pub(crate) fn clear_upper_ymm_registers() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx")]
+        fn do_vzeroupper() {
+            core::arch::x86_64::_mm256_zeroupper();
+        }
+        if std::arch::is_x86_feature_detected!("avx") {
+            #[expect(unsafe_code)]
+            // SAFETY: Guarded by runtime AVX feature detection above.
+            unsafe {
+                do_vzeroupper();
+            }
+        }
+    }
+}
+
 impl Runtime {
     /// Create a new runtime, optionally with the given [`SendableTaskSource`] for networking.
     ///
@@ -597,6 +652,8 @@ impl Runtime {
         parent: Option<ParentRuntime>,
         script_event_loop_sender: Option<ScriptEventLoopSender>,
     ) -> Runtime {
+        disable_mozjs_broken_avx2_memchr();
+
         let mut runtime = if let Some(parent) = parent {
             unsafe { RustRuntime::create_with_parent(parent) }
         } else {

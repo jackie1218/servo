@@ -146,7 +146,7 @@ where
             .send(WebGPURequest::CreatePipelineLayout {
                 device_id: device.id().0,
                 pipeline_layout_id,
-                descriptor: desc,
+                descriptor: Box::new(desc),
             })
             .expect("Failed to create WebGPU PipelineLayout");
 

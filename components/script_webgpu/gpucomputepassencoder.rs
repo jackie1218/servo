@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::{Cell, RefCell};
+
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
 use log::warn;
@@ -50,6 +52,10 @@ pub struct GPUComputePassEncoder<D: DomTypes> {
     label: DomRefCell<USVString>,
     command_encoder: Dom<GPUCommandEncoder<D>>,
     #[no_trace]
+    #[ignore_malloc_size_of = "External type"]
+    commands: RefCell<Vec<ComputePassEncoderCommand>>,
+    ended: Cell<bool>,
+    #[no_trace]
     droppable: DroppableGPUComputePassEncoder,
 }
 
@@ -68,6 +74,8 @@ where
             reflector_: Reflector::new(),
             label: DomRefCell::new(label),
             command_encoder: Dom::from_ref(parent),
+            commands: RefCell::new(Vec::new()),
+            ended: Cell::new(false),
             droppable: DroppableGPUComputePassEncoder {
                 channel,
                 compute_pass,
@@ -96,18 +104,27 @@ where
         )
     }
 
-    fn send_command(&self, command: ComputePassEncoderCommand) {
+    fn flush_commands(&self, compute_commands: Vec<ComputePassEncoderCommand>) {
         if let Err(e) = self
             .droppable
             .channel
             .0
-            .send(WebGPURequest::ComputePassCommand {
+            .send(WebGPURequest::ComputePassCommands {
                 compute_pass_id: self.droppable.compute_pass.0,
-                compute_command: command,
+                compute_commands,
                 device_id: self.command_encoder.device_id().0,
             })
         {
-            warn!("Error sending WebGPURequest::ComputePassCommand: {e:?}")
+            warn!("Error sending WebGPURequest::ComputePassCommands: {e:?}")
+        }
+    }
+
+    fn send_command(&self, command: ComputePassEncoderCommand) {
+        if self.ended.get() {
+            // Preserve spec validation errors for commands recorded after `end()`.
+            self.flush_commands(vec![command]);
+        } else {
+            self.commands.borrow_mut().push(command);
         }
     }
 }
@@ -146,7 +163,10 @@ where
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderpassencoder-endpass>
     fn End(&self) {
-        self.send_command(ComputePassEncoderCommand::End);
+        let mut commands = std::mem::take(&mut *self.commands.borrow_mut());
+        commands.push(ComputePassEncoderCommand::End);
+        self.ended.set(true);
+        self.flush_commands(commands);
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpuprogrammablepassencoder-setbindgroup>

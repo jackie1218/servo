@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::{Cell, RefCell};
+
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
 use log::warn;
@@ -56,6 +58,10 @@ pub struct GPURenderPassEncoder<D: DomTypes> {
     label: DomRefCell<USVString>,
     command_encoder: Dom<GPUCommandEncoder<D>>,
     #[no_trace]
+    #[ignore_malloc_size_of = "External type"]
+    commands: RefCell<Vec<RenderPassEncoderCommand>>,
+    ended: Cell<bool>,
+    #[no_trace]
     droppable: DroppableGPURenderPassEncoder,
 }
 
@@ -74,6 +80,8 @@ where
             reflector_: Reflector::new(),
             label: DomRefCell::new(label),
             command_encoder: Dom::from_ref(parent),
+            commands: RefCell::new(Vec::new()),
+            ended: Cell::new(false),
             droppable: DroppableGPURenderPassEncoder {
                 channel,
                 render_pass,
@@ -102,18 +110,27 @@ where
         )
     }
 
-    fn send_render_command(&self, render_command: RenderPassEncoderCommand) {
+    fn flush_render_commands(&self, render_commands: Vec<RenderPassEncoderCommand>) {
         if let Err(e) = self
             .droppable
             .channel
             .0
-            .send(WebGPURequest::RenderPassCommand {
+            .send(WebGPURequest::RenderPassCommands {
                 render_pass_id: self.id().0,
-                render_command,
+                render_commands,
                 device_id: self.command_encoder.device_id().0,
             })
         {
-            warn!("Error sending WebGPURequest::RenderPassCommand: {e:?}")
+            warn!("Error sending WebGPURequest::RenderPassCommands: {e:?}")
+        }
+    }
+
+    fn send_render_command(&self, render_command: RenderPassEncoderCommand) {
+        if self.ended.get() {
+            // Preserve spec validation errors for commands recorded after `end()`.
+            self.flush_render_commands(vec![render_command]);
+        } else {
+            self.commands.borrow_mut().push(render_command);
         }
     }
 }
@@ -195,7 +212,10 @@ where
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderpassencoder-end>
     fn End(&self) {
-        self.send_render_command(RenderPassEncoderCommand::End);
+        let mut commands = std::mem::take(&mut *self.commands.borrow_mut());
+        commands.push(RenderPassEncoderCommand::End);
+        self.ended.set(true);
+        self.flush_render_commands(commands);
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderencoderbase-setpipeline>

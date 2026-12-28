@@ -124,7 +124,7 @@ where
             .send(WebGPURequest::CreateRenderPipeline {
                 device_id: device.id().0,
                 render_pipeline_id,
-                descriptor,
+                descriptor: Box::new(descriptor),
                 async_sender,
             })
             .expect("Failed to create WebGPU render pipeline");

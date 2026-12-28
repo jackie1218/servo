@@ -266,7 +266,7 @@ where
             .send(WebGPURequest::RequestDevice {
                 sender: callback,
                 adapter_id: self.droppable.adapter,
-                descriptor: desc,
+                descriptor: Box::new(desc),
                 device_id,
                 queue_id,
                 pipeline_id,

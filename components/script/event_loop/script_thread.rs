@@ -1175,6 +1175,7 @@ impl ScriptThread {
             }
 
             if document.waiting_on_canvas_image_updates() {
+                document.mark_missed_rendering_opportunity_while_waiting_on_canvas();
                 continue;
             }
 
@@ -1235,6 +1236,10 @@ impl ScriptThread {
 
             let mut realm = enter_auto_realm(cx, &*document);
             let cx = &mut realm.current_realm();
+
+            // Defense-in-depth on x86-64: ensure upper YMM halves are zeroed before
+            // SpiderMonkey Ion JIT executes animation and rAF callbacks.
+            crate::runtime::script_runtime::clear_upper_ymm_registers();
 
             // Do not update animations or run rAFs if a Document is throttled.
             if !document.window().throttled() {
@@ -2003,8 +2008,15 @@ impl ScriptThread {
                 self.set_needs_rendering_update();
             },
             ScriptThreadMessage::NoLongerWaitingOnAsychronousImageUpdates(pipeline_id) => {
-                if let Some(document) = self.documents.borrow().find_document(pipeline_id) {
-                    document.handle_no_longer_waiting_on_asynchronous_image_updates();
+                if let Some(document) = self.documents.borrow().find_document(pipeline_id) &&
+                    document.handle_no_longer_waiting_on_asynchronous_image_updates() &&
+                    document.is_fully_active() &&
+                    !document.window().throttled() &&
+                    (document.has_active_request_animation_frame_callbacks() ||
+                        document.animation_manager().running_animation_count() != 0 ||
+                        document.needs_rendering_update(cx.no_gc()))
+                {
+                    self.set_needs_rendering_update();
                 }
             },
             msg @ ScriptThreadMessage::SpawnPipeline(..) |

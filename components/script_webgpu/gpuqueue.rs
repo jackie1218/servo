@@ -32,7 +32,10 @@ use script_bindings::reflector::{DomGlobalGeneric, Reflector, reflect_dom_object
 use script_bindings::root::DomRoot;
 use script_bindings::routed_promise::RoutedPromiseListener;
 use servo_base::generic_channel::GenericSharedMemory;
-use webgpu_traits::{COPY_BUFFER_ALIGNMENT, TextureFormat, WebGPU, WebGPUQueue, WebGPURequest};
+use webgpu_traits::{
+    COPY_BUFFER_ALIGNMENT, CopyExternalImageToTextureRequest, TextureFormat, WebGPU, WebGPUQueue,
+    WebGPURequest, WriteBufferData, WriteTextureRequest,
+};
 
 use crate::JSTraceable;
 use crate::dom::bindings::str::USVString;
@@ -174,7 +177,7 @@ where
         // Step 5&6
         let byte_start = (data_offset as usize) * sizeof_element;
         let byte_end = ((data_offset + content_size) as usize) * sizeof_element;
-        let contents = GenericSharedMemory::from_bytes(
+        let contents = WriteBufferData::from_bytes(
             &get_buffer_source_slice(&data, cx.no_gc())[byte_start..byte_end],
         );
         if let Err(e) = self.channel.0.send(WebGPURequest::WriteBuffer {
@@ -216,14 +219,18 @@ where
         let write_size = (&size).try_convert()?;
         let final_data = GenericSharedMemory::from_bytes(bytes);
 
-        if let Err(e) = self.channel.0.send(WebGPURequest::WriteTexture {
-            device_id: self.device.get().unwrap().id().0,
-            queue_id: self.queue.0,
-            texture_cv,
-            data_layout: texture_layout,
-            size: write_size,
-            data: final_data,
-        }) {
+        if let Err(e) = self
+            .channel
+            .0
+            .send(WebGPURequest::WriteTexture(Box::new(WriteTextureRequest {
+                device_id: self.device.get().unwrap().id().0,
+                queue_id: self.queue.0,
+                texture_cv,
+                data_layout: texture_layout,
+                size: write_size,
+                data: final_data,
+            })))
+        {
             warn!(
                 "Failed to send WriteTexture({:?}) ({})",
                 destination.texture.id().0,
@@ -381,17 +388,19 @@ where
             snapshot.into_shared()
         });
         // 8. Issue the subsequent steps on the Device timeline of this.
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::CopyExternalImageToTexture {
-                device_id: self.device.get().unwrap().id().0,
-                queue_id: self.queue.0,
-                usable_source: usable_snapshot,
-                destination: destination_tex_info,
-                dest_tex_descriptor: texture_descriptor,
-                copy_size,
-            })
+        if let Err(e) =
+            self.channel
+                .0
+                .send(WebGPURequest::CopyExternalImageToTexture(Box::new(
+                    CopyExternalImageToTextureRequest {
+                        device_id: self.device.get().unwrap().id().0,
+                        queue_id: self.queue.0,
+                        usable_source: usable_snapshot,
+                        destination: destination_tex_info,
+                        dest_tex_descriptor: texture_descriptor,
+                        copy_size,
+                    },
+                )))
         {
             warn!(
                 "Failed to send CopyExternalImageToTexture({:?}) ({e})",

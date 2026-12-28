@@ -720,10 +720,18 @@ pub(crate) struct Document {
     pending_scroll_events: DomRefCell<Vec<PendingScrollEvent>>,
     /// Other reasons that a rendering update might be required for this [`Document`].
     rendering_update_reasons: Cell<RenderingUpdateReason>,
-    /// Whether or not this [`Document`] is waiting on canvas image updates. If it is
-    /// waiting it will not do any new layout until the canvas images are up-to-date in
-    /// the renderer.
-    waiting_on_canvas_image_updates: Cell<bool>,
+    /// Number of in-flight delayed canvas rendering updates waiting on asynchronous
+    /// image uploads in `Paint`. For WebGPU-only updates we allow up to 1 frame in flight
+    /// (blocking at >= 2) to overlap CPU Frame N+1 with GPU Frame N within the 3-texture
+    /// swapchain ring; non-WebGPU canvases (Canvas2D/WebGL) preserve strict 1-frame sync.
+    pending_canvas_image_updates: Cell<u32>,
+    /// Whether any currently in-flight delayed canvas update includes a non-WebGPU canvas
+    /// (Canvas2D / WebGL / BitmapRenderer).
+    has_pending_non_webgpu_canvas_update: Cell<bool>,
+    /// Set when a rendering opportunity arrived while this [`Document`] was backpressure-blocked
+    /// on canvas image updates, so completion immediately wakes the next frame without idling
+    /// an extra VSync cycle.
+    missed_rendering_opportunity_while_waiting_on_canvas: Cell<bool>,
     /// Whether we have already noted that the document element was removed.
     root_removal_noted: Cell<bool>,
     /// The current rendering epoch, which is used to track updates in the renderer.
@@ -3656,7 +3664,7 @@ impl Document {
         let current_rendering_epoch = self.current_rendering_epoch.get();
 
         // All dirty canvases are flushed before updating the rendering.
-        let image_keys: Vec<_> = self
+        let pending_canvases: Vec<_> = self
             .dirty_canvases
             .borrow_mut()
             .drain(..)
@@ -3666,9 +3674,15 @@ impl Document {
         // The renderer should wait to display the frame until all canvas images are
         // uploaded. This allows canvas image uploading to happen asynchronously.
         let pipeline_id = self.window().pipeline_id();
-        if !image_keys.is_empty() {
+        if !pending_canvases.is_empty() {
+            let all_webgpu = pending_canvases.iter().all(|(_, is_webgpu)| *is_webgpu);
+            let image_keys: Vec<_> = pending_canvases.into_iter().map(|(k, _)| k).collect();
             phases.insert(ReflowPhasesRun::UpdatedImageData);
-            self.waiting_on_canvas_image_updates.set(true);
+            self.pending_canvas_image_updates
+                .set(self.pending_canvas_image_updates.get().saturating_add(1));
+            if !all_webgpu {
+                self.has_pending_non_webgpu_canvas_update.set(true);
+            }
             self.window().paint_api().delay_new_frame_for_canvas(
                 self.webview_id(),
                 self.window().pipeline_id(),
@@ -3689,12 +3703,32 @@ impl Document {
         (phases, statistics)
     }
 
-    pub(crate) fn handle_no_longer_waiting_on_asynchronous_image_updates(&self) {
-        self.waiting_on_canvas_image_updates.set(false);
+    pub(crate) fn mark_missed_rendering_opportunity_while_waiting_on_canvas(&self) {
+        self.missed_rendering_opportunity_while_waiting_on_canvas
+            .set(true);
+    }
+
+    /// Decrements the in-flight delayed canvas update count and returns `true` if a
+    /// rendering opportunity was missed while blocked and the document is now unblocked.
+    pub(crate) fn handle_no_longer_waiting_on_asynchronous_image_updates(&self) -> bool {
+        let pending = self.pending_canvas_image_updates.get().saturating_sub(1);
+        self.pending_canvas_image_updates.set(pending);
+        if pending == 0 {
+            self.has_pending_non_webgpu_canvas_update.set(false);
+        }
+        !self.waiting_on_canvas_image_updates() &&
+            self.missed_rendering_opportunity_while_waiting_on_canvas
+                .replace(false)
     }
 
     pub(crate) fn waiting_on_canvas_image_updates(&self) -> bool {
-        self.waiting_on_canvas_image_updates.get()
+        const MAX_IN_FLIGHT_WEBGPU_CANVAS_UPDATES: u32 = 2;
+        let pending = self.pending_canvas_image_updates.get();
+        if self.has_pending_non_webgpu_canvas_update.get() {
+            pending > 0
+        } else {
+            pending >= MAX_IN_FLIGHT_WEBGPU_CANVAS_UPDATES
+        }
     }
 
     /// From <https://drafts.csswg.org/css-font-loading/#fontfaceset-pending-on-the-environment>:
@@ -4706,7 +4740,9 @@ impl Document {
             adopted_stylesheets: Default::default(),
             pending_scroll_events: Default::default(),
             rendering_update_reasons: Default::default(),
-            waiting_on_canvas_image_updates: Cell::new(false),
+            pending_canvas_image_updates: Cell::new(0),
+            has_pending_non_webgpu_canvas_update: Cell::new(false),
+            missed_rendering_opportunity_while_waiting_on_canvas: Cell::new(false),
             root_removal_noted: Cell::new(true),
             current_rendering_epoch: Default::default(),
             custom_element_reaction_stack,

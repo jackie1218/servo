@@ -125,7 +125,7 @@ where
         if let Err(error) = channel.0.send(WebGPURequest::CreateQuerySet {
             device_id: device.id().0,
             query_set_id,
-            descriptor: descriptor.convert(),
+            descriptor: Box::new(descriptor.convert()),
         }) {
             warn!("Failed to send WebGPURequest::CreateQuerySet: {error}");
         }

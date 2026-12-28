@@ -256,7 +256,8 @@ impl TimerRefreshDriver {
 
 impl RefreshDriver for TimerRefreshDriver {
     fn observe_next_frame(&self, new_start_frame_callback: Box<dyn Fn() + Send + 'static>) {
-        const FRAME_DURATION: Duration = Duration::from_millis(1000 / 120);
+        // Exact 120 Hz (8.333 ms) avoids 8 ms vs 8.33 ms beat jitter against 60/120 Hz displays.
+        const FRAME_DURATION: Duration = Duration::from_nanos(1_000_000_000 / 120);
         self.queue_timer(FRAME_DURATION, new_start_frame_callback);
     }
 }

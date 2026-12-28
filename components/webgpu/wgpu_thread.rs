@@ -14,11 +14,11 @@ use servo_base::id::PipelineId;
 use servo_config::pref;
 use webgpu_traits::id::DeviceId;
 use webgpu_traits::{
-    Adapter, BufferAddress, BufferUpdate, CompilationInfo, Error, Extent3d, HostMap, Mapping,
-    Origin3d, Pipeline, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
-    WebGPU, WebGPUAdapter, WebGPUContextId, WebGPUDevice, WebGPUMsg, WebGPUQueue, WebGPURequest,
-    id,
+    Adapter, BufferAddress, BufferMapAsyncRequest, BufferUpdate, CompilationInfo,
+    CopyExternalImageToTextureRequest, Error, Extent3d, HostMap, Mapping, Origin3d, Pipeline,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor, WebGPU, WebGPUAdapter,
+    WebGPUContextId, WebGPUDevice, WebGPUMsg, WebGPUQueue, WebGPURequest, WriteTextureRequest, id,
 };
 use webrender_api::ExternalImageId;
 use wgpu_core::LabelHelpers;
@@ -118,15 +118,16 @@ impl WGPU {
                         context_id,
                         image_key,
                     } => self.set_image_key(context_id, image_key),
-                    WebGPURequest::BufferMapAsync {
-                        callback: sender,
-                        buffer_id,
-                        device_id: _,
-                        mode,
-                        offset,
-                        size,
-                        buffer_size,
-                    } => {
+                    WebGPURequest::BufferMapAsync(request) => {
+                        let BufferMapAsyncRequest {
+                            callback: sender,
+                            buffer_id,
+                            device_id: _,
+                            mode,
+                            offset,
+                            size,
+                            buffer_size,
+                        } = *request;
                         let buffer = self.global.resolve_buffer_id(buffer_id);
                         let buffers = Arc::clone(&self.buffers);
                         let resp_sender = sender.clone();
@@ -168,7 +169,7 @@ impl WGPU {
                         device_id: _,
                     } => {
                         self.global
-                            .handle_command_encoder_command(command_encoder_id, command);
+                            .handle_command_encoder_command(command_encoder_id, *command);
                     },
                     WebGPURequest::CreateBindGroup {
                         device_id,
@@ -356,7 +357,7 @@ impl WGPU {
                         sender,
                     } => self.get_image(
                         context_id,
-                        pending_texture.map(|pt| self.resolve_pending_texture(pt)),
+                        pending_texture.map(|pt| self.resolve_pending_texture(*pt)),
                         sender,
                     ),
                     WebGPURequest::ValidateTextureDescriptor {
@@ -536,7 +537,7 @@ impl WGPU {
                                             .unwrap();
                                     }),
                                 );
-                                let mut descriptor = descriptor;
+                                let mut descriptor = *descriptor;
                                 descriptor.required_limits = self.global.device_limits(device_id);
                                 descriptor.required_features =
                                     self.global.device_features(device_id).features_webgpu;
@@ -554,21 +555,25 @@ impl WGPU {
                             )
                         }
                     },
-                    WebGPURequest::ComputePassCommand {
+                    WebGPURequest::ComputePassCommands {
                         compute_pass_id,
-                        compute_command,
+                        compute_commands,
                         device_id: _,
                     } => {
-                        self.global
-                            .handle_compute_pass_command(compute_pass_id, compute_command);
+                        for compute_command in compute_commands {
+                            self.global
+                                .handle_compute_pass_command(compute_pass_id, compute_command);
+                        }
                     },
-                    WebGPURequest::RenderPassCommand {
+                    WebGPURequest::RenderPassCommands {
                         render_pass_id,
-                        render_command,
+                        render_commands,
                         device_id: _,
                     } => {
-                        self.global
-                            .handle_render_pass_command(render_pass_id, render_command);
+                        for render_command in render_commands {
+                            self.global
+                                .handle_render_pass_command(render_pass_id, render_command);
+                        }
                     },
                     WebGPURequest::Submit {
                         device_id: _,
@@ -611,17 +616,18 @@ impl WGPU {
                             queue_id,
                             buffer_id,
                             buffer_offset as BufferAddress,
-                            &data,
+                            data.as_slice(),
                         );
                     },
-                    WebGPURequest::WriteTexture {
-                        device_id: _,
-                        queue_id,
-                        texture_cv,
-                        data_layout,
-                        size,
-                        data,
-                    } => {
+                    WebGPURequest::WriteTexture(request) => {
+                        let WriteTextureRequest {
+                            device_id: _,
+                            queue_id,
+                            texture_cv,
+                            data_layout,
+                            size,
+                            data,
+                        } = *request;
                         self.global.queue_write_texture(
                             queue_id,
                             &texture_cv,
@@ -630,14 +636,15 @@ impl WGPU {
                             &size,
                         );
                     },
-                    WebGPURequest::CopyExternalImageToTexture {
-                        device_id,
-                        queue_id,
-                        usable_source,
-                        destination,
-                        dest_tex_descriptor,
-                        copy_size,
-                    } => {
+                    WebGPURequest::CopyExternalImageToTexture(request) => {
+                        let CopyExternalImageToTextureRequest {
+                            device_id,
+                            queue_id,
+                            usable_source,
+                            destination,
+                            dest_tex_descriptor,
+                            copy_size,
+                        } = *request;
                         // device and queue timeline of https://www.w3.org/TR/webgpu/#dom-gpuqueue-copyexternalimagetotexture
                         // If any of the following requirements are unmet, generate a validation error and return.
                         // usability must be good.
@@ -1018,7 +1025,7 @@ impl WGPU {
                     } => {
                         self.global.handle_render_bundle_encoder_command(
                             render_bundle_encoder_id,
-                            render_command,
+                            *render_command,
                         );
                     },
                 }

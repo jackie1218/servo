@@ -24,9 +24,9 @@ use script_bindings::routed_promise::RoutedPromiseListener;
 use script_bindings::trace::RootedTraceableBox;
 use servo_base::generic_channel::GenericSharedMemory;
 use webgpu_traits::{
-    BufferAddress, BufferDescriptor, BufferMapError, BufferUpdate, BufferUsages,
-    COPY_BUFFER_ALIGNMENT, HostMap, MAP_ALIGNMENT, MapMode, Mapping, WebGPU, WebGPUBuffer,
-    WebGPURequest,
+    BufferAddress, BufferDescriptor, BufferMapAsyncRequest, BufferMapError, BufferUpdate,
+    BufferUsages, COPY_BUFFER_ALIGNMENT, HostMap, MAP_ALIGNMENT, MapMode, Mapping, WebGPU,
+    WebGPUBuffer, WebGPURequest,
 };
 
 use crate::datablock::DataBlock;
@@ -204,7 +204,7 @@ where
             .send(WebGPURequest::CreateBuffer {
                 device_id: device.id().0,
                 buffer_id: id,
-                descriptor: desc,
+                descriptor: Box::new(desc),
             })
             .expect("Failed to create WebGPU buffer");
 
@@ -332,15 +332,17 @@ where
             .droppable
             .channel
             .0
-            .send(WebGPURequest::BufferMapAsync {
-                callback,
-                buffer_id: self.droppable.buffer.0,
-                device_id: self.device.id().0,
-                mode: MapMode::from_bits_retain(mode),
-                offset,
-                size,
-                buffer_size: self.size,
-            })
+            .send(WebGPURequest::BufferMapAsync(Box::new(
+                BufferMapAsyncRequest {
+                    callback,
+                    buffer_id: self.droppable.buffer.0,
+                    device_id: self.device.id().0,
+                    mode: MapMode::from_bits_retain(mode),
+                    offset,
+                    size,
+                    buffer_size: self.size,
+                },
+            )))
         {
             warn!(
                 "Failed to send BufferMapAsync ({:?}) ({})",

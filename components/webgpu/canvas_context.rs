@@ -180,7 +180,8 @@ impl StagingBuffer {
     fn ensure_available(&mut self, config: &ResolvedContextConfiguration) -> Result<(), Error> {
         let recreate = match self {
             StagingBuffer::Unassigned => true,
-            StagingBuffer::Available(buffer) | StagingBuffer::Mapping(buffer) => {
+            StagingBuffer::Available(buffer) => !buffer.has_compatible_config(config),
+            StagingBuffer::Mapping(buffer) => {
                 if buffer.has_compatible_config(config) {
                     buffer.0.unmap();
                     false
@@ -275,25 +276,27 @@ impl WebGpuExternalImages {
 impl WebRenderExternalImageApi for WebGpuExternalImages {
     fn lock(&mut self, id: u64) -> (ExternalImageSource<'_>, Size2D<i32>) {
         let id = WebGPUContextId(id);
-        let presentation = {
-            let mut webgpu_contexts = self.image_map.lock().unwrap();
-            webgpu_contexts.get_mut(&id).and_then(|context_data| {
-                context_data
-                    .presentation
-                    .as_ref()
-                    .map(|presentation_staging_buffer| {
-                        presentation_staging_buffer.mapped_buffer.clone()
-                    })
+        // Acquire `BufferMapping` (which holds `buffer.map_state.read()`) while holding
+        // `self.image_map`, so a concurrent presentation swap on the poller thread cannot
+        // unmap the buffer between lookup and `get_mapped_range()`. Stale presentations are
+        // always unmapped outside `self.image_map`, preserving strict lock ordering.
+        let locked = {
+            let webgpu_contexts = self.image_map.lock().unwrap();
+            webgpu_contexts.get(&id).and_then(|context_data| {
+                let presentation = context_data.presentation.as_ref()?;
+                let buffer_mapping = presentation
+                    .mapped_buffer
+                    .buffer
+                    .0
+                    .get_mapped_range(0, None)
+                    .ok()?;
+                Some((buffer_mapping, presentation.mapped_buffer.image_size))
             })
         };
-        let Some(presentation) = presentation else {
-            return (ExternalImageSource::Invalid, Size2D::zero());
-        };
-        let Ok(buffer_mapping) = presentation.buffer.0.get_mapped_range(0, None) else {
+        let Some((buffer_mapping, size)) = locked else {
             return (ExternalImageSource::Invalid, Size2D::zero());
         };
         self.locked_ids.insert(id, buffer_mapping);
-        let size = presentation.image_size;
         let buffer_mapping = self.locked_ids.get(&id).unwrap();
         (
             ExternalImageSource::RawData(buffer_mapping.read_slice()),
@@ -327,6 +330,22 @@ impl PresentationStagingBuffer {
         let buffer = self.mapped_buffer.buffer;
         buffer.0.unmap();
         StagingBuffer::Available(buffer)
+    }
+}
+
+fn recycle_stale_presentation(
+    wgpu_image_map: &WebGpuExternalImageMap,
+    context_id: WebGPUContextId,
+    stale: Option<PresentationStagingBuffer>,
+) {
+    let Some(stale) = stale else {
+        return;
+    };
+    // Unmap outside `wgpu_image_map` so `WebGpuExternalImages::lock` (which acquires
+    // `wgpu_image_map` -> `buffer.map_state.read()`) can never race or deadlock with us.
+    let staging_buffer = stale.destroy();
+    if let Some(context_data) = wgpu_image_map.lock().unwrap().get_mut(&context_id) {
+        context_data.return_staging_buffer(staging_buffer);
     }
 }
 
@@ -416,9 +435,14 @@ impl ContextData {
     }
 
     /// If the given [`PresentationStagingBuffer`] is for a newer presentation, replace the existing
-    /// one. Deallocate the older one by calling [`Self::return_staging_buffer`] on it.
-    fn replace_presentation(&mut self, presentation: PresentationStagingBuffer) {
-        let stale_presentation = if presentation.epoch >=
+    /// one and return any stale presentation so the caller can unmap and recycle it outside the
+    /// `image_map` lock.
+    #[must_use]
+    fn replace_presentation(
+        &mut self,
+        presentation: PresentationStagingBuffer,
+    ) -> Option<PresentationStagingBuffer> {
+        if presentation.epoch >=
             self.presentation
                 .as_ref()
                 .map(|p| p.epoch)
@@ -427,16 +451,12 @@ impl ContextData {
             self.presentation.replace(presentation)
         } else {
             Some(presentation)
-        };
-        if let Some(stale_presentation) = stale_presentation {
-            self.return_staging_buffer(stale_presentation.destroy());
         }
     }
 
-    fn clear_presentation(&mut self) {
-        if let Some(stale_presentation) = self.presentation.take() {
-            self.return_staging_buffer(stale_presentation.destroy());
-        }
+    #[must_use]
+    fn clear_presentation(&mut self) -> Option<PresentationStagingBuffer> {
+        self.presentation.take()
     }
 
     fn return_staging_buffer(&mut self, staging_buffer: StagingBuffer) {
@@ -510,29 +530,30 @@ impl crate::WGPU {
                 staging_buffer,
                 configuration.clone(),
                 move |result| {
-                    let mut webgpu_contexts = wgpu_image_map.lock().unwrap();
-                    let context_data = webgpu_contexts.get_mut(&context_id).unwrap();
-                    sender
-                        .send(
-                            result
-                                .as_ref()
-                                .ok()
-                                .and_then(|mb| mb.snapshot())
-                                .map(|snapshot| snapshot.to_shared())
-                                .unwrap_or_else(|| SharedSnapshot::cleared(configuration.size)),
-                        )
-                        .unwrap();
-                    match result {
-                        Ok(mapped_buffer) => {
-                            context_data.replace_presentation(PresentationStagingBuffer::new(
-                                epoch,
-                                mapped_buffer,
-                            ));
-                        },
-                        Err(staging_buffer) => {
-                            context_data.return_staging_buffer(staging_buffer);
-                        },
-                    }
+                    let snapshot = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|mb| mb.snapshot())
+                        .map(|snapshot| snapshot.to_shared())
+                        .unwrap_or_else(|| SharedSnapshot::cleared(configuration.size));
+                    let _ = sender.send(snapshot);
+                    let stale = {
+                        let mut webgpu_contexts = wgpu_image_map.lock().unwrap();
+                        if let Some(context_data) = webgpu_contexts.get_mut(&context_id) {
+                            match result {
+                                Ok(mapped_buffer) => context_data.replace_presentation(
+                                    PresentationStagingBuffer::new(epoch, mapped_buffer),
+                                ),
+                                Err(staging_buffer) => {
+                                    context_data.return_staging_buffer(staging_buffer);
+                                    None
+                                },
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    recycle_stale_presentation(&wgpu_image_map, context_id, stale);
                 },
             );
         } else {
@@ -561,7 +582,9 @@ impl crate::WGPU {
         canvas_epoch: Epoch,
     ) {
         let mut webgpu_contexts = self.wgpu_image_map.lock().unwrap();
-        let context_data = webgpu_contexts.get_mut(&context_id).unwrap();
+        let Some(context_data) = webgpu_contexts.get_mut(&context_id) else {
+            return;
+        };
 
         let Some(image_key) = context_data.image_key else {
             return;
@@ -572,7 +595,9 @@ impl crate::WGPU {
             configuration,
         }) = pending_texture
         else {
-            context_data.clear_presentation();
+            let stale = context_data.clear_presentation();
+            drop(webgpu_contexts);
+            recycle_stale_presentation(&self.wgpu_image_map, context_id, stale);
             self.paint_api.update_image(
                 image_key,
                 ImageDescriptor {
@@ -589,7 +614,9 @@ impl crate::WGPU {
         };
         let Some(staging_buffer) = context_data.get_or_make_available_buffer(&configuration) else {
             warn!("Failure obtaining available staging buffer");
-            context_data.clear_presentation();
+            let stale = context_data.clear_presentation();
+            drop(webgpu_contexts);
+            recycle_stale_presentation(&self.wgpu_image_map, context_id, stale);
             self.paint_api.update_image(
                 image_key,
                 configuration.into(),
@@ -607,23 +634,33 @@ impl crate::WGPU {
             staging_buffer,
             configuration.clone(),
             move |result| {
-                let mut webgpu_contexts = wgpu_image_map.lock().unwrap();
-                let context_data = webgpu_contexts.get_mut(&context_id).unwrap();
-                match result {
-                    Ok(mapped_buffer) => context_data
-                        .replace_presentation(PresentationStagingBuffer::new(epoch, mapped_buffer)),
-                    Err(staging_buffer) => {
-                        context_data.return_staging_buffer(staging_buffer);
-                        context_data.clear_presentation();
-                    },
+                let (stale, context_alive) = {
+                    let mut webgpu_contexts = wgpu_image_map.lock().unwrap();
+                    if let Some(context_data) = webgpu_contexts.get_mut(&context_id) {
+                        let stale = match result {
+                            Ok(mapped_buffer) => context_data.replace_presentation(
+                                PresentationStagingBuffer::new(epoch, mapped_buffer),
+                            ),
+                            Err(staging_buffer) => {
+                                context_data.return_staging_buffer(staging_buffer);
+                                context_data.clear_presentation()
+                            },
+                        };
+                        (stale, true)
+                    } else {
+                        (None, false)
+                    }
+                };
+                recycle_stale_presentation(&wgpu_image_map, context_id, stale);
+                if context_alive {
+                    // update image in WR
+                    paint_api.update_image(
+                        image_key,
+                        configuration.into(),
+                        SerializableImageData::External(image_data(context_id)),
+                        Some(canvas_epoch),
+                    );
                 }
-                // update image in WR
-                paint_api.update_image(
-                    image_key,
-                    configuration.into(),
-                    SerializableImageData::External(image_data(context_id)),
-                    Some(canvas_epoch),
-                );
             },
         );
     }
@@ -699,11 +736,9 @@ impl crate::WGPU {
     }
 
     pub(crate) fn destroy_context(&mut self, context_id: WebGPUContextId) {
-        self.wgpu_image_map
-            .lock()
-            .unwrap()
-            .remove(&context_id)
-            .unwrap()
-            .destroy(&self.paint_api);
+        let context_data = self.wgpu_image_map.lock().unwrap().remove(&context_id);
+        if let Some(context_data) = context_data {
+            context_data.destroy(&self.paint_api);
+        }
     }
 }

@@ -139,7 +139,7 @@ where
             .send(WebGPURequest::CreateSampler {
                 device_id: device.id().0,
                 sampler_id,
-                descriptor: desc,
+                descriptor: Box::new(desc),
             })
             .expect("Failed to create WebGPU sampler");
 

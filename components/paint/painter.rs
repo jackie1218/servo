@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, LazyCell};
+use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,7 +30,7 @@ use paint_api::{
 };
 use profile_traits::time::{ProfilerCategory, ProfilerChan};
 use profile_traits::time_profile;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use servo_base::Epoch;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::{GenericReceiver, GenericSharedMemory};
@@ -331,6 +332,20 @@ impl Painter {
             dynamic_properties_updated,
             scroll_offset_updates,
         );
+
+        // When a canvas frame is actively delayed waiting on GPU rendering / readback
+        // and no WebRender frame is waiting to paint yet, allow the RefreshDriver to
+        // dispatch the next animation tick once its frame interval fires. This enables
+        // 1-frame-in-flight WebGPU pipelining (CPU Frame N+1 overlapping GPU Frame N)
+        // while keeping bounded backpressure in `Document`.
+        if !self.needs_repaint() &&
+            self.frame_delayer.has_pending_frames() &&
+            self.animation_callbacks_running() &&
+            !self.refresh_driver.wait_to_paint()
+        {
+            let refresh_driver = self.refresh_driver.clone();
+            refresh_driver.notify_will_paint(self);
+        }
     }
 
     #[track_caller]
@@ -365,7 +380,21 @@ impl Painter {
     /// to WebRender and is not ready yet or because the [`FrameDelayer`] is delaying a frame
     /// waiting for asynchronous (canvas) image updates to complete.
     pub(crate) fn has_pending_frames(&self) -> bool {
-        self.pending_frames.get() != 0 || self.frame_delayer.pending_frame
+        self.pending_frames.get() != 0 || self.frame_delayer.has_pending_frames()
+    }
+
+    /// Whether the renderer still has WebRender frames in flight or canvas-delayed frames
+    /// at or before `expected_epochs`. Pipelined future frames (with epochs strictly greater
+    /// than `expected_epochs`) do not block taking a screenshot for `expected_epochs`.
+    pub(crate) fn has_pending_frames_for(
+        &self,
+        expected_epochs: &FxHashMap<PipelineId, Epoch>,
+    ) -> bool {
+        if expected_epochs.is_empty() {
+            return self.has_pending_frames();
+        }
+        self.pending_frames.get() != 0 ||
+            self.frame_delayer.has_pending_frames_for(expected_epochs)
     }
 
     pub(crate) fn set_needs_repaint(&self, reason: RepaintReason) {
@@ -1132,27 +1161,27 @@ impl Painter {
     }
 
     pub(crate) fn generate_frame_for_script(&mut self) {
-        // If canvas images for this rendering update are still in flight,
-        // return and let `update_images` generate the frame.
-        self.frame_delayer.set_pending_frame(true);
+        // Pair this frame with any canvas delays registered for this rendering update.
+        // If canvas images for this frame (or an earlier in-flight frame) are still in flight,
+        // return and let `update_images` generate the frame when ready.
+        self.frame_delayer.enqueue_frame();
 
-        if !self.frame_delayer.ready_to_generate_frame() {
+        let Some(waiting_pipelines) = self.frame_delayer.take_ready_frames() else {
             return;
-        }
+        };
 
         let mut transaction = Transaction::new();
         self.generate_frame(&mut transaction, RenderReasons::SCENE);
         self.send_transaction(transaction);
 
-        let waiting_pipelines = self.frame_delayer.take_waiting_pipelines();
+        if !waiting_pipelines.is_empty() {
+            self.send_to_constellation(
+                EmbedderToConstellationMessage::NoLongerWaitingOnAsynchronousImageUpdates(
+                    waiting_pipelines,
+                ),
+            );
+        }
 
-        self.send_to_constellation(
-            EmbedderToConstellationMessage::NoLongerWaitingOnAsynchronousImageUpdates(
-                waiting_pipelines,
-            ),
-        );
-
-        self.frame_delayer.set_pending_frame(false);
         self.screenshot_taker
             .prepare_screenshot_requests_for_render(self)
     }
@@ -1217,16 +1246,16 @@ impl Painter {
             }
         }
 
-        if self.frame_delayer.ready_to_generate_frame() {
-            self.frame_delayer.set_pending_frame(false);
+        if let Some(waiting_pipelines) = self.frame_delayer.take_ready_frames() {
             self.generate_frame(&mut txn, RenderReasons::SCENE);
-            let waiting_pipelines = self.frame_delayer.take_waiting_pipelines();
 
-            self.send_to_constellation(
-                EmbedderToConstellationMessage::NoLongerWaitingOnAsynchronousImageUpdates(
-                    waiting_pipelines,
-                ),
-            );
+            if !waiting_pipelines.is_empty() {
+                self.send_to_constellation(
+                    EmbedderToConstellationMessage::NoLongerWaitingOnAsynchronousImageUpdates(
+                        waiting_pipelines,
+                    ),
+                );
+            }
 
             self.screenshot_taker
                 .prepare_screenshot_requests_for_render(&*self);
@@ -1611,6 +1640,17 @@ impl Painter {
     }
 }
 
+#[derive(Default)]
+struct DelayedFrame {
+    /// Pending canvas images and the minimum epoch required before this frame can be generated.
+    pending_canvas_images: FxHashMap<ImageKey, Epoch>,
+    /// Maximum canvas epoch delayed for each pipeline in this frame.
+    pipeline_epochs: FxHashMap<PipelineId, Epoch>,
+    /// Pipelines waiting on this frame's asynchronous canvas updates.
+    /// Stored as a `Vec` so each `add_delay` maps 1-to-1 to a completion notification.
+    waiting_pipelines: Vec<PipelineId>,
+}
+
 /// A struct that is reponsible for delaying frame requests until all new canvas images
 /// for a particular "update the rendering" call in the `ScriptThread` have been
 /// sent to WebRender.
@@ -1619,35 +1659,50 @@ impl Painter {
 /// is then requested if:
 ///
 ///  - The renderer has received a GenerateFrame message from a `ScriptThread`.
-///  - All pending image updates have finished and have been noted in the [`FrameDelayer`].
+///  - All pending image updates for the oldest queued frame have finished and been noted in [`FrameDelayer`].
 #[derive(Default)]
 pub(crate) struct FrameDelayer {
     /// The latest [`Epoch`] of canvas images that have been sent to WebRender. Note
     /// that this only records the `Epoch`s for canvases and only ones that are involved
     /// in "update the rendering".
     image_epochs: FxHashMap<ImageKey, Epoch>,
-    /// A map of all pending canvas images
-    pending_canvas_images: FxHashMap<ImageKey, Epoch>,
-    /// Whether or not we have a pending frame.
-    pub(crate) pending_frame: bool,
-    /// A list of pipelines that should be notified when we are no longer waiting for
-    /// canvas images.
-    waiting_pipelines: FxHashSet<PipelineId>,
+    /// Delays recorded via `DelayNewFrameForCanvas` for the next `GenerateFrame` message.
+    staging_delay: DelayedFrame,
+    /// FIFO queue of frames for which `GenerateFrame` has been received, supporting
+    /// multiple in-flight frames (e.g. 1-frame-in-flight WebGPU pipelining) without
+    /// newer frame epochs overwriting or blocking older frames.
+    queued_frames: VecDeque<DelayedFrame>,
 }
 
 impl FrameDelayer {
     pub(crate) fn delete_image(&mut self, image_key: ImageKey) {
         self.image_epochs.remove(&image_key);
-        self.pending_canvas_images.remove(&image_key);
+        self.staging_delay.pending_canvas_images.remove(&image_key);
+        for frame in &mut self.queued_frames {
+            frame.pending_canvas_images.remove(&image_key);
+        }
     }
 
     pub(crate) fn update_image(&mut self, image_key: ImageKey, epoch: Epoch) {
-        self.image_epochs.insert(image_key, epoch);
-        let Entry::Occupied(entry) = self.pending_canvas_images.entry(image_key) else {
-            return;
-        };
-        if *entry.get() <= epoch {
+        self.image_epochs
+            .entry(image_key)
+            .and_modify(|existing| {
+                if epoch > *existing {
+                    *existing = epoch;
+                }
+            })
+            .or_insert(epoch);
+        if let Entry::Occupied(entry) = self.staging_delay.pending_canvas_images.entry(image_key) &&
+            *entry.get() <= epoch
+        {
             entry.remove();
+        }
+        for frame in &mut self.queued_frames {
+            if let Entry::Occupied(entry) = frame.pending_canvas_images.entry(image_key) &&
+                *entry.get() <= epoch
+            {
+                entry.remove();
+            }
         }
     }
 
@@ -1667,24 +1722,75 @@ impl FrameDelayer {
             {
                 continue;
             }
-            self.pending_canvas_images.insert(image_key, canvas_epoch);
+            self.staging_delay
+                .pending_canvas_images
+                .entry(image_key)
+                .and_modify(|existing| {
+                    if canvas_epoch > *existing {
+                        *existing = canvas_epoch;
+                    }
+                })
+                .or_insert(canvas_epoch);
         }
-        self.waiting_pipelines.insert(pipeline_id);
+        self.staging_delay
+            .pipeline_epochs
+            .entry(pipeline_id)
+            .and_modify(|existing| {
+                if canvas_epoch > *existing {
+                    *existing = canvas_epoch;
+                }
+            })
+            .or_insert(canvas_epoch);
+        self.staging_delay.waiting_pipelines.push(pipeline_id);
     }
 
-    /// Whether it is time to request WebRender to build a frame. This is true
-    /// when there is a frame pending to generate and the `Painter` is not waiting on
-    /// any pending canvas results.
-    pub(crate) fn ready_to_generate_frame(&self) -> bool {
-        self.pending_frame && self.pending_canvas_images.is_empty()
+    /// Enqueue a new frame from `GenerateFrame`, pairing it with any delays recorded
+    /// since the previous `GenerateFrame`.
+    pub(crate) fn enqueue_frame(&mut self) {
+        let frame = std::mem::take(&mut self.staging_delay);
+        self.queued_frames.push_back(frame);
     }
 
-    pub(crate) fn set_pending_frame(&mut self, value: bool) {
-        self.pending_frame = value;
+    /// Pop all ready frames from the front of the queue. Returns `Some(waiting_pipelines)`
+    /// if at least one queued frame is ready to be generated in WebRender.
+    pub(crate) fn take_ready_frames(&mut self) -> Option<Vec<PipelineId>> {
+        let mut any_ready = false;
+        let mut waiting_pipelines = Vec::new();
+        while self
+            .queued_frames
+            .front()
+            .is_some_and(|frame| frame.pending_canvas_images.is_empty())
+        {
+            let frame = self.queued_frames.pop_front().unwrap();
+            waiting_pipelines.extend(frame.waiting_pipelines);
+            any_ready = true;
+        }
+        any_ready.then_some(waiting_pipelines)
     }
 
-    pub(crate) fn take_waiting_pipelines(&mut self) -> Vec<PipelineId> {
-        self.waiting_pipelines.drain().collect()
+    /// Whether there are any delayed frames or staged canvas delays still awaiting image updates.
+    pub(crate) fn has_pending_frames(&self) -> bool {
+        !self.queued_frames.is_empty() || !self.staging_delay.pending_canvas_images.is_empty()
+    }
+
+    /// Whether any delayed frame at or before `expected_epochs` is still waiting on canvas
+    /// image updates. Pipelined future frames (`canvas_epoch > expected`) do not block.
+    pub(crate) fn has_pending_frames_for(
+        &self,
+        expected_epochs: &FxHashMap<PipelineId, Epoch>,
+    ) -> bool {
+        let blocks_expected = |frame: &DelayedFrame| {
+            !frame.pending_canvas_images.is_empty() &&
+                frame
+                    .pipeline_epochs
+                    .iter()
+                    .any(|(pipeline_id, canvas_epoch)| {
+                        expected_epochs
+                            .get(pipeline_id)
+                            .is_some_and(|expected| canvas_epoch <= expected)
+                    })
+        };
+        blocks_expected(&self.staging_delay) || self.queued_frames.iter().any(blocks_expected)
     }
 }
 

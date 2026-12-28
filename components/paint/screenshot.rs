@@ -48,11 +48,11 @@ pub(crate) enum ScreenshotRequestPhase {
     WaitingOnPipelineDisplayLists(Rc<FxHashMap<PipelineId, Epoch>>),
     /// Once the renderer has received all of the Pipeline display lists necessary to take
     /// the screenshot and uploaded them to WebRender, it waits for an appropriate frame to
-    /// be ready. Currently this just waits for the [`FrameDelayer`] to stop delaying frames
-    /// and for there to be no pending WebRender frames (ones sent to WebRender that are not
-    /// ready yet). Once that happens, and a potential extra repaint is triggered, the renderer
-    /// will take the screenshot and fufill the request.
-    WaitingOnFrame,
+    /// be ready. This waits for the [`FrameDelayer`] to stop delaying frames at or before
+    /// the screenshot's expected epochs and for there to be no pending WebRender frames
+    /// (ones sent to WebRender that are not ready yet). Once that happens, and a potential
+    /// extra repaint is triggered, the renderer will take the screenshot and fulfill the request.
+    WaitingOnFrame(Rc<FxHashMap<PipelineId, Epoch>>),
 }
 
 pub(crate) struct ScreenshotTaker {
@@ -147,28 +147,26 @@ impl ScreenshotTaker {
                     .and_then(|pipeline| pipeline.display_list_epoch)
                     .is_some_and(|epoch| epoch >= *expected_epoch)
             }) {
-                screenshot_request.phase = ScreenshotRequestPhase::WaitingOnFrame;
+                let expected_epochs = pipelines.clone();
+                screenshot_request.phase = ScreenshotRequestPhase::WaitingOnFrame(expected_epochs);
                 any_became_ready = true;
             }
         }
 
-        // If there are now screenshots waiting on a frame, and there are no pending frames,
-        // immediately trigger a repaint so that screenshots can be taken when the repaint
-        // is done.
+        // If there are now screenshots waiting on a frame, and there are no pending frames
+        // blocking them, immediately trigger a repaint so that screenshots can be taken when
+        // the repaint is done.
         if any_became_ready {
             self.maybe_trigger_paint_for_screenshot(renderer);
         }
     }
 
     pub(crate) fn maybe_trigger_paint_for_screenshot(&self, renderer: &Painter) {
-        if renderer.has_pending_frames() {
-            return;
-        }
-
         if self.requests.borrow().iter().any(|screenshot_request| {
             matches!(
-                screenshot_request.phase,
-                ScreenshotRequestPhase::WaitingOnFrame
+                &screenshot_request.phase,
+                ScreenshotRequestPhase::WaitingOnFrame(expected_epochs)
+                    if !renderer.has_pending_frames_for(expected_epochs)
             )
         }) {
             renderer.set_needs_repaint(RepaintReason::ReadyForScreenshot);
@@ -176,10 +174,6 @@ impl ScreenshotTaker {
     }
 
     pub(crate) fn maybe_take_screenshots(&self, renderer: &Painter) {
-        if renderer.has_pending_frames() {
-            return;
-        }
-
         let mut requests = self.requests.borrow_mut();
         if requests.is_empty() {
             return;
@@ -190,10 +184,12 @@ impl ScreenshotTaker {
         let screenshots = requests.drain(..);
         *requests = screenshots
             .filter_map(|screenshot_request| {
-                if !matches!(
-                    screenshot_request.phase,
-                    ScreenshotRequestPhase::WaitingOnFrame
-                ) {
+                let ScreenshotRequestPhase::WaitingOnFrame(ref expected_epochs) =
+                    screenshot_request.phase
+                else {
+                    return Some(screenshot_request);
+                };
+                if renderer.has_pending_frames_for(expected_epochs) {
                     return Some(screenshot_request);
                 }
 

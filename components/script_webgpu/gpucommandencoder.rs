@@ -151,7 +151,7 @@ where
             .0
             .send(WebGPURequest::CommandEncoderCommand {
                 command_encoder_id: self.droppable.encoder.0,
-                command,
+                command: Box::new(command),
                 device_id: self.device.id().0,
             })
         {

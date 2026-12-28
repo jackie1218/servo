@@ -23,6 +23,8 @@ use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::str::char_is_whitespace;
 use style::stylesheets::Origin;
 use style::values::computed::SVGPaint as ComputedSVGPaint;
+use style::values::computed::length_percentage::Unpacked as UnpackedLengthPercentage;
+use style::values::generics::length::GenericSize;
 use style::values::generics::svg::{
     SVGOpacity, SVGPaintFallback, SVGPaintKind, SVGStrokeDashArray,
 };
@@ -245,10 +247,22 @@ impl SVGSVGElement {
         let parent_inherited = parent_style.map(|p| p.get_inherited_svg());
 
         // `color`
-        let emit_color = match parent_color {
-            Some(ref p) => *p != current_color || has_inline_style || orig_el.has_attribute(&local_name!("color")),
-            None => current_color != AbsoluteColor::BLACK || has_inline_style || orig_el.has_attribute(&local_name!("color")),
-        };
+        let is_symbol_without_explicit_color = orig_el.local_name() == &local_name!("symbol") &&
+            !has_inline_style &&
+            !orig_el.has_attribute(&local_name!("color"));
+        let emit_color = !is_symbol_without_explicit_color &&
+            match parent_color {
+                Some(ref p) => {
+                    *p != current_color ||
+                        has_inline_style ||
+                        orig_el.has_attribute(&local_name!("color"))
+                },
+                None => {
+                    current_color != AbsoluteColor::BLACK ||
+                        has_inline_style ||
+                        orig_el.has_attribute(&local_name!("color"))
+                },
+            };
         if emit_color {
             let _ = write!(decls, "color:{};", format_svg_color(&current_color));
         }
@@ -366,6 +380,42 @@ impl SVGSVGElement {
         }
 
         if is_root_svg {
+            // If the root `<svg>` has no `viewBox` and gets its size from CSS `width`/`height`
+            // (e.g. `<svg class="icon"><use href="#id"/></svg>`), propagate definite computed
+            // pixel dimensions onto the cloned root so `usvg` resolves percentage `<use>`/`<symbol>`
+            // viewports against the CSS box instead of its 100x100 default size.
+            let has_viewbox = orig_el
+                .attrs()
+                .borrow()
+                .iter()
+                .any(|attr| attr.namespace() == &ns!() && attr.local_name() == &local_name!("viewBox"));
+            if !has_viewbox {
+                let position = style.get_position();
+                if !orig_el.has_attribute(&local_name!("width")) &&
+                    let GenericSize::LengthPercentage(ref lp) = position.width &&
+                    let UnpackedLengthPercentage::Length(len) = lp.0.unpack() &&
+                    len.px().is_finite() &&
+                    len.px() > 0.0
+                {
+                    cloned_el.set_attribute(
+                        cx,
+                        &local_name!("width"),
+                        AttrValue::String(format!("{}", len.px())),
+                    );
+                }
+                if !orig_el.has_attribute(&local_name!("height")) &&
+                    let GenericSize::LengthPercentage(ref lp) = position.height &&
+                    let UnpackedLengthPercentage::Length(len) = lp.0.unpack() &&
+                    len.px().is_finite() &&
+                    len.px() > 0.0
+                {
+                    cloned_el.set_attribute(
+                        cx,
+                        &local_name!("height"),
+                        AttrValue::String(format!("{}", len.px())),
+                    );
+                }
+            }
             // Servo's outer display list already applies CSS `opacity` on the root `<svg>`
             // fragment; avoid double-applying an inline `opacity` inside `usvg`.
             if has_inline_style || orig_el.has_attribute(&local_name!("opacity")) {
@@ -451,7 +501,17 @@ impl SVGSVGElement {
         use_element: &Element,
         root_node: &Node,
     ) {
-        let href = use_element.get_string_attribute(&local_name!("href"));
+        let href = {
+            let direct = use_element.get_string_attribute(&local_name!("href"));
+            if !direct.is_empty() {
+                direct
+            } else {
+                use_element
+                    .get_attribute_string_value_with_namespace(&ns!(xlink), &local_name!("href"))
+                    .map(DOMString::from)
+                    .unwrap_or_default()
+            }
+        };
         let Some(id_string) = href.str().strip_prefix("#").map(DOMString::from) else {
             return;
         };

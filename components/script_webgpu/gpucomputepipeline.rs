@@ -132,7 +132,7 @@ where
             .send(WebGPURequest::CreateComputePipeline {
                 device_id: device.id().0,
                 compute_pipeline_id,
-                descriptor: desc,
+                descriptor: Box::new(desc),
                 async_sender,
             })
             .expect("Failed to create WebGPU ComputePipeline");

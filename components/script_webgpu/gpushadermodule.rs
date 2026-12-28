@@ -135,10 +135,10 @@ where
             .send(WebGPURequest::CreateShaderModule {
                 device_id: device.id().0,
                 program_id,
-                descriptor: ShaderModuleDescriptor {
+                descriptor: Box::new(ShaderModuleDescriptor {
                     code: Cow::Owned(descriptor.code.0.clone()),
                     label: Some(Cow::Owned(descriptor.parent.label.0.clone())),
-                },
+                }),
                 callback,
             })
             .expect("Failed to create WebGPU ShaderModule");

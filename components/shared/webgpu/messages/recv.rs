@@ -35,48 +35,93 @@ pub struct PendingTexture<T = TextureId, C = ContextConfiguration> {
     pub configuration: C,
 }
 
+/// Maximum payload size in bytes for `GPUQueue::writeBuffer` sent inline in a `Vec<u8>`
+/// rather than wrapped in `GenericSharedMemory`.
+pub const INLINE_WRITE_BUFFER_THRESHOLD: usize = 8192;
+
+/// Payload storage for [`WebGPURequest::WriteBuffer`], avoiding `GenericSharedMemory`
+/// allocation / IPC shared-memory overhead for small uniform and staging writes.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum WriteBufferData {
+    Inline(Vec<u8>),
+    Shared(GenericSharedMemory),
+}
+
+impl WriteBufferData {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        if bytes.len() <= INLINE_WRITE_BUFFER_THRESHOLD {
+            Self::Inline(bytes.to_vec())
+        } else {
+            Self::Shared(GenericSharedMemory::from_bytes(bytes))
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline(bytes) => bytes,
+            Self::Shared(shm) => shm,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct BufferMapAsyncRequest {
+    pub callback: GenericCallback<Result<Mapping, BufferMapError>>,
+    pub buffer_id: BufferId,
+    pub device_id: DeviceId,
+    pub mode: MapMode,
+    pub offset: u64,
+    pub size: Option<u64>,
+    pub buffer_size: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CopyExternalImageToTextureRequest {
+    pub device_id: DeviceId,
+    pub queue_id: QueueId,
+    pub usable_source: Option<SharedSnapshot>,
+    pub destination: TexelCopyTextureInfo,
+    pub dest_tex_descriptor: TextureDescriptor<'static>,
+    pub copy_size: Extent3d,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WriteTextureRequest {
+    pub device_id: DeviceId,
+    pub queue_id: QueueId,
+    pub texture_cv: TexelCopyTextureInfo,
+    pub data_layout: TexelCopyBufferLayout,
+    pub size: Extent3d,
+    pub data: GenericSharedMemory,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub enum WebGPURequest {
     SetImageKey {
         context_id: WebGPUContextId,
         image_key: ImageKey,
     },
-    BufferMapAsync {
-        callback: GenericCallback<Result<Mapping, BufferMapError>>,
-        buffer_id: BufferId,
-        device_id: DeviceId,
-        mode: MapMode,
-        offset: u64,
-        size: Option<u64>,
-        buffer_size: u64,
-    },
+    BufferMapAsync(Box<BufferMapAsyncRequest>),
     CommandEncoderCommand {
         command_encoder_id: CommandEncoderId,
-        command: CommandEncoderCommand<'static>,
+        command: Box<CommandEncoderCommand<'static>>,
         device_id: DeviceId,
     },
-    CopyExternalImageToTexture {
-        device_id: DeviceId,
-        queue_id: QueueId,
-        usable_source: Option<SharedSnapshot>,
-        destination: TexelCopyTextureInfo,
-        dest_tex_descriptor: TextureDescriptor<'static>,
-        copy_size: Extent3d,
-    },
+    CopyExternalImageToTexture(Box<CopyExternalImageToTextureRequest>),
     CreateBindGroup {
         device_id: DeviceId,
         bind_group_id: BindGroupId,
-        descriptor: BindGroupDescriptor<'static>,
+        descriptor: Box<BindGroupDescriptor<'static>>,
     },
     CreateBindGroupLayout {
         device_id: DeviceId,
         bind_group_layout_id: BindGroupLayoutId,
-        descriptor: BindGroupLayoutDescriptor<'static>,
+        descriptor: Box<BindGroupLayoutDescriptor<'static>>,
     },
     CreateBuffer {
         device_id: DeviceId,
         buffer_id: BufferId,
-        descriptor: BufferDescriptor<'static>,
+        descriptor: Box<BufferDescriptor<'static>>,
     },
     CreateCommandEncoder {
         device_id: DeviceId,
@@ -86,31 +131,31 @@ pub enum WebGPURequest {
     CreateComputePipeline {
         device_id: DeviceId,
         compute_pipeline_id: ComputePipelineId,
-        descriptor: ComputePipelineDescriptor<'static>,
+        descriptor: Box<ComputePipelineDescriptor<'static>>,
         /// present only on ASYNC versions
         async_sender: Option<GenericCallback<WebGPUComputePipelineResponse>>,
     },
     CreatePipelineLayout {
         device_id: DeviceId,
         pipeline_layout_id: PipelineLayoutId,
-        descriptor: PipelineLayoutDescriptor<'static>,
+        descriptor: Box<PipelineLayoutDescriptor<'static>>,
     },
     CreateRenderPipeline {
         device_id: DeviceId,
         render_pipeline_id: RenderPipelineId,
-        descriptor: RenderPipelineDescriptor<'static>,
+        descriptor: Box<RenderPipelineDescriptor<'static>>,
         /// present only on ASYNC versions
         async_sender: Option<GenericCallback<WebGPURenderPipelineResponse>>,
     },
     CreateSampler {
         device_id: DeviceId,
         sampler_id: SamplerId,
-        descriptor: SamplerDescriptor<'static>,
+        descriptor: Box<SamplerDescriptor<'static>>,
     },
     CreateShaderModule {
         device_id: DeviceId,
         program_id: ShaderModuleId,
-        descriptor: ShaderModuleDescriptor<'static>,
+        descriptor: Box<ShaderModuleDescriptor<'static>>,
         callback: GenericCallback<CompilationInfo>,
     },
     /// Creates context
@@ -129,12 +174,12 @@ pub enum WebGPURequest {
     /// or provided pending texture and send it over provided [`IpcSender`].
     GetImage {
         context_id: WebGPUContextId,
-        pending_texture: Option<PendingTexture>,
+        pending_texture: Option<Box<PendingTexture>>,
         sender: GenericSender<SharedSnapshot>,
     },
     ValidateTextureDescriptor {
         device_id: DeviceId,
-        descriptor: TextureDescriptor<'static>,
+        descriptor: Box<TextureDescriptor<'static>>,
     },
     DestroyContext {
         context_id: WebGPUContextId,
@@ -142,13 +187,13 @@ pub enum WebGPURequest {
     CreateTexture {
         device_id: DeviceId,
         texture_id: TextureId,
-        descriptor: TextureDescriptor<'static>,
+        descriptor: Box<TextureDescriptor<'static>>,
     },
     CreateTextureView {
         texture_id: TextureId,
         texture_view_id: TextureViewId,
         device_id: DeviceId,
-        descriptor: TextureViewDescriptor<'static>,
+        descriptor: Box<TextureViewDescriptor<'static>>,
     },
     DestroyBuffer(BufferId),
     DestroyDevice(DeviceId),
@@ -180,19 +225,19 @@ pub enum WebGPURequest {
     RequestDevice {
         sender: GenericCallback<WebGPUDeviceResponse>,
         adapter_id: WebGPUAdapter,
-        descriptor: DeviceDescriptor<'static>,
+        descriptor: Box<DeviceDescriptor<'static>>,
         device_id: DeviceId,
         queue_id: QueueId,
         pipeline_id: PipelineId,
     },
-    ComputePassCommand {
+    ComputePassCommands {
         compute_pass_id: ComputePassEncoderId,
-        compute_command: ComputePassEncoderCommand,
+        compute_commands: Vec<ComputePassEncoderCommand>,
         device_id: DeviceId,
     },
-    RenderPassCommand {
+    RenderPassCommands {
         render_pass_id: RenderPassEncoderId,
-        render_command: RenderPassEncoderCommand,
+        render_commands: Vec<RenderPassEncoderCommand>,
         device_id: DeviceId,
     },
     Submit {
@@ -209,16 +254,9 @@ pub enum WebGPURequest {
         queue_id: QueueId,
         buffer_id: BufferId,
         buffer_offset: u64,
-        data: GenericSharedMemory,
+        data: WriteBufferData,
     },
-    WriteTexture {
-        device_id: DeviceId,
-        queue_id: QueueId,
-        texture_cv: TexelCopyTextureInfo,
-        data_layout: TexelCopyBufferLayout,
-        size: Extent3d,
-        data: GenericSharedMemory,
-    },
+    WriteTexture(Box<WriteTextureRequest>),
     QueueOnSubmittedWorkDone {
         sender: GenericCallback<()>,
         queue_id: QueueId,
@@ -250,7 +288,7 @@ pub enum WebGPURequest {
     CreateQuerySet {
         device_id: DeviceId,
         query_set_id: QuerySetId,
-        descriptor: QuerySetDescriptor<'static>,
+        descriptor: Box<QuerySetDescriptor<'static>>,
     },
     /// Create planar texture and view to be imported as external texture
     CreatePlanarTexture {
@@ -282,11 +320,11 @@ pub enum WebGPURequest {
     CreateRenderBundleEncoder {
         device_id: DeviceId,
         render_bundle_encoder_id: RenderBundleEncoderId,
-        desc: RenderBundleEncoderDescriptor<'static>,
+        desc: Box<RenderBundleEncoderDescriptor<'static>>,
     },
     RenderBundleEncoderCommand {
         render_bundle_encoder_id: RenderBundleEncoderId,
-        render_command: RenderBundleEncoderCommand<'static>,
+        render_command: Box<RenderBundleEncoderCommand<'static>>,
         device_id: DeviceId,
     },
     DropRenderBundleEncoder(RenderBundleEncoderId),

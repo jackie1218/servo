@@ -156,7 +156,7 @@ where
 
         if let Err(error) = channel.0.send(WebGPURequest::CreateRenderBundleEncoder {
             device_id: device.id().0,
-            desc,
+            desc: Box::new(desc),
             render_bundle_encoder_id: render_bundle_encoder.0,
         }) {
             warn!(
@@ -203,13 +203,13 @@ where
                 .0
                 .send(WebGPURequest::RenderBundleEncoderCommand {
                     render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::BindingCommand(
+                    render_command: Box::new(RenderBundleEncoderCommand::BindingCommand(
                         BindingCommand::SetBindGroup {
                             index,
                             bind_group: Some(bind_group.id().0),
                             dynamic_offsets,
                         },
-                    ),
+                    )),
                     device_id: self.device.id().0,
                 })
         {
@@ -228,9 +228,9 @@ where
                 .0
                 .send(WebGPURequest::RenderBundleEncoderCommand {
                     render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::RenderCommand(
+                    render_command: Box::new(RenderBundleEncoderCommand::RenderCommand(
                         RenderCommand::SetPipeline(pipeline.id().0),
-                    ),
+                    )),
                     device_id: self.device.id().0,
                 })
         {
@@ -255,14 +255,14 @@ where
                 .0
                 .send(WebGPURequest::RenderBundleEncoderCommand {
                     render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::RenderCommand(
+                    render_command: Box::new(RenderBundleEncoderCommand::RenderCommand(
                         RenderCommand::SetIndexBuffer {
                             buffer: buffer.id().0,
                             index_format: index_format.convert(),
                             offset,
                             size,
                         },
-                    ),
+                    )),
                     device_id: self.device.id().0,
                 })
         {
@@ -287,14 +287,14 @@ where
                 .0
                 .send(WebGPURequest::RenderBundleEncoderCommand {
                     render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::RenderCommand(
+                    render_command: Box::new(RenderBundleEncoderCommand::RenderCommand(
                         RenderCommand::SetVertexBuffer {
                             slot,
                             buffer: buffer.map(|b| b.id().0),
                             offset,
                             size,
                         },
-                    ),
+                    )),
                     device_id: self.device.id().0,
                 })
         {
@@ -313,14 +313,14 @@ where
                 .0
                 .send(WebGPURequest::RenderBundleEncoderCommand {
                     render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::RenderCommand(
+                    render_command: Box::new(RenderBundleEncoderCommand::RenderCommand(
                         RenderCommand::Draw {
                             vertex_count,
                             instance_count,
                             first_vertex,
                             first_instance,
                         },
-                    ),
+                    )),
                     device_id: self.device.id().0,
                 })
         {
@@ -346,7 +346,7 @@ where
                 .0
                 .send(WebGPURequest::RenderBundleEncoderCommand {
                     render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::RenderCommand(
+                    render_command: Box::new(RenderBundleEncoderCommand::RenderCommand(
                         RenderCommand::DrawIndexed {
                             index_count,
                             instance_count,
@@ -354,7 +354,7 @@ where
                             base_vertex,
                             first_instance,
                         },
-                    ),
+                    )),
                     device_id: self.device.id().0,
                 })
         {
@@ -373,12 +373,12 @@ where
                 .0
                 .send(WebGPURequest::RenderBundleEncoderCommand {
                     render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::RenderCommand(
+                    render_command: Box::new(RenderBundleEncoderCommand::RenderCommand(
                         RenderCommand::DrawIndirect {
                             indirect_buffer: indirect_buffer.id().0,
                             indirect_offset,
                         },
-                    ),
+                    )),
                     device_id: self.device.id().0,
                 })
         {
@@ -397,12 +397,12 @@ where
                 .0
                 .send(WebGPURequest::RenderBundleEncoderCommand {
                     render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::RenderCommand(
+                    render_command: Box::new(RenderBundleEncoderCommand::RenderCommand(
                         RenderCommand::DrawIndexedIndirect {
                             indirect_buffer: indirect_buffer.id().0,
                             indirect_offset,
                         },
-                    ),
+                    )),
                     device_id: self.device.id().0,
                 })
         {
@@ -421,9 +421,9 @@ where
                 .0
                 .send(WebGPURequest::RenderBundleEncoderCommand {
                     render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::DebugCommand(
+                    render_command: Box::new(RenderBundleEncoderCommand::DebugCommand(
                         DebugCommand::PushDebugGroup(group_label.to_string()),
-                    ),
+                    )),
                     device_id: self.device.id().0,
                 })
         {
@@ -442,9 +442,9 @@ where
                 .0
                 .send(WebGPURequest::RenderBundleEncoderCommand {
                     render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::DebugCommand(
+                    render_command: Box::new(RenderBundleEncoderCommand::DebugCommand(
                         DebugCommand::PopDebugGroup,
-                    ),
+                    )),
                     device_id: self.device.id().0,
                 })
         {
@@ -463,9 +463,9 @@ where
                 .0
                 .send(WebGPURequest::RenderBundleEncoderCommand {
                     render_bundle_encoder_id: self.droppable.render_bundle_encoder.0,
-                    render_command: RenderBundleEncoderCommand::DebugCommand(
+                    render_command: Box::new(RenderBundleEncoderCommand::DebugCommand(
                         DebugCommand::InsertDebugMarker(marker_label.to_string()),
-                    ),
+                    )),
                     device_id: self.device.id().0,
                 })
         {
@@ -497,10 +497,10 @@ where
                 .send(WebGPURequest::RenderBundleEncoderCommand {
                     device_id: self.device.id().0,
                     render_bundle_encoder_id: self.id().0,
-                    render_command: RenderBundleEncoderCommand::Finish {
+                    render_command: Box::new(RenderBundleEncoderCommand::Finish {
                         render_bundle_id,
                         desc,
-                    },
+                    }),
                 })
         {
             warn!(

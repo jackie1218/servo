@@ -421,23 +421,25 @@ impl HTMLCanvasElement {
         }
     }
 
-    pub(crate) fn update_rendering(&self, epoch: Epoch) -> Option<ImageKey> {
+    pub(crate) fn update_rendering(&self, epoch: Epoch) -> Option<(ImageKey, bool)> {
         let context = self.context()?;
         let image_key = self.image_key.get()?;
-        let pending = match &*context {
-            RenderingContext::Placeholder(..) => false,
-            RenderingContext::Context2d(context) => context.update_rendering(epoch),
-            RenderingContext::BitmapRenderer(context) => context.update_rendering(epoch),
+        let (pending, is_webgpu) = match &*context {
+            RenderingContext::Placeholder(..) => (false, false),
+            RenderingContext::Context2d(context) => (context.update_rendering(epoch), false),
+            RenderingContext::BitmapRenderer(context) => (context.update_rendering(epoch), false),
             #[cfg(feature = "webgl")]
-            RenderingContext::WebGL(context) => context.update_rendering(epoch),
+            RenderingContext::WebGL(context) => (context.update_rendering(epoch), false),
             #[cfg(feature = "webgl")]
-            RenderingContext::WebGL2(context) => context.base_context().update_rendering(epoch),
+            RenderingContext::WebGL2(context) => {
+                (context.base_context().update_rendering(epoch), false)
+            },
             #[cfg(feature = "webgpu")]
-            RenderingContext::WebGPU(context) => context.update_rendering(epoch),
+            RenderingContext::WebGPU(context) => (context.update_rendering(epoch), true),
         };
 
         if pending {
-            return Some(image_key);
+            return Some((image_key, is_webgpu));
         }
         None
     }
