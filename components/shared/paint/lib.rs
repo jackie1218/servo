@@ -552,6 +552,13 @@ impl PainterSurfmanDetailsMap {
 /// required info that WR needs.
 pub trait WebRenderExternalImageApi {
     fn lock(&mut self, id: u64) -> (ExternalImageSource<'_>, UntypedSize2D<i32>);
+    fn lock_with_channel(
+        &mut self,
+        id: u64,
+        _channel_index: u8,
+    ) -> (ExternalImageSource<'_>, UntypedSize2D<i32>) {
+        self.lock(id)
+    }
     fn unlock(&mut self, id: u64);
 }
 
@@ -644,7 +651,7 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
     fn lock(
         &mut self,
         key: ExternalImageId,
-        _channel_index: u8,
+        channel_index: u8,
         _is_composited: bool,
     ) -> ExternalImage<'_> {
         let handler_type = self
@@ -675,11 +682,18 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
                 }
             },
             WebRenderImageHandlerType::WebGpu => {
-                let (source, size) = self.webgpu_handler.as_mut().unwrap().lock(key.0);
-                ExternalImage {
-                    uv: TexelRect::new(0.0, size.height as f32, size.width as f32, 0.0),
-                    source,
-                }
+                let (source, size) = self
+                    .webgpu_handler
+                    .as_mut()
+                    .unwrap()
+                    .lock_with_channel(key.0, channel_index);
+                let uv = match source {
+                    ExternalImageSource::NativeTexture(_) => {
+                        TexelRect::new(0.0, 0.0, size.width as f32, size.height as f32)
+                    },
+                    _ => TexelRect::new(0.0, size.height as f32, size.width as f32, 0.0),
+                };
+                ExternalImage { uv, source }
             },
         }
     }

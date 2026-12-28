@@ -19,10 +19,11 @@ use webrender_api::units::DeviceIntSize;
 use crate::id::*;
 use crate::{
     BindGroupDescriptor, BindGroupLayoutDescriptor, BufferDescriptor, BufferMapError, BufferUpdate,
-    CommandEncoderCommand, CommandEncoderDescriptor, CompilationInfo, ComputePassEncoderCommand,
-    ComputePipelineDescriptor, ContextConfiguration, DeviceDescriptor, Error, ErrorFilter,
-    Extent3d, Label, MapMode, Mapping, PipelineLayoutDescriptor, QuerySetDescriptor,
-    RenderBundleEncoderCommand, RenderBundleEncoderDescriptor, RenderPassEncoderCommand,
+    CommandBufferDescriptor, CommandEncoderCommand, CommandEncoderDescriptor, CompilationInfo,
+    ComputePassDescriptor, ComputePassEncoderCommand, ComputePipelineDescriptor,
+    ContextConfiguration, DeviceDescriptor, Error, ErrorFilter, Extent3d, Label, MapMode, Mapping,
+    PipelineLayoutDescriptor, QuerySetDescriptor, RenderBundleEncoderCommand,
+    RenderBundleEncoderDescriptor, RenderPassDescriptor, RenderPassEncoderCommand,
     RenderPipelineDescriptor, RequestAdapterOptions, SamplerDescriptor, ShaderModuleDescriptor,
     TexelCopyBufferLayout, TexelCopyTextureInfo, TextureDescriptor, TextureViewDescriptor,
     WebGPUAdapter, WebGPUAdapterResponse, WebGPUComputePipelineResponse, WebGPUContextId,
@@ -95,6 +96,40 @@ pub struct WriteTextureRequest {
     pub data: GenericSharedMemory,
 }
 
+/// A single operation recorded into a `GPUCommandEncoder` prior to `finish()`.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum EncodedEncoderOp {
+    Command(CommandEncoderCommand<'static>),
+    RenderPass {
+        descriptor: RenderPassDescriptor<'static>,
+        commands: Vec<RenderPassEncoderCommand>,
+    },
+    ComputePass {
+        descriptor: ComputePassDescriptor<'static>,
+        commands: Vec<ComputePassEncoderCommand>,
+    },
+}
+
+/// Encoder state error detected on the script thread before or during `finish()`.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum EncoderFinishStateError {
+    /// Encoder was locked by an un-ended pass or a command was recorded while locked.
+    Locked,
+    /// `finish()` was called on an encoder that had already ended.
+    Ended,
+}
+
+/// Batched create + encode + finish command buffer request sent on `GPUCommandEncoder::finish()`.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct EncodeAndFinishCommandBufferRequest {
+    pub device_id: DeviceId,
+    pub encoder_descriptor: CommandEncoderDescriptor<Label<'static>>,
+    pub ops: Vec<EncodedEncoderOp>,
+    pub finish_descriptor: CommandBufferDescriptor<Label<'static>>,
+    pub command_buffer_id: CommandBufferId,
+    pub state_error: Option<EncoderFinishStateError>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub enum WebGPURequest {
     SetImageKey {
@@ -107,6 +142,7 @@ pub enum WebGPURequest {
         command: Box<CommandEncoderCommand<'static>>,
         device_id: DeviceId,
     },
+    EncodeAndFinishCommandBuffer(Box<EncodeAndFinishCommandBufferRequest>),
     CopyExternalImageToTexture(Box<CopyExternalImageToTextureRequest>),
     CreateBindGroup {
         device_id: DeviceId,

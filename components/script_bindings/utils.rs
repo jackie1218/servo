@@ -10,7 +10,7 @@ use std::ptr::{self, NonNull};
 use std::slice;
 
 use js::context::{JSContext, RawJSContext};
-use js::conversions::ToJSValConvertible;
+use js::conversions::{ToJSValConvertible, jsstr_to_string};
 use js::gc::Handle;
 use js::glue::{JS_GetReservedSlot, RUST_FUNCTION_VALUE_TO_JITINFO};
 use js::jsapi::{
@@ -19,7 +19,7 @@ use js::jsapi::{
     HandleObject as RawHandleObject, Heap, JS_DeprecatedStringHasLatin1Chars,
     JS_GetLatin1StringCharsAndLength, JS_IsGlobalObject, JS_MayResolveStandardClass,
     JS_NewEnumerateStandardClasses, JS_ResolveStandardClass, JSAtom, JSAtomState, JSJitInfo,
-    JSObject, JSTracer, MutableHandleIdVector as RawMutableHandleIdVector,
+    JSObject, JSString, JSTracer, MutableHandleIdVector as RawMutableHandleIdVector,
     MutableHandleValue as RawMutableHandleValue, PropertyKey, StringIsArrayIndex, jsid,
 };
 use js::jsid::StringId;
@@ -27,7 +27,7 @@ use js::jsval::{JSVal, UndefinedValue};
 use js::rust::wrappers2::{
     AppendToIdVector, CallJitGetterOp, CallJitMethodOp, CallJitSetterOp, CallOriginalPromiseReject,
     JS_AtomizeStringN, JS_ClearPendingException, JS_ForwardGetPropertyTo, JS_FreezeObject,
-    JS_GetPendingException, JS_HasOwnProperty, JS_HasProperty, JS_HasPropertyById, JS_SetProperty,
+    JS_GetPendingException, JS_HasOwnProperty, JS_HasPropertyById, JS_SetProperty,
 };
 use js::rust::{
     HandleId, HandleObject, HandleValue, MutableHandleValue, Runtime, get_object_class,
@@ -220,52 +220,94 @@ pub fn get_array_index_from_id(id: HandleId) -> Option<u32> {
     }*/
 }
 
-/// Find the enum equivelent of a string given by `v` in `pairs`.
-/// Returns `Err(())` on JSAPI failure (there is a pending exception), and
-/// `Ok((None, value))` if there was no matching string.
+/// Match a rooted `JSString` against `(name, value)` enum pairs without allocating
+/// a `DOMString` on the common Latin1/ASCII hit path.
+///
+/// # Safety
+/// `jsstr` must point to a valid, rooted `JSString`.
+unsafe fn find_enum_value_in_jsstr<'a, T>(
+    cx: &JSContext,
+    jsstr: NonNull<JSString>,
+    pairs: &'a [(&'static str, T)],
+) -> Result<Result<&'a T, DOMString>, ()> {
+    if unsafe { JS_DeprecatedStringHasLatin1Chars(jsstr.as_ptr()) } {
+        let mut length = 0;
+        let ptr = unsafe {
+            JS_GetLatin1StringCharsAndLength(
+                cx.raw_cx_no_gc(),
+                ptr::null(),
+                jsstr.as_ptr(),
+                &mut length,
+            )
+        };
+        if ptr.is_null() {
+            return Err(());
+        }
+        let bytes = unsafe { slice::from_raw_parts(ptr, length) };
+        if bytes.is_ascii() {
+            if let Some((_, ev)) = pairs.iter().find(|&&(key, _)| key.as_bytes() == bytes) {
+                return Ok(Ok(ev));
+            }
+            // SAFETY: `bytes.is_ascii()` guarantees valid UTF-8.
+            let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+            return Ok(Err(DOMString::from(s)));
+        }
+    }
+
+    // Cold path: two-byte or non-ASCII Latin1 string.
+    let search = unsafe { jsstr_to_string(cx, jsstr) };
+    if let Some((_, ev)) = pairs.iter().find(|&&(key, _)| key == search) {
+        Ok(Ok(ev))
+    } else {
+        Ok(Err(DOMString::from(search)))
+    }
+}
+
+/// Find the enum equivalent of a string given by `v` in `pairs`.
+/// Returns `Err(())` on JSAPI failure (there is a pending exception),
+/// `Ok(Ok(value))` on match, and `Ok(Err(search))` if there was no matching string.
 pub(crate) fn find_enum_value<'a, T>(
     cx: &mut JSContext,
     v: HandleValue,
     pairs: &'a [(&'static str, T)],
-) -> Result<(Option<&'a T>, DOMString), ()> {
-    if let Ok(search) = DOMString::from_js_string(cx, v) {
-        let result = pairs
-            .iter()
-            .find(|(key, _)| search == *key)
-            .map(|(_, ev)| ev);
-        Ok((result, search))
-    } else {
-        Err(())
+) -> Result<Result<&'a T, DOMString>, ()> {
+    let val = v.get();
+    if val.is_string() {
+        let Some(jsstr_ptr) = NonNull::new(val.to_string()) else {
+            return Err(());
+        };
+        // SAFETY: `jsstr_ptr` is rooted by the caller's `HandleValue`, and
+        // `find_enum_value_in_jsstr` only borrows `&JSContext` (cannot trigger GC).
+        return unsafe { find_enum_value_in_jsstr(cx, jsstr_ptr, pairs) };
     }
+
+    rooted!(&in(cx) let jsstr = unsafe { js::rust::ToString(cx, v) });
+    let Some(jsstr_ptr) = NonNull::new(*jsstr) else {
+        return Err(());
+    };
+    // SAFETY: `jsstr` is rooted on the stack above.
+    unsafe { find_enum_value_in_jsstr(cx, jsstr_ptr, pairs) }
 }
 
 /// Get the property with name `property` from `object`.
 /// Returns `Err(())` on JSAPI failure (there is a pending exception), and
-/// `Ok(false)` if there was no property with the given name.
+/// `Ok(false)` if `object` is null or the property value is `undefined`.
+#[inline]
 pub(crate) fn get_dictionary_property(
     cx: &mut JSContext,
     object: HandleObject,
     property: &CStr,
-    rval: MutableHandleValue,
+    mut rval: MutableHandleValue,
 ) -> Result<bool, ()> {
     if object.get().is_null() {
         return Ok(false);
     }
 
-    let mut found = false;
-    if unsafe { !JS_HasProperty(cx, object, property.as_ptr(), &mut found) } {
+    if !JS_GetProperty(cx, object, property, rval.reborrow()) {
         return Err(());
     }
 
-    if !found {
-        return Ok(false);
-    }
-
-    if !JS_GetProperty(cx, object, property, rval) {
-        return Err(());
-    }
-
-    Ok(true)
+    Ok(!rval.get().is_undefined())
 }
 
 /// Set the property with name `property` from `object`.

@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
@@ -15,70 +16,118 @@ use script_bindings::codegen::GenericBindings::WebGPUBinding::{
     GPUCommandEncoderWrap, GPUComputePassDescriptor, GPURenderPassDescriptor, GPUSize64,
     GPUTexelCopyBufferInfo, GPUTexelCopyTextureInfo,
 };
-use script_bindings::codegen::GenericUnionTypes::RangeEnforcedUnsignedLongSequenceOrGPUExtent3DDict as GPUExtent3D;
+use script_bindings::codegen::GenericUnionTypes::{
+    GPUTextureOrGPUTextureView, RangeEnforcedUnsignedLongSequenceOrGPUExtent3DDict as GPUExtent3D,
+};
 use script_bindings::interfaces::PromiseHelpers;
 use script_bindings::reflector::{DomGlobalGeneric, Reflector, reflect_dom_object_with_wrap};
 use webgpu_traits::{
     CommandBufferDescriptor, CommandEncoderCommand, CommandEncoderDescriptor,
-    ComputePassDescriptor, DebugCommand, PassChannel, RenderPassColorAttachment,
-    RenderPassDepthStencilAttachment, RenderPassDescriptor, WebGPU, WebGPUCommandBuffer,
-    WebGPUCommandEncoder, WebGPUComputePass, WebGPUDevice, WebGPURenderPass, WebGPURequest,
+    ComputePassDescriptor, ComputePassEncoderCommand, DebugCommand,
+    EncodeAndFinishCommandBufferRequest, EncodedEncoderOp, EncoderFinishStateError,
+    Error as WebGPUError, Label, PassChannel, RenderPassColorAttachment,
+    RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPassEncoderCommand, WebGPU,
+    WebGPUCommandBuffer, WebGPURequest,
 };
 
 use crate::JSTraceable;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::USVString;
+use crate::gpubindgroup::GPUBindGroup;
 use crate::gpubuffer::GPUBuffer;
 use crate::gpucommandbuffer::GPUCommandBuffer;
 use crate::gpucomputepassencoder::GPUComputePassEncoder;
+use crate::gpucomputepipeline::GPUComputePipeline;
 use crate::gpuconvert::{
     WebGPUConvert, WebGPUTryConvert, convert_load_op, convert_texture_for_wgpu_with_cx,
 };
 use crate::gpuqueryset::GPUQuerySet;
+use crate::gpurenderbundle::GPURenderBundle;
 use crate::gpurenderpassencoder::GPURenderPassEncoder;
+use crate::gpurenderpipeline::GPURenderPipeline;
+use crate::gputexture::GPUTexture;
+use crate::gputextureview::GPUTextureView;
 use crate::traits::{Equivalence, WebGPUGlobalTrait, WebGPUPromise};
 
+/// WebGPU command encoder state mirrored on the script thread so commands and
+/// passes can be batched locally until `finish()` without losing validation semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, MallocSizeOf)]
+enum EncoderState {
+    /// Ready to record commands (WebGPU "open" state).
+    Open,
+    /// Locked by an active render or compute pass (WebGPU "locked" state).
+    Locked,
+    /// Invalidated by an encoder state error while open/locked; deferred until `finish()`.
+    Invalid,
+    /// `finish()` has already been called (WebGPU "ended" state).
+    Ended,
+}
+
+/// Lifecycle state of a batched `GPURenderPassEncoder` or `GPUComputePassEncoder`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, MallocSizeOf)]
+pub(crate) enum PassState {
+    /// Opened while parent encoder was Open (validly locked it).
+    Open,
+    /// Opened while parent encoder was Locked (parent became Invalid).
+    InvalidLocked,
+    /// Opened while parent encoder was Ended (immediate Ended error on begin & end).
+    InvalidEnded,
+    /// Opened while parent encoder was already Invalid (deferred error on parent).
+    InvalidParent,
+    /// `end()` has already been called on this pass.
+    Ended,
+}
+
+/// DOM resource references retained while commands are buffered in `GPUCommandEncoder`,
+/// preventing GC from sending `Drop*` to `wgpu_thread` before `EncodeAndFinishCommandBuffer`.
 #[derive(JSTraceable, MallocSizeOf)]
-struct DroppableGPUCommandEncoder {
-    #[no_trace]
-    channel: WebGPU,
-    #[no_trace]
-    encoder: WebGPUCommandEncoder,
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+enum RetainedWebGPUResource<D: DomTypes> {
+    Buffer(Dom<GPUBuffer<D>>),
+    Texture(Dom<GPUTexture<D>>),
+    TextureView(Dom<GPUTextureView<D>>),
+    BindGroup(Dom<GPUBindGroup<D>>),
+    RenderPipeline(Dom<GPURenderPipeline<D>>),
+    ComputePipeline(Dom<GPUComputePipeline<D>>),
+    RenderBundle(Dom<GPURenderBundle<D>>),
+    QuerySet(Dom<GPUQuerySet<D>>),
 }
 
 #[dom_struct]
 pub struct GPUCommandEncoder<D: DomTypes> {
     reflector_: Reflector,
-    droppable: DroppableGPUCommandEncoder,
+    #[no_trace]
+    channel: WebGPU,
     label: DomRefCell<USVString>,
     device: Dom<D::GPUDevice>,
-}
-
-impl Drop for DroppableGPUCommandEncoder {
-    fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropCommandEncoder(self.encoder.0))
-        {
-            warn!("Failed to send WebGPURequest::DropCommandEncoder with {e:?}");
-        }
-    }
+    #[no_trace]
+    #[ignore_malloc_size_of = "External type"]
+    encoder_descriptor: RefCell<CommandEncoderDescriptor<Label<'static>>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "External type"]
+    ops: RefCell<Vec<EncodedEncoderOp>>,
+    #[no_trace]
+    state: Cell<EncoderState>,
+    retained_resources: DomRefCell<Vec<RetainedWebGPUResource<D>>>,
 }
 
 impl<D: Equivalence> GPUCommandEncoder<D> {
     pub(crate) fn new_inherited(
         channel: WebGPU,
         device: &D::GPUDevice,
-        encoder: WebGPUCommandEncoder,
+        encoder_descriptor: CommandEncoderDescriptor<Label<'static>>,
         label: USVString,
     ) -> Self {
         Self {
-            droppable: DroppableGPUCommandEncoder { channel, encoder },
             reflector_: Reflector::new(),
+            channel,
             label: DomRefCell::new(label),
             device: Dom::from_ref(device),
+            encoder_descriptor: RefCell::new(encoder_descriptor),
+            ops: RefCell::new(Vec::new()),
+            state: Cell::new(EncoderState::Open),
+            retained_resources: DomRefCell::new(Vec::new()),
         }
     }
 
@@ -87,13 +136,16 @@ impl<D: Equivalence> GPUCommandEncoder<D> {
         global: &D::GlobalScope,
         channel: WebGPU,
         device: &D::GPUDevice,
-        encoder: WebGPUCommandEncoder,
+        encoder_descriptor: CommandEncoderDescriptor<Label<'static>>,
         label: USVString,
     ) -> DomRoot<Self> {
         reflect_dom_object_with_wrap::<D, _, _>(
             cx,
             Box::new(GPUCommandEncoder::new_inherited(
-                channel, device, encoder, label,
+                channel,
+                device,
+                encoder_descriptor,
+                label,
             )),
             global,
             GPUCommandEncoderWrap::<D>,
@@ -106,57 +158,228 @@ where
     D: Equivalence,
     <D::Promise as PromiseHelpers<D>>::StackRoot: WebGPUPromise<D>,
 {
-    pub(crate) fn device_id(&self) -> WebGPUDevice {
-        self.device.id()
-    }
-
     /// <https://gpuweb.github.io/gpuweb/#dom-gpudevice-createcommandencoder>
     pub(crate) fn create(
         cx: &mut JSContext,
         device: &D::GPUDevice,
         descriptor: &GPUCommandEncoderDescriptor,
     ) -> DomRoot<GPUCommandEncoder<D>> {
-        let command_encoder_id = device
-            .global_from_reflector()
-            .global_wgpu_id_hub()
-            .create_command_encoder_id();
-        device
-            .channel()
-            .0
-            .send(WebGPURequest::CreateCommandEncoder {
-                device_id: device.id().0,
-                command_encoder_id,
-                desc: CommandEncoderDescriptor {
-                    label: (&descriptor.parent).convert(),
-                },
-            })
-            .expect("Failed to create WebGPU command encoder");
-
-        let encoder = WebGPUCommandEncoder(command_encoder_id);
+        let encoder_descriptor = CommandEncoderDescriptor {
+            label: (&descriptor.parent).convert(),
+        };
 
         GPUCommandEncoder::new(
             cx,
             &*device.global_from_reflector(),
             device.channel(),
             device,
-            encoder,
+            encoder_descriptor,
             descriptor.parent.label.clone(),
         )
     }
 
-    fn send_command(&self, command: CommandEncoderCommand<'static>) {
-        if let Err(error) = self
-            .droppable
-            .channel
-            .0
-            .send(WebGPURequest::CommandEncoderCommand {
-                command_encoder_id: self.droppable.encoder.0,
-                command: Box::new(command),
-                device_id: self.device.id().0,
-            })
-        {
-            warn!("Failed to send WebGPURequest::CommandEncoderCommand {error:?}");
+    pub(crate) fn dispatch_validation_error(&self, message: &str) {
+        if let Err(e) = self.channel.0.send(WebGPURequest::DispatchError {
+            device_id: self.device.id().0,
+            error: WebGPUError::Validation(message.to_owned()),
+        }) {
+            warn!("Failed to send WebGPURequest::DispatchError with {e:?}");
         }
+    }
+
+    fn invalidate_locked(&self) {
+        self.state.set(EncoderState::Invalid);
+        self.ops.borrow_mut().clear();
+        self.retained_resources.borrow_mut().clear();
+    }
+
+    fn begin_pass(&self) -> PassState {
+        match self.state.get() {
+            EncoderState::Open => {
+                self.state.set(EncoderState::Locked);
+                PassState::Open
+            },
+            EncoderState::Locked => {
+                self.invalidate_locked();
+                PassState::InvalidLocked
+            },
+            EncoderState::Ended => {
+                self.dispatch_validation_error("Command encoding has already ended");
+                PassState::InvalidEnded
+            },
+            EncoderState::Invalid => PassState::InvalidParent,
+        }
+    }
+
+    pub(crate) fn end_render_pass(
+        &self,
+        pass_state: PassState,
+        descriptor: Option<RenderPassDescriptor<'static>>,
+        commands: Vec<RenderPassEncoderCommand>,
+    ) {
+        match pass_state {
+            PassState::Ended | PassState::InvalidEnded => {
+                self.dispatch_validation_error("Command encoding has already ended");
+            },
+            PassState::InvalidLocked => match self.state.get() {
+                EncoderState::Ended => {
+                    self.dispatch_validation_error("Command encoding has already ended");
+                },
+                _ => {
+                    self.dispatch_validation_error(
+                        "Command encoder is locked by a previously created render/compute pass",
+                    );
+                },
+            },
+            PassState::InvalidParent => {
+                if self.state.get() == EncoderState::Ended {
+                    self.dispatch_validation_error("Command encoding has already ended");
+                }
+            },
+            PassState::Open => match self.state.get() {
+                EncoderState::Locked => {
+                    self.state.set(EncoderState::Open);
+                    if let Some(descriptor) = descriptor {
+                        self.ops.borrow_mut().push(EncodedEncoderOp::RenderPass {
+                            descriptor,
+                            commands,
+                        });
+                    }
+                },
+                EncoderState::Ended => {
+                    self.dispatch_validation_error("Command encoding has already ended");
+                },
+                EncoderState::Invalid => {},
+                EncoderState::Open => {
+                    self.invalidate_locked();
+                },
+            },
+        }
+    }
+
+    pub(crate) fn end_compute_pass(
+        &self,
+        pass_state: PassState,
+        descriptor: Option<ComputePassDescriptor<'static>>,
+        commands: Vec<ComputePassEncoderCommand>,
+    ) {
+        match pass_state {
+            PassState::Ended | PassState::InvalidEnded => {
+                self.dispatch_validation_error("Command encoding has already ended");
+            },
+            PassState::InvalidLocked => match self.state.get() {
+                EncoderState::Ended => {
+                    self.dispatch_validation_error("Command encoding has already ended");
+                },
+                _ => {
+                    self.dispatch_validation_error(
+                        "Command encoder is locked by a previously created render/compute pass",
+                    );
+                },
+            },
+            PassState::InvalidParent => {
+                if self.state.get() == EncoderState::Ended {
+                    self.dispatch_validation_error("Command encoding has already ended");
+                }
+            },
+            PassState::Open => match self.state.get() {
+                EncoderState::Locked => {
+                    self.state.set(EncoderState::Open);
+                    if let Some(descriptor) = descriptor {
+                        self.ops.borrow_mut().push(EncodedEncoderOp::ComputePass {
+                            descriptor,
+                            commands,
+                        });
+                    }
+                },
+                EncoderState::Ended => {
+                    self.dispatch_validation_error("Command encoding has already ended");
+                },
+                EncoderState::Invalid => {},
+                EncoderState::Open => {
+                    self.invalidate_locked();
+                },
+            },
+        }
+    }
+
+    fn record_command(&self, command: CommandEncoderCommand<'static>) -> bool {
+        match self.state.get() {
+            EncoderState::Open => {
+                self.ops
+                    .borrow_mut()
+                    .push(EncodedEncoderOp::Command(command));
+                true
+            },
+            EncoderState::Locked => {
+                self.invalidate_locked();
+                false
+            },
+            EncoderState::Invalid => false,
+            EncoderState::Ended => {
+                self.dispatch_validation_error("Command encoding has already ended");
+                false
+            },
+        }
+    }
+
+    pub(crate) fn retain_buffer(&self, buffer: &GPUBuffer<D>) {
+        self.retained_resources
+            .borrow_mut()
+            .push(RetainedWebGPUResource::Buffer(Dom::from_ref(buffer)));
+    }
+
+    pub(crate) fn retain_texture(&self, texture: &GPUTexture<D>) {
+        self.retained_resources
+            .borrow_mut()
+            .push(RetainedWebGPUResource::Texture(Dom::from_ref(texture)));
+    }
+
+    pub(crate) fn retain_texture_view(&self, view: &GPUTextureView<D>) {
+        self.retained_resources
+            .borrow_mut()
+            .push(RetainedWebGPUResource::TextureView(Dom::from_ref(view)));
+    }
+
+    fn retain_texture_or_view(&self, texture_or_view: &GPUTextureOrGPUTextureView<D>) {
+        match texture_or_view {
+            GPUTextureOrGPUTextureView::GPUTextureView(view) => self.retain_texture_view(view),
+            GPUTextureOrGPUTextureView::GPUTexture(texture) => self.retain_texture(texture),
+        }
+    }
+
+    pub(crate) fn retain_bind_group(&self, bind_group: &GPUBindGroup<D>) {
+        self.retained_resources
+            .borrow_mut()
+            .push(RetainedWebGPUResource::BindGroup(Dom::from_ref(bind_group)));
+    }
+
+    pub(crate) fn retain_render_pipeline(&self, pipeline: &GPURenderPipeline<D>) {
+        self.retained_resources
+            .borrow_mut()
+            .push(RetainedWebGPUResource::RenderPipeline(Dom::from_ref(
+                pipeline,
+            )));
+    }
+
+    pub(crate) fn retain_compute_pipeline(&self, pipeline: &GPUComputePipeline<D>) {
+        self.retained_resources
+            .borrow_mut()
+            .push(RetainedWebGPUResource::ComputePipeline(Dom::from_ref(
+                pipeline,
+            )));
+    }
+
+    pub(crate) fn retain_render_bundle(&self, bundle: &GPURenderBundle<D>) {
+        self.retained_resources
+            .borrow_mut()
+            .push(RetainedWebGPUResource::RenderBundle(Dom::from_ref(bundle)));
+    }
+
+    pub(crate) fn retain_query_set(&self, query_set: &GPUQuerySet<D>) {
+        self.retained_resources
+            .borrow_mut()
+            .push(RetainedWebGPUResource::QuerySet(Dom::from_ref(query_set)));
     }
 }
 
@@ -181,28 +404,28 @@ where
         cx: &mut JSContext,
         descriptor: &GPUComputePassDescriptor<D>,
     ) -> DomRoot<GPUComputePassEncoder<D>> {
-        let compute_pass_encoder_id = self
-            .global_from_reflector()
-            .global_wgpu_id_hub()
-            .create_compute_pass_id();
-
-        self.send_command(CommandEncoderCommand::BeginComputePass {
-            desc: ComputePassDescriptor {
+        let pass_state = self.begin_pass();
+        let desc = if pass_state == PassState::Open {
+            if let Some(ts) = &descriptor.timestampWrites {
+                self.retain_query_set(&ts.querySet);
+            }
+            Some(ComputePassDescriptor {
                 label: (&descriptor.parent).convert(),
                 timestamp_writes: descriptor
                     .timestampWrites
                     .as_ref()
                     .map(WebGPUConvert::convert),
-            },
-            compute_pass_encoder_id,
-        });
+            })
+        } else {
+            None
+        };
 
         GPUComputePassEncoder::new(
             cx,
             &*self.global_from_reflector(),
-            self.droppable.channel.clone(),
             self,
-            WebGPUComputePass(compute_pass_encoder_id),
+            desc,
+            pass_state,
             descriptor.parent.label.clone(),
         )
     }
@@ -271,13 +494,22 @@ where
                 }))
             })
             .collect::<Fallible<Vec<_>>>()?;
-        let render_pass_encoder_id = self
-            .global_from_reflector()
-            .global_wgpu_id_hub()
-            .create_render_pass_id();
 
-        self.send_command(CommandEncoderCommand::BeginRenderPass {
-            desc: RenderPassDescriptor {
+        let pass_state = self.begin_pass();
+        let desc = if pass_state == PassState::Open {
+            if let Some(ds) = &descriptor.depthStencilAttachment {
+                self.retain_texture_or_view(&ds.view);
+            }
+            for color in &descriptor.colorAttachments {
+                self.retain_texture_or_view(&color.view);
+                if let Some(resolve_target) = &color.resolveTarget {
+                    self.retain_texture_or_view(resolve_target);
+                }
+            }
+            if let Some(ts) = &descriptor.timestampWrites {
+                self.retain_query_set(&ts.querySet);
+            }
+            Some(RenderPassDescriptor {
                 label: (&descriptor.parent).convert(),
                 depth_stencil_attachment,
                 color_attachments: Cow::Owned(color_attachments),
@@ -286,16 +518,17 @@ where
                     .as_ref()
                     .map(WebGPUConvert::convert),
                 occlusion_query_set: None,
-            },
-            render_pass_encoder_id,
-        });
+            })
+        } else {
+            None
+        };
 
         Ok(GPURenderPassEncoder::new(
             cx,
             &*self.global_from_reflector(),
-            self.droppable.channel.clone(),
-            WebGPURenderPass(render_pass_encoder_id),
             self,
+            desc,
+            pass_state,
             descriptor.parent.label.clone(),
         ))
     }
@@ -309,13 +542,16 @@ where
         destination_offset: GPUSize64,
         size: Option<GPUSize64>,
     ) {
-        self.send_command(CommandEncoderCommand::CopyBufferToBuffer {
+        if self.record_command(CommandEncoderCommand::CopyBufferToBuffer {
             source: source.id().0,
             source_offset,
             destination: destination.id().0,
             destination_offset,
             size,
-        });
+        }) {
+            self.retain_buffer(source);
+            self.retain_buffer(destination);
+        }
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpucommandencoder-copybuffertotexture>
@@ -325,11 +561,15 @@ where
         destination: &GPUTexelCopyTextureInfo<D>,
         copy_size: GPUExtent3D,
     ) -> Fallible<()> {
-        self.send_command(CommandEncoderCommand::CopyBufferToTexture {
+        let command = CommandEncoderCommand::CopyBufferToTexture {
             source: source.convert(),
             destination: destination.try_convert()?,
             copy_size: (&copy_size).try_convert()?,
-        });
+        };
+        if self.record_command(command) {
+            self.retain_buffer(&source.buffer);
+            self.retain_texture(&destination.texture);
+        }
 
         Ok(())
     }
@@ -341,11 +581,15 @@ where
         destination: &GPUTexelCopyBufferInfo<D>,
         copy_size: GPUExtent3D,
     ) -> Fallible<()> {
-        self.send_command(CommandEncoderCommand::CopyTextureToBuffer {
+        let command = CommandEncoderCommand::CopyTextureToBuffer {
             source: source.try_convert()?,
             destination: destination.convert(),
             copy_size: (&copy_size).try_convert()?,
-        });
+        };
+        if self.record_command(command) {
+            self.retain_texture(&source.texture);
+            self.retain_buffer(&destination.buffer);
+        }
 
         Ok(())
     }
@@ -357,11 +601,15 @@ where
         destination: &GPUTexelCopyTextureInfo<D>,
         copy_size: GPUExtent3D,
     ) -> Fallible<()> {
-        self.send_command(CommandEncoderCommand::CopyTextureToTexture {
+        let command = CommandEncoderCommand::CopyTextureToTexture {
             source: source.try_convert()?,
             destination: destination.try_convert()?,
             copy_size: (&copy_size).try_convert()?,
-        });
+        };
+        if self.record_command(command) {
+            self.retain_texture(&source.texture);
+            self.retain_texture(&destination.texture);
+        }
 
         Ok(())
     }
@@ -376,18 +624,49 @@ where
             .global_from_reflector()
             .global_wgpu_id_hub()
             .create_command_buffer_id();
-        self.send_command(CommandEncoderCommand::Finish {
-            desc: CommandBufferDescriptor {
-                label: (&descriptor.parent).convert(),
+
+        let prev_state = self.state.replace(EncoderState::Ended);
+        let (ops, state_error) = match prev_state {
+            EncoderState::Open => (std::mem::take(&mut *self.ops.borrow_mut()), None),
+            EncoderState::Locked | EncoderState::Invalid => {
+                self.ops.borrow_mut().clear();
+                (Vec::new(), Some(EncoderFinishStateError::Locked))
             },
-            command_buffer_id,
-        });
+            EncoderState::Ended => {
+                self.ops.borrow_mut().clear();
+                (Vec::new(), Some(EncoderFinishStateError::Ended))
+            },
+        };
+        let encoder_descriptor = self.encoder_descriptor.borrow().clone();
+
+        if let Err(error) = self
+            .channel
+            .0
+            .send(WebGPURequest::EncodeAndFinishCommandBuffer(Box::new(
+                EncodeAndFinishCommandBufferRequest {
+                    device_id: self.device.id().0,
+                    encoder_descriptor,
+                    ops,
+                    finish_descriptor: CommandBufferDescriptor {
+                        label: (&descriptor.parent).convert(),
+                    },
+                    command_buffer_id,
+                    state_error,
+                },
+            )))
+        {
+            warn!("Failed to send WebGPURequest::EncodeAndFinishCommandBuffer {error:?}");
+        }
+
+        // Safe to release retained DOM references now: `EncodeAndFinishCommandBuffer`
+        // is already enqueued ahead of any subsequent GC `Drop*` messages on `self.channel`.
+        self.retained_resources.borrow_mut().clear();
 
         let buffer = WebGPUCommandBuffer(command_buffer_id);
         GPUCommandBuffer::new(
             cx,
             &*self.global_from_reflector(),
-            self.droppable.channel.clone(),
+            self.channel.clone(),
             buffer,
             descriptor.parent.label.clone(),
         )
@@ -395,21 +674,21 @@ where
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpudebugcommandsmixin-pushdebuggroup>
     fn PushDebugGroup(&self, group_label: USVString) {
-        self.send_command(CommandEncoderCommand::DebugCommand(
+        self.record_command(CommandEncoderCommand::DebugCommand(
             DebugCommand::PushDebugGroup(group_label.to_string()),
         ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpudebugcommandsmixin-popdebuggroup>
     fn PopDebugGroup(&self) {
-        self.send_command(CommandEncoderCommand::DebugCommand(
+        self.record_command(CommandEncoderCommand::DebugCommand(
             DebugCommand::PopDebugGroup,
         ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpudebugcommandsmixin-insertdebugmarker>
     fn InsertDebugMarker(&self, marker_label: USVString) {
-        self.send_command(CommandEncoderCommand::DebugCommand(
+        self.record_command(CommandEncoderCommand::DebugCommand(
             DebugCommand::InsertDebugMarker(marker_label.to_string()),
         ));
     }
@@ -422,12 +701,15 @@ where
         destination: &GPUBuffer<D>,
         destination_offset: u64,
     ) {
-        self.send_command(CommandEncoderCommand::ResolveQuerySet {
+        if self.record_command(CommandEncoderCommand::ResolveQuerySet {
             query_set: query_set.id().0,
             first_query,
             query_count,
             destination: destination.id().0,
             destination_offset,
-        });
+        }) {
+            self.retain_query_set(query_set);
+            self.retain_buffer(destination);
+        }
     }
 }

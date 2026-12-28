@@ -1624,6 +1624,20 @@ async fn http_network_or_cache_fetch(
             .typed_insert::<UserAgent>(context.user_agent.parse().unwrap());
     }
 
+    // Privacy headers: Global Privacy Control (Sec-GPC) and Do Not Track (DNT).
+    if pref!(privacy_global_privacy_control_enabled) &&
+        !http_request.headers.contains_key("sec-gpc")
+    {
+        http_request
+            .headers
+            .insert(HeaderName::from_static("sec-gpc"), HeaderValue::from_static("1"));
+    }
+    if pref!(privacy_do_not_track_enabled) && !http_request.headers.contains_key("dnt") {
+        http_request
+            .headers
+            .insert(HeaderName::from_static("dnt"), HeaderValue::from_static("1"));
+    }
+
     // Steps 8.16 to 8.18
     append_cache_data_to_headers(http_request);
 

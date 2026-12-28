@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use dom_struct::dom_struct;
 use html5ever::local_name;
 use js::context::{JSContext, NoGC};
+use script_bindings::domstring::EncodedBytes;
 use script_bindings::reflector::Reflector;
 use servo_arc::Arc;
 use servo_url::ServoUrl;
@@ -373,7 +374,29 @@ impl CSSStyleDeclaration {
             },
         }
     }
+}
 
+/// Calls `f` with a `&str` view of `s`, avoiding heap allocation when `s` is an
+/// ASCII Latin1 JSString or already UTF-8.
+#[inline]
+#[expect(unsafe_code)]
+fn with_domstring_str<R>(s: &DOMString, no_gc: &NoGC, f: impl FnOnce(&str) -> R) -> R {
+    match s.encoded_bytes(no_gc) {
+        EncodedBytes::Latin1(bytes) => {
+            if bytes.1.is_ascii() {
+                // SAFETY: All bytes are ASCII, so they are valid UTF-8.
+                return f(unsafe { std::str::from_utf8_unchecked(&bytes.1) });
+            }
+        },
+        EncodedBytes::Utf8(bytes) => {
+            // SAFETY: `EncodedBytes::Utf8` guarantees valid UTF-8.
+            return f(unsafe { std::str::from_utf8_unchecked(&bytes.1) });
+        },
+    }
+    f(&s.str())
+}
+
+impl CSSStyleDeclaration {
     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-setproperty>
     ///
     /// This function receives a `PotentiallyParsedPropertyId` instead of a `DOMString` in case
@@ -401,7 +424,9 @@ impl CSSStyleDeclaration {
                 id
             },
             PotentiallyParsedPropertyId::NotParsed(unparsed) => {
-                match PropertyId::parse_enabled_for_all_content(&unparsed.str()) {
+                match with_domstring_str(&unparsed, cx.no_gc(), |s| {
+                    PropertyId::parse_enabled_for_all_content(s)
+                }) {
                     Ok(id) => id,
                     Err(..) => return Ok(()),
                 }
@@ -413,64 +438,63 @@ impl CSSStyleDeclaration {
             return Ok(());
         }
 
-        let base_url = UrlExtraData(self.owner.base_url().get_arc());
-        self.owner.mutate_associated_block(cx, |pdb, changed| {
-            // Step 3. If value is the empty string, invoke removeProperty()
-            // with property as argument and return.
-            if value.is_empty() {
+        // Step 3. If value is the empty string, invoke removeProperty()
+        // with property as argument and return.
+        if value.is_empty() {
+            self.owner.mutate_associated_block(cx, |pdb, changed| {
                 *changed = remove_property(pdb, &id);
-                return Ok(());
-            }
+            });
+            return Ok(());
+        }
 
-            // Step 4. If priority is not the empty string and is not an ASCII case-insensitive
-            // match for the string "important", then return.
-            let importance = match &*priority.str() {
-                "" => Importance::Normal,
-                p if p.eq_ignore_ascii_case("important") => Importance::Important,
-                _ => {
-                    *changed = false;
-                    return Ok(());
-                },
-            };
+        // Step 4. If priority is not the empty string and is not an ASCII case-insensitive
+        // match for the string "important", then return.
+        let importance = if priority.is_empty() {
+            Importance::Normal
+        } else if priority.eq_ignore_ascii_case("important") {
+            Importance::Important
+        } else {
+            return Ok(());
+        };
 
-            // Step 5
-            let window = self.owner.window();
-            let quirks_mode = window.Document().quirks_mode();
-            let mut declarations = SourcePropertyDeclaration::default();
-            let result = parse_one_declaration_into(
+        // Step 5.
+        let window = self.owner.window();
+        let quirks_mode = window.Document().quirks_mode();
+        let base_url = UrlExtraData(self.owner.base_url().get_arc());
+        let mut declarations = SourcePropertyDeclaration::default();
+        let result = with_domstring_str(&value, cx.no_gc(), |value_str| {
+            parse_one_declaration_into(
                 &mut declarations,
                 id,
-                &value.str(),
+                value_str,
                 Origin::Author,
                 &base_url,
                 Some(window.css_error_reporter()),
                 ParsingMode::DEFAULT,
                 quirks_mode,
                 self.rule_type(),
-            );
+            )
+        });
 
-            // Step 6
-            match result {
-                Ok(()) => {},
-                Err(_) => {
-                    *changed = false;
-                    return Ok(());
-                },
-            }
+        // Step 6.
+        if result.is_err() {
+            return Ok(());
+        }
 
+        self.owner.mutate_associated_block(cx, |pdb, changed| {
             let mut updates = Default::default();
             *changed = pdb.prepare_for_update(&declarations, importance, &mut updates);
 
             if !*changed {
-                return Ok(());
+                return;
             }
 
             // Step 7
             // Step 8
             pdb.update(declarations.drain(), importance, &mut updates);
+        });
 
-            Ok(())
-        })
+        Ok(())
     }
 }
 
@@ -537,9 +561,13 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-getpropertyvalue>
     fn GetPropertyValue(&self, cx: &mut JSContext, property: DOMString) -> DOMString {
         if let Some(css_font_face_descriptors) = self.downcast::<CSSFontFaceDescriptors>() {
-            css_font_face_descriptors.get_property_value(&property.str())
+            with_domstring_str(&property, cx.no_gc(), |s| {
+                css_font_face_descriptors.get_property_value(s)
+            })
         } else {
-            let Ok(id) = PropertyId::parse_enabled_for_all_content(&property.str()) else {
+            let Ok(id) = with_domstring_str(&property, cx.no_gc(), |s| {
+                PropertyId::parse_enabled_for_all_content(s)
+            }) else {
                 return DOMString::new();
             };
             self.get_property_value(cx, id)
@@ -605,7 +633,9 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
             )));
         }
 
-        let id = match PropertyId::parse_enabled_for_all_content(&property.str()) {
+        let id = match with_domstring_str(&property, cx.no_gc(), |s| {
+            PropertyId::parse_enabled_for_all_content(s)
+        }) {
             Ok(id) => id,
             Err(..) => return Ok(DOMString::new()),
         };
@@ -687,15 +717,18 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         let window = self.owner.window();
         let quirks_mode = window.Document().quirks_mode();
         let base_url = UrlExtraData(self.owner.base_url().get_arc());
-        self.owner.mutate_associated_block(cx, |pdb, _changed| {
-            // Step 3
-            *pdb = parse_style_attribute(
-                &value.str(),
+        let parsed = with_domstring_str(&value, cx.no_gc(), |value_str| {
+            parse_style_attribute(
+                value_str,
                 &base_url,
                 Some(window.css_error_reporter()),
                 quirks_mode,
                 self.rule_type(),
-            );
+            )
+        });
+        self.owner.mutate_associated_block(cx, |pdb, _changed| {
+            // Step 3
+            *pdb = parsed;
         });
 
         Ok(())

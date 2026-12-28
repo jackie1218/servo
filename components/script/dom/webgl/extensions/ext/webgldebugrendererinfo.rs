@@ -5,6 +5,7 @@
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
+use servo_config::pref;
 
 use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
 use crate::dom::bindings::codegen::Bindings::WEBGLDebugRendererInfoBinding::WEBGLDebugRendererInfoConstants;
@@ -36,7 +37,7 @@ impl WebGLExtension for WEBGLDebugRendererInfo {
     }
 
     fn is_supported(_ext: &WebGLExtensions) -> bool {
-        true
+        !pref!(webgl_mask_debug_renderer_info)
     }
 
     fn enable(ext: &WebGLExtensions) {

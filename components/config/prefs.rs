@@ -184,6 +184,8 @@ pub struct Preferences {
     pub dom_crypto_subtle_enabled: bool,
     pub dom_document_dblclick_timeout: u64,
     pub dom_document_dblclick_dist: u64,
+    // feature: Encrypted Media Extensions | Web/API/Encrypted_Media_Extensions_API
+    pub dom_encrypted_media_enabled: bool,
     // feature: File and Directory Entries API | #45653 | Web/API/File_and_Directory_Entries_API
     pub dom_entries_api_enabled: bool,
     // feature: Document.execCommand | #25005 | Web/API/Document/execCommand
@@ -215,6 +217,8 @@ pub struct Preferences {
     pub dom_indexeddb_enabled: bool,
     // feature: IntersectionObserver | #35767 | Web/API/Intersection_Observer_API
     pub dom_intersection_observer_enabled: bool,
+    // feature: Media Capabilities API | Web/API/Media_Capabilities_API
+    pub dom_media_capabilities_enabled: bool,
     pub dom_microdata_testing_enabled: bool,
     // feature: Navigator.registerProtocolHandler() | #40615 | Web/API/Navigator/registerProtocolHandler
     pub dom_navigator_protocol_handlers_enabled: bool,
@@ -226,6 +230,8 @@ pub struct Preferences {
     // feature: Permissions API | #31235 | Web/API/Permissions_API
     pub dom_permissions_enabled: bool,
     pub dom_permissions_testing_allowed_in_nonsecure_contexts: bool,
+    /// Block unprompted `window.open()` popups when the active window lacks transient user activation.
+    pub dom_popup_blocker_enabled: bool,
     // feature: Sanitizer API | #43948 | Web/API/HTML_Sanitizer_API
     pub dom_sanitizer_enabled: bool,
     pub dom_script_asynch: bool,
@@ -428,6 +434,10 @@ pub struct Preferences {
     /// and/or priority of critical servo threads to optimize performance.
     #[doc(hidden)]
     pub perf_thread_boost_enabled: bool,
+    /// Advertise Do Not Track (`navigator.doNotTrack` = `"1"` and `DNT: 1` HTTP header).
+    pub privacy_do_not_track_enabled: bool,
+    /// Advertise Global Privacy Control (`navigator.globalPrivacyControl` = `true` and `Sec-GPC: 1` HTTP header).
+    pub privacy_global_privacy_control_enabled: bool,
     /// The length of the session history, in navigations, for each `WebView. Back-forward
     /// cache entries that are more than `session_history_max_length` steps in the future or
     /// `session_history_max_length` steps in the past will be discarded. Navigating forward
@@ -435,6 +445,8 @@ pub struct Preferences {
     pub session_history_max_length: i64,
     /// The background color of shell's viewport. This will be used by OpenGL's `glClearColor`.
     pub shell_background_color_rgba: [f64; 4],
+    /// Hide the `WEBGL_debug_renderer_info` extension to reduce GPU fingerprinting.
+    pub webgl_mask_debug_renderer_info: bool,
     pub webgl_testing_context_creation_error: bool,
     /// Maximum number of workers for the main thread pool
     pub thread_pool_workers_max: u64,
@@ -490,6 +502,7 @@ impl Preferences {
             dom_crypto_subtle_enabled: true,
             dom_document_dblclick_dist: 1,
             dom_document_dblclick_timeout: 300,
+            dom_encrypted_media_enabled: false,
             dom_entries_api_enabled: false,
             dom_exec_command_enabled: false,
             dom_fontface_enabled: false,
@@ -505,6 +518,7 @@ impl Preferences {
             dom_wakelock_enabled: false,
             dom_indexeddb_enabled: false,
             dom_intersection_observer_enabled: false,
+            dom_media_capabilities_enabled: false,
             dom_microdata_testing_enabled: false,
             dom_navigator_protocol_handlers_enabled: false,
             dom_notification_enabled: false,
@@ -512,6 +526,7 @@ impl Preferences {
             dom_offscreen_canvas_enabled: false,
             dom_permissions_enabled: false,
             dom_permissions_testing_allowed_in_nonsecure_contexts: false,
+            dom_popup_blocker_enabled: false,
             dom_sanitizer_enabled: false,
             dom_script_asynch: false,
             dom_storage_manager_api_enabled: false,
@@ -644,6 +659,8 @@ impl Preferences {
             network_use_webpki_roots: false,
             network_max_content_length: 5 * 1024 * 1024,
             perf_thread_boost_enabled: true,
+            privacy_do_not_track_enabled: false,
+            privacy_global_privacy_control_enabled: false,
             session_history_max_length: 20,
             shell_background_color_rgba: [1.0, 1.0, 1.0, 1.0],
             log_filter: String::new(),
@@ -654,6 +671,7 @@ impl Preferences {
             // According to this example 2-4 give the best results.
             thread_pool_canvas_workers: 3,
             thread_pool_webrender_workers_max: 4,
+            webgl_mask_debug_renderer_info: false,
             webgl_testing_context_creation_error: false,
             user_agent: String::new(),
             viewport_meta_enabled: false,

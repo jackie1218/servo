@@ -1923,6 +1923,38 @@ impl Node {
     ) -> Fallible<Option<DomRoot<Element>>> {
         // > The querySelector(selectors) method steps are to return the first result of running scope-match
         // > a selectors string selectors against this, if the result is not an empty list; otherwise null.
+        let selector_str = selectors.as_str(no_gc);
+
+        // O(1) fast path for simple unescaped ASCII `#id` selectors on Document or connected
+        // document-tree Element roots in non-quirks mode: look up directly via `document.id_map()`
+        // without cloning `Url`, cloning `SelectorList`, or entering Stylo selector matching.
+        if let Some(id) = parse_simple_ascii_id_selector(selector_str) {
+            if let Some(document) = self.downcast::<Document>() {
+                if document.quirks_mode() != QuirksMode::Quirks {
+                    return Ok(document
+                        .id_map()
+                        .get(no_gc, document.upcast(), &Atom::from(id)));
+                }
+            } else if self.is::<Element>() && self.is_in_a_document_tree() {
+                let document = self.owner_document_unrooted(no_gc);
+                if document.quirks_mode() != QuirksMode::Quirks {
+                    let elements =
+                        document
+                            .id_map()
+                            .get_all(no_gc, document.upcast(), &Atom::from(id));
+                    return Ok(elements
+                        .iter()
+                        .find(|el| {
+                            let el: &Element = el;
+                            el.upcast::<Node>()
+                                .ancestors_unrooted(no_gc)
+                                .any(|ancestor| std::ptr::eq(&**ancestor, self))
+                        })
+                        .map(|el| DomRoot::from_ref(&**el)));
+                }
+            }
+        }
+
         let document = self.owner_document();
         let document_url = document.url().get_arc();
 
@@ -1936,7 +1968,7 @@ impl Node {
         let first_matching_element = with_layout_state(|| {
             let layout_node: LayoutDom<'_, _> = unsafe { traced_node.to_layout() };
             ServoDangerousStyleNode::from(layout_node)
-                .scope_match_a_selectors_string::<QueryFirst>(document_url, selectors.as_str(no_gc))
+                .scope_match_a_selectors_string::<QueryFirst>(document_url, selector_str)
         })?;
 
         Ok(first_matching_element.map(ServoDangerousStyleElement::rooted))
@@ -5202,4 +5234,29 @@ impl<'a> FlatTreeParent<'a> {
 enum MoveOrInsert {
     Move,
     Insert,
+}
+
+/// If `selector` is a single simple unescaped ASCII `#id` selector (a valid CSS
+/// `<id-selector>` with an unescaped ASCII `<ident-token>`), returns the `id` slice.
+#[inline]
+fn parse_simple_ascii_id_selector(selector: &str) -> Option<&str> {
+    let bytes = selector.as_bytes();
+    let id = bytes.strip_prefix(b"#")?;
+    let (&first, rest) = id.split_first()?;
+    let valid_start = match first {
+        b'A'..=b'Z' | b'a'..=b'z' | b'_' => true,
+        b'-' => matches!(rest.first(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'-')),
+        _ => false,
+    };
+    if !valid_start {
+        return None;
+    }
+    if rest
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(&selector[1..])
+    } else {
+        None
+    }
 }

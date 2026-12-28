@@ -15,7 +15,6 @@ use servo_base::generic_channel;
 use servo_base::generic_channel::GenericCallback;
 use servo_config::pref;
 
-use crate::conversions::Convert;
 use crate::dom::RootedPromise;
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
     PermissionDescriptor, PermissionName, PermissionState, PermissionStatusMethods,
@@ -355,16 +354,15 @@ pub(crate) fn request_permission_to_use(
 }
 
 fn prompt_user_from_embedder(name: PermissionName, global_scope: &GlobalScope) -> PermissionState {
+    let Some(feature) = permission_feature(name) else {
+        return PermissionState::Denied;
+    };
     let Some(webview_id) = global_scope.webview_id() else {
         warn!("Requesting permissions from non-webview-associated global scope");
         return PermissionState::Denied;
     };
     let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
-    global_scope.send_to_embedder(EmbedderMsg::PromptPermission(
-        webview_id,
-        name.convert(),
-        sender,
-    ));
+    global_scope.send_to_embedder(EmbedderMsg::PromptPermission(webview_id, feature, sender));
 
     match receiver.recv() {
         Ok(AllowOrDeny::Allow) => PermissionState::Granted,
@@ -402,15 +400,17 @@ pub(crate) fn request_permission_to_use_async(
         return AsyncPermissionRequest::Settled(state);
     }
 
+    let Some(feature) = permission_feature(name) else {
+        return AsyncPermissionRequest::Settled(PermissionState::Denied);
+    };
+
     let Some(webview_id) = global_scope.webview_id() else {
         warn!("Requesting permissions from non-webview-associated global scope");
         return AsyncPermissionRequest::Settled(PermissionState::Denied);
     };
 
     global_scope.send_to_embedder(EmbedderMsg::RequestPermission(
-        webview_id,
-        name.convert(),
-        callback,
+        webview_id, feature, callback,
     ));
     AsyncPermissionRequest::Prompting
 }
@@ -433,24 +433,23 @@ pub(crate) fn record_permission_request_result(
     descriptor_permission_state(name, Some(global_scope))
 }
 
-impl Convert<PermissionFeature> for PermissionName {
-    fn convert(self) -> PermissionFeature {
-        match self {
-            PermissionName::Geolocation => PermissionFeature::Geolocation,
-            PermissionName::Notifications => PermissionFeature::Notifications,
-            PermissionName::Push => PermissionFeature::Push,
-            PermissionName::Midi => PermissionFeature::Midi,
-            PermissionName::Camera => PermissionFeature::Camera,
-            PermissionName::Microphone => PermissionFeature::Microphone,
-            PermissionName::Speaker => PermissionFeature::Speaker,
-            PermissionName::Device_info => PermissionFeature::DeviceInfo,
-            PermissionName::Background_sync => PermissionFeature::BackgroundSync,
-            PermissionName::Bluetooth => PermissionFeature::Bluetooth,
-            PermissionName::Persistent_storage => PermissionFeature::PersistentStorage,
-            PermissionName::Screen_wake_lock => {
-                PermissionFeature::ScreenWakeLock(WakeLockType::Screen)
-            },
-            PermissionName::Gamepad => PermissionFeature::Gamepad,
-        }
-    }
+fn permission_feature(name: PermissionName) -> Option<PermissionFeature> {
+    Some(match name {
+        PermissionName::Geolocation => PermissionFeature::Geolocation,
+        PermissionName::Notifications => PermissionFeature::Notifications,
+        PermissionName::Push => PermissionFeature::Push,
+        PermissionName::Midi => PermissionFeature::Midi,
+        PermissionName::Camera => PermissionFeature::Camera,
+        PermissionName::Microphone => PermissionFeature::Microphone,
+        PermissionName::Speaker => PermissionFeature::Speaker,
+        PermissionName::Device_info => PermissionFeature::DeviceInfo,
+        PermissionName::Background_sync => PermissionFeature::BackgroundSync,
+        PermissionName::Bluetooth => PermissionFeature::Bluetooth,
+        PermissionName::Persistent_storage => PermissionFeature::PersistentStorage,
+        PermissionName::Screen_wake_lock => {
+            PermissionFeature::ScreenWakeLock(WakeLockType::Screen)
+        },
+        PermissionName::Gamepad => PermissionFeature::Gamepad,
+        PermissionName::Clipboard_read | PermissionName::Clipboard_write => return None,
+    })
 }

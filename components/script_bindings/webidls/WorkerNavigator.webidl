@@ -9,6 +9,9 @@ WorkerNavigator includes NavigatorID;
 WorkerNavigator includes NavigatorLanguage;
 WorkerNavigator includes NavigatorOnLine;
 WorkerNavigator includes NavigatorConcurrentHardware;
+WorkerNavigator includes NavigatorDeviceMemory;
+WorkerNavigator includes GlobalPrivacyControl;
+WorkerNavigator includes NavigatorDoNotTrack;
 
 // https://w3c.github.io/permissions/#navigator-and-workernavigator-extension
 
@@ -21,4 +24,9 @@ partial interface WorkerNavigator {
 
 partial interface WorkerNavigator {
   [SecureContext, SameObject, Pref="dom_serviceworker_enabled"] readonly attribute ServiceWorkerContainer serviceWorker;
+};
+
+// https://w3c.github.io/media-capabilities/#dom-workernavigator-mediacapabilities
+partial interface WorkerNavigator {
+  [SameObject, Pref="dom_media_capabilities_enabled"] readonly attribute MediaCapabilities mediaCapabilities;
 };

@@ -85,6 +85,7 @@ use crate::dom::html::htmlsourceelement::HTMLSourceElement;
 use crate::dom::html::htmlvideoelement::HTMLVideoElement;
 use crate::dom::mediaerror::MediaError;
 use crate::dom::mediafragmentparser::MediaFragmentParser;
+use crate::dom::mediakeys::MediaKeys;
 use crate::dom::medialist::MediaList;
 use crate::dom::mediastream::MediaStream;
 use crate::dom::node::virtualmethods::VirtualMethods;
@@ -287,6 +288,8 @@ pub(crate) struct HTMLMediaElement {
     /// <https://html.spec.whatwg.org/multipage/#list-of-newly-introduced-cues>
     newly_introduced_cues: DomRefCell<Vec<Dom<TextTrackCue>>>,
     shadow_tree: DomRefCell<Option<ShadowTree>>,
+    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-mediakeys>
+    media_keys: MutNullableDom<MediaKeys>,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#dom-media-networkstate>
@@ -451,6 +454,7 @@ impl HTMLMediaElement {
             position_when_time_marches_on_ran: Default::default(),
             newly_introduced_cues: Default::default(),
             shadow_tree: Default::default(),
+            media_keys: Default::default(),
         }
     }
 
@@ -3708,6 +3712,29 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
 
         Ok(())
     }
+
+    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-mediakeys>
+    fn GetMediaKeys(&self) -> Option<DomRoot<MediaKeys>> {
+        self.media_keys.get()
+    }
+
+    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-setmediakeys>
+    fn SetMediaKeys(
+        &self,
+        realm: &mut CurrentRealm,
+        media_keys: Option<&MediaKeys>,
+    ) -> RootedPromise {
+        let promise = Promise::new_in_realm(realm);
+        self.media_keys.set(media_keys);
+        promise.resolve_native(realm, &());
+        promise
+    }
+
+    // https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-onencrypted
+    event_handler!(encrypted, GetOnencrypted, SetOnencrypted);
+
+    // https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-onwaitingforkey
+    event_handler!(waitingforkey, GetOnwaitingforkey, SetOnwaitingforkey);
 }
 
 impl VirtualMethods for HTMLMediaElement {

@@ -762,6 +762,16 @@ impl RTCPeerConnection {
                     let connection = trusted_connection.root();
                     let promise = trusted_promise.root(cx);
 
+                    if session_description.sdp.is_empty() {
+                        promise.reject_error(
+                            cx,
+                            Error::Operation(Some(
+                                "WebRTC media backend is not available".into(),
+                            )),
+                        );
+                        return;
+                    }
+
                     // TODO: Sub-steps of Step 3.
 
                     // Step 4. Let offer be a newly created RTCSessionDescriptionInit dictionary
@@ -880,6 +890,16 @@ impl RTCPeerConnection {
                 networking_task_source.queue(task!(created_answer_at_backend: move |cx| {
                     let connection = trusted_connection.root();
                     let promise = trusted_promise.root(cx);
+
+                    if session_description.sdp.is_empty() {
+                        promise.reject_error(
+                            cx,
+                            Error::Operation(Some(
+                                "WebRTC media backend is not available".into(),
+                            )),
+                        );
+                        return;
+                    }
 
                     // TODO: Sub-steps of Step 3.
 

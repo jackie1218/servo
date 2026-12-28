@@ -18,6 +18,9 @@ use super::clipboarditem::Representation;
 use crate::dom::bindings::codegen::Bindings::ClipboardBinding::{
     ClipboardMethods, PresentationStyle,
 };
+use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
+    PermissionName, PermissionState,
+};
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::TrustedPromise;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -26,6 +29,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::blob::Blob;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::permissions::descriptor_permission_state;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::window::Window;
@@ -106,15 +110,24 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
         let p = Promise::new_in_realm(realm);
 
         // Step 3 Run the following steps in parallel:
-
-        // TODO Step 3.1 Let r be the result of running check clipboard read permission.
-        // Step 3.2 If r is false, then:
-        // Step 3.2.1 Queue a global task on the permission task source, given realm’s global object,
-        // to reject p with "NotAllowedError" DOMException in realm.
-        // Step 3.2.2 Abort these steps.
+        // Step 3.1 Let r be the result of running check clipboard read permission.
+        // Require transient user activation and a non-denied "clipboard-read" permission
+        // state so websites cannot silently exfiltrate OS clipboard contents.
+        let window = global.as_window();
+        let permission_state =
+            descriptor_permission_state(PermissionName::Clipboard_read, Some(&global));
+        if !window.has_transient_activation() || permission_state == PermissionState::Denied {
+            // Step 3.2 If r is false, reject p with "NotAllowedError" DOMException in realm.
+            p.reject_error(
+                realm,
+                Error::NotAllowed(Some(
+                    "Clipboard read requires transient user activation".into(),
+                )),
+            );
+            return p;
+        }
 
         // Step 3.3 Let data be a copy of the system clipboard data.
-        let window = global.as_window();
         let callback = callback_promise(&p, self, global.task_manager().clipboard_task_source());
         window.send_to_embedder(EmbedderMsg::GetClipboardText(window.webview_id(), callback));
 
@@ -133,13 +146,16 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
         let p = Promise::new_in_realm(realm);
 
         // Step 3 Run the following steps in parallel:
-
-        // TODO write permission could be removed from spec
-        // Step 3.1 Let r be the result of running check clipboard write permission.
-        // Step 3.2 If r is false, then:
-        // Step 3.2.1 Queue a global task on the permission task source, given realm’s global object,
-        // to reject p with "NotAllowedError" DOMException in realm.
-        // Step 3.2.2 Abort these steps.
+        // Step 3.1 Check clipboard write permission state.
+        if descriptor_permission_state(PermissionName::Clipboard_write, Some(&global)) ==
+            PermissionState::Denied
+        {
+            p.reject_error(
+                realm,
+                Error::NotAllowed(Some("Clipboard write permission denied".into())),
+            );
+            return p;
+        }
 
         let trusted_promise = TrustedPromise::from(&p);
         let bytes = Vec::from(data);

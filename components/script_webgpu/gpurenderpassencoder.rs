@@ -6,7 +6,6 @@ use std::cell::{Cell, RefCell};
 
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
-use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use script_bindings::DomTypes;
 use script_bindings::cell::DomRefCell;
@@ -19,8 +18,8 @@ use script_bindings::interfaces::PromiseHelpers;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_wrap};
 use script_bindings::root::DomRoot;
 use webgpu_traits::{
-    BindingCommand, DebugCommand, IndexFormat, RenderCommand, RenderPassEncoderCommand, WebGPU,
-    WebGPURenderPass, WebGPURequest,
+    BindingCommand, DebugCommand, IndexFormat, RenderCommand, RenderPassDescriptor,
+    RenderPassEncoderCommand,
 };
 
 use crate::JSTraceable;
@@ -29,29 +28,12 @@ use crate::dom::bindings::root::Dom;
 use crate::dom::bindings::str::USVString;
 use crate::gpubindgroup::GPUBindGroup;
 use crate::gpubuffer::GPUBuffer;
-use crate::gpucommandencoder::GPUCommandEncoder;
+use crate::gpucommandencoder::{GPUCommandEncoder, PassState};
 use crate::gpuconvert::WebGPUTryConvert;
 use crate::gpurenderbundle::GPURenderBundle;
 use crate::gpurenderpipeline::GPURenderPipeline;
 use crate::traits::{Equivalence, WebGPUPromise};
 
-#[derive(MallocSizeOf)]
-struct DroppableGPURenderPassEncoder {
-    channel: WebGPU,
-    render_pass: WebGPURenderPass,
-}
-
-impl Drop for DroppableGPURenderPassEncoder {
-    fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropRenderPass(self.render_pass.0))
-        {
-            warn!("Failed to send WebGPURequest::DropRenderPass with {e:?}");
-        }
-    }
-}
 #[dom_struct]
 pub struct GPURenderPassEncoder<D: DomTypes> {
     reflector_: Reflector,
@@ -59,10 +41,12 @@ pub struct GPURenderPassEncoder<D: DomTypes> {
     command_encoder: Dom<GPUCommandEncoder<D>>,
     #[no_trace]
     #[ignore_malloc_size_of = "External type"]
-    commands: RefCell<Vec<RenderPassEncoderCommand>>,
-    ended: Cell<bool>,
+    descriptor: RefCell<Option<RenderPassDescriptor<'static>>>,
     #[no_trace]
-    droppable: DroppableGPURenderPassEncoder,
+    #[ignore_malloc_size_of = "External type"]
+    commands: RefCell<Vec<RenderPassEncoderCommand>>,
+    #[no_trace]
+    state: Cell<PassState>,
 }
 
 impl<D> GPURenderPassEncoder<D>
@@ -71,73 +55,53 @@ where
     <D::Promise as PromiseHelpers<D>>::StackRoot: WebGPUPromise<D>,
 {
     fn new_inherited(
-        channel: WebGPU,
-        render_pass: WebGPURenderPass,
         parent: &GPUCommandEncoder<D>,
+        descriptor: Option<RenderPassDescriptor<'static>>,
+        state: PassState,
         label: USVString,
     ) -> Self {
         Self {
             reflector_: Reflector::new(),
             label: DomRefCell::new(label),
             command_encoder: Dom::from_ref(parent),
+            descriptor: RefCell::new(descriptor),
             commands: RefCell::new(Vec::new()),
-            ended: Cell::new(false),
-            droppable: DroppableGPURenderPassEncoder {
-                channel,
-                render_pass,
-            },
+            state: Cell::new(state),
         }
     }
 
     pub(crate) fn new(
         cx: &mut JSContext,
         global: &D::GlobalScope,
-        channel: WebGPU,
-        render_pass: WebGPURenderPass,
         parent: &GPUCommandEncoder<D>,
+        descriptor: Option<RenderPassDescriptor<'static>>,
+        state: PassState,
         label: USVString,
     ) -> DomRoot<Self> {
         reflect_dom_object_with_wrap::<D, _, _>(
             cx,
             Box::new(GPURenderPassEncoder::new_inherited(
-                channel,
-                render_pass,
-                parent,
-                label,
+                parent, descriptor, state, label,
             )),
             global,
             GPURenderPassEncoderWrap::<D>,
         )
     }
 
-    fn flush_render_commands(&self, render_commands: Vec<RenderPassEncoderCommand>) {
-        if let Err(e) = self
-            .droppable
-            .channel
-            .0
-            .send(WebGPURequest::RenderPassCommands {
-                render_pass_id: self.id().0,
-                render_commands,
-                device_id: self.command_encoder.device_id().0,
-            })
-        {
-            warn!("Error sending WebGPURequest::RenderPassCommands: {e:?}")
+    fn send_render_command(&self, render_command: RenderPassEncoderCommand) -> bool {
+        match self.state.get() {
+            PassState::Open => {
+                self.commands.borrow_mut().push(render_command);
+                true
+            },
+            PassState::Ended => {
+                // Preserve spec validation errors for commands recorded after `end()`.
+                self.command_encoder
+                    .dispatch_validation_error("Command encoding has already ended");
+                false
+            },
+            PassState::InvalidLocked | PassState::InvalidEnded | PassState::InvalidParent => false,
         }
-    }
-
-    fn send_render_command(&self, render_command: RenderPassEncoderCommand) {
-        if self.ended.get() {
-            // Preserve spec validation errors for commands recorded after `end()`.
-            self.flush_render_commands(vec![render_command]);
-        } else {
-            self.commands.borrow_mut().push(render_command);
-        }
-    }
-}
-
-impl<D: DomTypes> GPURenderPassEncoder<D> {
-    pub(crate) fn id(&self) -> WebGPURenderPass {
-        self.droppable.render_pass
     }
 }
 
@@ -158,13 +122,15 @@ where
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpuprogrammablepassencoder-setbindgroup>
     fn SetBindGroup(&self, index: u32, bind_group: &GPUBindGroup<D>, offsets: Vec<u32>) {
-        self.send_render_command(RenderPassEncoderCommand::BindingCommand(
+        if self.send_render_command(RenderPassEncoderCommand::BindingCommand(
             BindingCommand::SetBindGroup {
                 index,
                 bind_group: Some(bind_group.id().0),
                 dynamic_offsets: offsets,
             },
-        ))
+        )) {
+            self.command_encoder.retain_bind_group(bind_group);
+        }
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderpassencoder-setviewport>
@@ -184,7 +150,7 @@ where
             height: *height,
             min_depth: *min_depth,
             max_depth: *max_depth,
-        })
+        });
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderpassencoder-setscissorrect>
@@ -194,7 +160,7 @@ where
             y,
             width,
             height,
-        })
+        });
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderpassencoder-setblendcolor>
@@ -207,22 +173,25 @@ where
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderpassencoder-setstencilreference>
     fn SetStencilReference(&self, reference: u32) {
-        self.send_render_command(RenderPassEncoderCommand::SetStencilReference(reference))
+        self.send_render_command(RenderPassEncoderCommand::SetStencilReference(reference));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderpassencoder-end>
     fn End(&self) {
-        let mut commands = std::mem::take(&mut *self.commands.borrow_mut());
-        commands.push(RenderPassEncoderCommand::End);
-        self.ended.set(true);
-        self.flush_render_commands(commands);
+        let prev_state = self.state.replace(PassState::Ended);
+        let descriptor = self.descriptor.borrow_mut().take();
+        let commands = std::mem::take(&mut *self.commands.borrow_mut());
+        self.command_encoder
+            .end_render_pass(prev_state, descriptor, commands);
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderencoderbase-setpipeline>
     fn SetPipeline(&self, pipeline: &GPURenderPipeline<D>) {
-        self.send_render_command(RenderPassEncoderCommand::RenderCommand(
+        if self.send_render_command(RenderPassEncoderCommand::RenderCommand(
             RenderCommand::SetPipeline(pipeline.id().0),
-        ))
+        )) {
+            self.command_encoder.retain_render_pipeline(pipeline);
+        }
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurendercommandsmixin-setindexbuffer>
@@ -233,7 +202,7 @@ where
         offset: u64,
         size: Option<GPUSize64>,
     ) {
-        self.send_render_command(RenderPassEncoderCommand::RenderCommand(
+        if self.send_render_command(RenderPassEncoderCommand::RenderCommand(
             RenderCommand::SetIndexBuffer {
                 buffer: buffer.id().0,
                 index_format: match index_format {
@@ -243,7 +212,9 @@ where
                 offset,
                 size,
             },
-        ))
+        )) {
+            self.command_encoder.retain_buffer(buffer);
+        }
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderencoderbase-setvertexbuffer>
@@ -254,14 +225,17 @@ where
         offset: u64,
         size: Option<GPUSize64>,
     ) {
-        self.send_render_command(RenderPassEncoderCommand::RenderCommand(
+        if self.send_render_command(RenderPassEncoderCommand::RenderCommand(
             RenderCommand::SetVertexBuffer {
                 slot,
                 buffer: buffer.map(|b| b.id().0),
                 offset,
                 size,
             },
-        ))
+        )) && let Some(buffer) = buffer
+        {
+            self.command_encoder.retain_buffer(buffer);
+        }
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderencoderbase-draw>
@@ -273,7 +247,7 @@ where
                 first_vertex,
                 first_instance,
             },
-        ))
+        ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderencoderbase-drawindexed>
@@ -293,53 +267,61 @@ where
                 base_vertex,
                 first_instance,
             },
-        ))
+        ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderencoderbase-drawindirect>
     fn DrawIndirect(&self, buffer: &GPUBuffer<D>, offset: u64) {
-        self.send_render_command(RenderPassEncoderCommand::RenderCommand(
+        if self.send_render_command(RenderPassEncoderCommand::RenderCommand(
             RenderCommand::DrawIndirect {
                 indirect_buffer: buffer.id().0,
                 indirect_offset: offset,
             },
-        ))
+        )) {
+            self.command_encoder.retain_buffer(buffer);
+        }
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderencoderbase-drawindexedindirect>
     fn DrawIndexedIndirect(&self, buffer: &GPUBuffer<D>, offset: u64) {
-        self.send_render_command(RenderPassEncoderCommand::RenderCommand(
+        if self.send_render_command(RenderPassEncoderCommand::RenderCommand(
             RenderCommand::DrawIndexedIndirect {
                 indirect_buffer: buffer.id().0,
                 indirect_offset: offset,
             },
-        ))
+        )) {
+            self.command_encoder.retain_buffer(buffer);
+        }
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderpassencoder-executebundles>
     fn ExecuteBundles(&self, bundles: Vec<DomRoot<GPURenderBundle<D>>>) {
         let bundle_ids: Vec<_> = bundles.iter().map(|b| b.id().0).collect();
-        self.send_render_command(RenderPassEncoderCommand::ExecuteBundles(bundle_ids))
+        if self.send_render_command(RenderPassEncoderCommand::ExecuteBundles(bundle_ids)) {
+            for bundle in &bundles {
+                self.command_encoder.retain_render_bundle(bundle);
+            }
+        }
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpudebugcommandsmixin-pushdebuggroup>
     fn PushDebugGroup(&self, group_label: USVString) {
         self.send_render_command(RenderPassEncoderCommand::DebugCommand(
             DebugCommand::PushDebugGroup(group_label.to_string()),
-        ))
+        ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpudebugcommandsmixin-popdebuggroup>
     fn PopDebugGroup(&self) {
         self.send_render_command(RenderPassEncoderCommand::DebugCommand(
             DebugCommand::PopDebugGroup,
-        ))
+        ));
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpudebugcommandsmixin-insertdebugmarker>
     fn InsertDebugMarker(&self, marker_label: USVString) {
         self.send_render_command(RenderPassEncoderCommand::DebugCommand(
             DebugCommand::InsertDebugMarker(marker_label.to_string()),
-        ))
+        ));
     }
 }

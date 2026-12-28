@@ -31,7 +31,7 @@ use servo_media_streams::registry::{MediaStreamId, register_stream, unregister_s
 use servo_media_streams::{MediaOutput, MediaSocket, MediaStream, MediaStreamType};
 use servo_media_traits::{ClientContextId, MediaInstance};
 use servo_media_webrtc::{
-    BundlePolicy, DataChannelId, DataChannelInit, DataChannelMessage, IceCandidate,
+    BundlePolicy, DataChannelId, DataChannelInit, DataChannelMessage, IceCandidate, SdpType,
     SessionDescription, WebRtcBackend, WebRtcController, WebRtcControllerBackend,
     WebRtcDataChannelResult, WebRtcResult, WebRtcSignaller, thread,
 };
@@ -328,15 +328,17 @@ impl WebRtcControllerBackend for DummyWebRtcController {
     fn set_remote_description(
         &mut self,
         _: SessionDescription,
-        _: Box<dyn FnOnce() + Send + 'static>,
+        cb: Box<dyn FnOnce() + Send + 'static>,
     ) -> WebRtcResult {
+        cb();
         Ok(())
     }
     fn set_local_description(
         &mut self,
         _: SessionDescription,
-        _: Box<dyn FnOnce() + Send + 'static>,
+        cb: Box<dyn FnOnce() + Send + 'static>,
     ) -> WebRtcResult {
+        cb();
         Ok(())
     }
     fn add_ice_candidate(&mut self, _: IceCandidate) -> WebRtcResult {
@@ -344,14 +346,22 @@ impl WebRtcControllerBackend for DummyWebRtcController {
     }
     fn create_offer(
         &mut self,
-        _: Box<dyn FnOnce(SessionDescription) + Send + 'static>,
+        cb: Box<dyn FnOnce(SessionDescription) + Send + 'static>,
     ) -> WebRtcResult {
+        cb(SessionDescription {
+            type_: SdpType::Offer,
+            sdp: String::new(),
+        });
         Ok(())
     }
     fn create_answer(
         &mut self,
-        _: Box<dyn FnOnce(SessionDescription) + Send + 'static>,
+        cb: Box<dyn FnOnce(SessionDescription) + Send + 'static>,
     ) -> WebRtcResult {
+        cb(SessionDescription {
+            type_: SdpType::Answer,
+            sdp: String::new(),
+        });
         Ok(())
     }
     fn add_stream(&mut self, _: &MediaStreamId) -> WebRtcResult {

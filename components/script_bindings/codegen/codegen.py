@@ -6024,12 +6024,12 @@ impl FromJSValConvertible for super::{ident} {{
                          -> Result<ConversionResult<super::{ident}>, ()> {{
         match find_enum_value(cx, value, pairs) {{
             Err(_) => Err(()),
-            Ok((None, search)) => {{
+            Ok(Err(search)) => {{
                 Ok(ConversionResult::Failure(
                     cformat!("'{{}}' is not a valid enum value for enumeration '{ident}'.", search).into()
                 ))
             }}
-            Ok((Some(&value), _)) => Ok(ConversionResult::Success(value)),
+            Ok(Ok(&value)) => Ok(ConversionResult::Success(value)),
         }}
     }}
 }}

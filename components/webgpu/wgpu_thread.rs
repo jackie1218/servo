@@ -4,6 +4,7 @@
 
 //! Data and main loop of WebGPU thread.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use log::{info, warn};
@@ -14,14 +15,24 @@ use servo_base::id::PipelineId;
 use servo_config::pref;
 use webgpu_traits::id::DeviceId;
 use webgpu_traits::{
-    Adapter, BufferAddress, BufferMapAsyncRequest, BufferUpdate, CompilationInfo,
-    CopyExternalImageToTextureRequest, Error, Extent3d, HostMap, Mapping, Origin3d, Pipeline,
+    Adapter, BindingCommand, BufferAddress, BufferMapAsyncRequest, BufferUpdate,
+    CommandEncoderCommand, CompilationInfo, ComputePassDescriptor, ComputePassEncoderCommand,
+    CopyExternalImageToTextureRequest, DebugCommand, EncodeAndFinishCommandBufferRequest,
+    EncodedEncoderOp, EncoderFinishStateError, Error, Extent3d, FfiOption, HostMap, Mapping,
+    Origin3d, Pipeline, RenderCommand, RenderPassDescriptor, RenderPassEncoderCommand,
     TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
     TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor, WebGPU, WebGPUAdapter,
     WebGPUContextId, WebGPUDevice, WebGPUMsg, WebGPUQueue, WebGPURequest, WriteTextureRequest, id,
 };
 use webrender_api::ExternalImageId;
 use wgpu_core::LabelHelpers;
+use wgpu_core::command::{
+    CommandEncoder, ComputePassDescriptor as CoreComputePassDescriptor,
+    PassChannel as CorePassChannel, PassTimestampWrites as CorePassTimestampWrites,
+    RenderPassColorAttachment as CoreRenderPassColorAttachment,
+    RenderPassDepthStencilAttachment as CoreRenderPassDepthStencilAttachment,
+    ResolvedRenderPassDescriptor,
+};
 use wgpu_core::resource::BufferAccessResult;
 use wgpu_core_remote::global::Global;
 use wgpu_core_remote::map_buffer_access_error;
@@ -82,9 +93,9 @@ impl WGPU {
                     noop: wgpu_types::NoopBackendOptions::default(),
                 },
 
-                flags: wgpu_types::InstanceFlags::from_build_config() |
-                    wgpu_types::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION |
-                    wgpu_types::InstanceFlags::STRICT_WEBGPU_COMPLIANCE,
+                flags: wgpu_types::InstanceFlags::from_build_config()
+                    | wgpu_types::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION
+                    | wgpu_types::InstanceFlags::STRICT_WEBGPU_COMPLIANCE,
                 // TODO(sagudev): firefox actually sets this, but it can cause OOM for us
                 // meaning that we are likely leaking something
                 memory_budget_thresholds: wgpu_types::MemoryBudgetThresholds {
@@ -170,6 +181,9 @@ impl WGPU {
                     } => {
                         self.global
                             .handle_command_encoder_command(command_encoder_id, *command);
+                    },
+                    WebGPURequest::EncodeAndFinishCommandBuffer(request) => {
+                        self.encode_and_finish_command_buffer(*request);
                     },
                     WebGPURequest::CreateBindGroup {
                         device_id,
@@ -586,8 +600,8 @@ impl WGPU {
                         buffer_id,
                         buffer_update,
                     } => {
-                        if let BufferUpdate::Write(data, range) = &buffer_update &&
-                            let Ok(mapping) = self.global.buffer_get_mapped_range(
+                        if let BufferUpdate::Write(data, range) = &buffer_update
+                            && let Ok(mapping) = self.global.buffer_get_mapped_range(
                                 buffer_id,
                                 range.start,
                                 Some(range.end - range.start),
@@ -1033,6 +1047,445 @@ impl WGPU {
         }
         if let Err(e) = self.script_sender.send(WebGPUMsg::Exit) {
             warn!("Failed to send WebGPUMsg::Exit to script ({})", e);
+        }
+    }
+
+    fn encode_and_finish_command_buffer(&self, request: EncodeAndFinishCommandBufferRequest) {
+        let EncodeAndFinishCommandBufferRequest {
+            device_id,
+            encoder_descriptor,
+            ops,
+            finish_descriptor,
+            command_buffer_id,
+            state_error,
+        } = request;
+
+        let device = self.global.resolve_device_id(device_id);
+        let cmd_enc = device.create_command_encoder(&encoder_descriptor);
+
+        if let Some(state_error) = state_error {
+            match state_error {
+                EncoderFinishStateError::Locked => {
+                    // Leave a pass open so `cmd_enc.finish` generates the native
+                    // `EncoderStateError::Locked` validation error and invalid buffer.
+                    let _open_pass = cmd_enc.begin_compute_pass(&CoreComputePassDescriptor {
+                        label: None,
+                        timestamp_writes: None,
+                    });
+                    let cmd_buf = cmd_enc.finish(&finish_descriptor);
+                    self.global
+                        .import_command_buffer(cmd_buf, command_buffer_id);
+                },
+                EncoderFinishStateError::Ended => {
+                    // Transition the encoder to Ended cleanly (when the device is valid),
+                    // then call `finish` again so `wgpu_core` reports `EncoderStateError::Ended`.
+                    if device.is_valid() {
+                        let _ =
+                            cmd_enc.finish(&wgpu_types::CommandBufferDescriptor { label: None });
+                    }
+                    let cmd_buf = cmd_enc.finish(&finish_descriptor);
+                    self.global
+                        .import_command_buffer(cmd_buf, command_buffer_id);
+                },
+            }
+            return;
+        }
+
+        for op in ops {
+            match op {
+                EncodedEncoderOp::Command(command) => {
+                    self.apply_command_encoder_command(&cmd_enc, command);
+                },
+                EncodedEncoderOp::RenderPass {
+                    descriptor,
+                    commands,
+                } => {
+                    self.execute_batched_render_pass(&cmd_enc, descriptor, commands);
+                },
+                EncodedEncoderOp::ComputePass {
+                    descriptor,
+                    commands,
+                } => {
+                    self.execute_batched_compute_pass(&cmd_enc, descriptor, commands);
+                },
+            }
+        }
+
+        let cmd_buf = cmd_enc.finish(&finish_descriptor);
+        self.global
+            .import_command_buffer(cmd_buf, command_buffer_id);
+    }
+
+    fn apply_command_encoder_command(
+        &self,
+        cmd_enc: &Arc<CommandEncoder>,
+        command: CommandEncoderCommand<'static>,
+    ) {
+        match command {
+            CommandEncoderCommand::CopyBufferToBuffer {
+                source,
+                source_offset,
+                destination,
+                destination_offset,
+                size,
+            } => {
+                cmd_enc.copy_buffer_to_buffer(
+                    self.global.resolve_buffer_id(source),
+                    source_offset,
+                    self.global.resolve_buffer_id(destination),
+                    destination_offset,
+                    size,
+                );
+            },
+            CommandEncoderCommand::CopyBufferToTexture {
+                source,
+                destination,
+                copy_size,
+            } => {
+                let source = wgpu_types::TexelCopyBufferInfo {
+                    buffer: self.global.resolve_buffer_id(source.buffer),
+                    layout: source.layout,
+                };
+                let destination = wgpu_types::TexelCopyTextureInfo {
+                    texture: self.global.resolve_texture_id(destination.texture),
+                    mip_level: destination.mip_level,
+                    origin: destination.origin,
+                    aspect: destination.aspect,
+                };
+                cmd_enc.copy_buffer_to_texture(&source, &destination, &copy_size);
+            },
+            CommandEncoderCommand::CopyTextureToBuffer {
+                source,
+                destination,
+                copy_size,
+            } => {
+                let source = wgpu_types::TexelCopyTextureInfo {
+                    texture: self.global.resolve_texture_id(source.texture),
+                    mip_level: source.mip_level,
+                    origin: source.origin,
+                    aspect: source.aspect,
+                };
+                let destination = wgpu_types::TexelCopyBufferInfo {
+                    buffer: self.global.resolve_buffer_id(destination.buffer),
+                    layout: destination.layout,
+                };
+                cmd_enc.copy_texture_to_buffer(&source, &destination, &copy_size);
+            },
+            CommandEncoderCommand::CopyTextureToTexture {
+                source,
+                destination,
+                copy_size,
+            } => {
+                let source = wgpu_types::TexelCopyTextureInfo {
+                    texture: self.global.resolve_texture_id(source.texture),
+                    mip_level: source.mip_level,
+                    origin: source.origin,
+                    aspect: source.aspect,
+                };
+                let destination = wgpu_types::TexelCopyTextureInfo {
+                    texture: self.global.resolve_texture_id(destination.texture),
+                    mip_level: destination.mip_level,
+                    origin: destination.origin,
+                    aspect: destination.aspect,
+                };
+                cmd_enc.copy_texture_to_texture(&source, &destination, &copy_size);
+            },
+            CommandEncoderCommand::ClearBuffer {
+                buffer,
+                offset,
+                size,
+            } => {
+                cmd_enc.clear_buffer(self.global.resolve_buffer_id(buffer), offset, size);
+            },
+            CommandEncoderCommand::ResolveQuerySet {
+                query_set,
+                first_query,
+                query_count,
+                destination,
+                destination_offset,
+            } => {
+                cmd_enc.resolve_query_set(
+                    self.global.resolve_query_set_id(query_set),
+                    first_query,
+                    query_count,
+                    self.global.resolve_buffer_id(destination),
+                    destination_offset,
+                );
+            },
+            CommandEncoderCommand::DebugCommand(debug_command) => match debug_command {
+                DebugCommand::PushDebugGroup(label) => cmd_enc.push_debug_group(&label),
+                DebugCommand::PopDebugGroup => cmd_enc.pop_debug_group(),
+                DebugCommand::InsertDebugMarker(label) => cmd_enc.insert_debug_marker(&label),
+            },
+            CommandEncoderCommand::BeginRenderPass { .. }
+            | CommandEncoderCommand::BeginComputePass { .. }
+            | CommandEncoderCommand::Finish { .. } => {
+                unreachable!(
+                    "BeginRenderPass, BeginComputePass, and Finish are handled as top-level EncodedEncoderOp variants"
+                );
+            },
+        }
+    }
+
+    fn execute_batched_render_pass(
+        &self,
+        cmd_enc: &Arc<CommandEncoder>,
+        desc: RenderPassDescriptor<'static>,
+        commands: Vec<RenderPassEncoderCommand>,
+    ) {
+        let resolved = ResolvedRenderPassDescriptor {
+            label: desc.label.as_deref().map(Cow::Borrowed),
+            color_attachments: Cow::Owned(
+                desc.color_attachments
+                    .iter()
+                    .map(|at| {
+                        at.as_ref().map(|at| CoreRenderPassColorAttachment {
+                            view: self.global.resolve_texture_view_id(at.view),
+                            depth_slice: at.depth_slice.to_std(),
+                            resolve_target: at
+                                .resolve_target
+                                .map(|rt| self.global.resolve_texture_view_id(rt)),
+                            load_op: at.load_op.to_wgt(),
+                            store_op: at.store_op,
+                        })
+                    })
+                    .collect(),
+            ),
+            depth_stencil_attachment: desc.depth_stencil_attachment.as_ref().map(|at| {
+                CoreRenderPassDepthStencilAttachment {
+                    view: self.global.resolve_texture_view_id(at.view),
+                    depth: CorePassChannel {
+                        load_op: at
+                            .depth
+                            .load_op
+                            .to_std()
+                            .map(|x| x.map_clear_value(FfiOption::to_std).to_wgt()),
+                        store_op: at.depth.store_op.to_std(),
+                        read_only: at.depth.read_only,
+                    },
+                    stencil: CorePassChannel {
+                        load_op: at
+                            .stencil
+                            .load_op
+                            .to_std()
+                            .map(|x| x.map_clear_value(FfiOption::to_std).to_wgt()),
+                        store_op: at.stencil.store_op.to_std(),
+                        read_only: at.stencil.read_only,
+                    },
+                }
+            }),
+            timestamp_writes: desc
+                .timestamp_writes
+                .as_ref()
+                .map(|tw| CorePassTimestampWrites {
+                    query_set: self.global.resolve_query_set_id(tw.query_set),
+                    beginning_of_pass_write_index: tw.beginning_of_pass_write_index.to_std(),
+                    end_of_pass_write_index: tw.end_of_pass_write_index.to_std(),
+                }),
+            occlusion_query_set: desc
+                .occlusion_query_set
+                .map(|query_set| self.global.resolve_query_set_id(query_set)),
+            multiview_mask: None,
+        };
+
+        let mut pass = cmd_enc.begin_render_pass(resolved);
+        let mut ended = false;
+        for command in commands {
+            match command {
+                RenderPassEncoderCommand::SetViewport {
+                    x,
+                    y,
+                    width,
+                    height,
+                    min_depth,
+                    max_depth,
+                } => pass.set_viewport(x, y, width, height, min_depth, max_depth),
+                RenderPassEncoderCommand::SetScissorRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => pass.set_scissor_rect(x, y, width, height),
+                RenderPassEncoderCommand::SetBlendConstant(color) => pass.set_blend_constant(color),
+                RenderPassEncoderCommand::SetStencilReference(value) => {
+                    pass.set_stencil_reference(value);
+                },
+                RenderPassEncoderCommand::BeginOcclusionQuery(query_index) => {
+                    pass.begin_occlusion_query(query_index);
+                },
+                RenderPassEncoderCommand::EndOcclusionQuery => pass.end_occlusion_query(),
+                RenderPassEncoderCommand::ExecuteBundles(ids) => {
+                    let bundles: Vec<_> = ids
+                        .iter()
+                        .map(|&id| self.global.resolve_render_bundle_id(id))
+                        .collect();
+                    pass.execute_bundles(&bundles);
+                },
+                RenderPassEncoderCommand::BindingCommand(binding_command) => {
+                    match binding_command {
+                        BindingCommand::SetBindGroup {
+                            index,
+                            bind_group,
+                            dynamic_offsets,
+                        } => pass.set_bind_group(
+                            index,
+                            bind_group.map(|id| self.global.resolve_bind_group_id(id)),
+                            &dynamic_offsets,
+                        ),
+                        BindingCommand::SetImmediates { range_offset, data } => {
+                            pass.set_immediates(range_offset, &data);
+                        },
+                    }
+                },
+                RenderPassEncoderCommand::RenderCommand(render_command) => match render_command {
+                    RenderCommand::SetPipeline(pipeline_id) => {
+                        pass.set_pipeline(self.global.resolve_render_pipeline_id(pipeline_id));
+                    },
+                    RenderCommand::SetIndexBuffer {
+                        buffer,
+                        index_format,
+                        offset,
+                        size,
+                    } => pass.set_index_buffer(
+                        self.global.resolve_buffer_id(buffer),
+                        index_format,
+                        offset,
+                        size,
+                    ),
+                    RenderCommand::SetVertexBuffer {
+                        slot,
+                        buffer,
+                        offset,
+                        size,
+                    } => pass.set_vertex_buffer(
+                        slot,
+                        buffer.map(|id| self.global.resolve_buffer_id(id)),
+                        offset,
+                        size,
+                    ),
+                    RenderCommand::Draw {
+                        vertex_count,
+                        instance_count,
+                        first_vertex,
+                        first_instance,
+                    } => pass.draw(vertex_count, instance_count, first_vertex, first_instance),
+                    RenderCommand::DrawIndexed {
+                        index_count,
+                        instance_count,
+                        first_index,
+                        base_vertex,
+                        first_instance,
+                    } => pass.draw_indexed(
+                        index_count,
+                        instance_count,
+                        first_index,
+                        base_vertex,
+                        first_instance,
+                    ),
+                    RenderCommand::DrawIndirect {
+                        indirect_buffer,
+                        indirect_offset,
+                    } => pass.draw_indirect(
+                        self.global.resolve_buffer_id(indirect_buffer),
+                        indirect_offset,
+                    ),
+                    RenderCommand::DrawIndexedIndirect {
+                        indirect_buffer,
+                        indirect_offset,
+                    } => pass.draw_indexed_indirect(
+                        self.global.resolve_buffer_id(indirect_buffer),
+                        indirect_offset,
+                    ),
+                },
+                RenderPassEncoderCommand::DebugCommand(debug_command) => match debug_command {
+                    DebugCommand::PushDebugGroup(label) => pass.push_debug_group(&label, 0),
+                    DebugCommand::PopDebugGroup => pass.pop_debug_group(),
+                    DebugCommand::InsertDebugMarker(label) => pass.insert_debug_marker(&label, 0),
+                },
+                RenderPassEncoderCommand::End => {
+                    pass.end();
+                    ended = true;
+                },
+            }
+        }
+        if !ended {
+            pass.end();
+        }
+    }
+
+    fn execute_batched_compute_pass(
+        &self,
+        cmd_enc: &Arc<CommandEncoder>,
+        desc: ComputePassDescriptor<'static>,
+        commands: Vec<ComputePassEncoderCommand>,
+    ) {
+        let resolved = CoreComputePassDescriptor {
+            label: desc.label.as_deref().map(Cow::Borrowed),
+            timestamp_writes: desc
+                .timestamp_writes
+                .as_ref()
+                .map(|tw| CorePassTimestampWrites {
+                    query_set: self.global.resolve_query_set_id(tw.query_set),
+                    beginning_of_pass_write_index: tw.beginning_of_pass_write_index.to_std(),
+                    end_of_pass_write_index: tw.end_of_pass_write_index.to_std(),
+                }),
+        };
+
+        let mut pass = cmd_enc.begin_compute_pass(&resolved);
+        let mut ended = false;
+        for command in commands {
+            match command {
+                ComputePassEncoderCommand::BindingCommand(binding_command) => match binding_command
+                {
+                    BindingCommand::SetBindGroup {
+                        index,
+                        bind_group,
+                        dynamic_offsets,
+                    } => pass.set_bind_group(
+                        index,
+                        bind_group.map(|id| self.global.resolve_bind_group_id(id)),
+                        &dynamic_offsets,
+                    ),
+                    BindingCommand::SetImmediates { range_offset, data } => {
+                        pass.set_immediates(range_offset, &data);
+                    },
+                },
+                ComputePassEncoderCommand::SetPipeline(pipeline_id) => {
+                    pass.set_pipeline(self.global.resolve_compute_pipeline_id(pipeline_id));
+                },
+                ComputePassEncoderCommand::DispatchWorkgroups {
+                    workgroup_count_x,
+                    workgroup_count_y,
+                    workgroup_count_z,
+                } => {
+                    pass.dispatch_workgroups(
+                        workgroup_count_x,
+                        workgroup_count_y,
+                        workgroup_count_z,
+                    );
+                },
+                ComputePassEncoderCommand::DispatchWorkgroupsIndirect {
+                    indirect_buffer,
+                    indirect_offset,
+                } => {
+                    pass.dispatch_workgroups_indirect(
+                        self.global.resolve_buffer_id(indirect_buffer),
+                        indirect_offset,
+                    );
+                },
+                ComputePassEncoderCommand::DebugCommand(debug_command) => match debug_command {
+                    DebugCommand::PushDebugGroup(label) => pass.push_debug_group(&label, 0),
+                    DebugCommand::PopDebugGroup => pass.pop_debug_group(),
+                    DebugCommand::InsertDebugMarker(label) => pass.insert_debug_marker(&label, 0),
+                },
+                ComputePassEncoderCommand::End => {
+                    pass.end();
+                    ended = true;
+                },
+            }
+        }
+        if !ended {
+            pass.end();
         }
     }
 }

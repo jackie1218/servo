@@ -54,6 +54,7 @@ use crate::dom::element::{
 };
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::html::embedded_content::htmlimageelement::HTMLImageElement;
 use crate::dom::html::form_controls::htmlbuttonelement::HTMLButtonElement;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::form_controls::input_type::InputType;
@@ -66,6 +67,7 @@ use crate::dom::html::htmllabelelement::HTMLLabelElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::html::interactive::htmldialogelement::HTMLDialogElement;
 use crate::dom::html::internals::elementinternals::ElementInternals;
+use crate::dom::html::textual::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::htmlelement::PopoverState::NoPopover;
 use crate::dom::htmlformelement::FormControlElementHelpers;
 use crate::dom::iterators::ShadowIncluding;
@@ -1685,6 +1687,35 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
             match yesno {
                 true => DOMString::from_static("yes"),
                 false => DOMString::from_static("no"),
+            },
+        );
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-draggable>
+    fn Draggable(&self) -> bool {
+        let element = self.as_element();
+        if let Some(value) = element.get_attribute_string_value(&local_name!("draggable")) {
+            if value.eq_ignore_ascii_case("true") {
+                return true;
+            }
+            if value.eq_ignore_ascii_case("false") {
+                return false;
+            }
+        }
+        // Auto state: true for <img> and <a> with an href content attribute, false otherwise.
+        self.is::<HTMLImageElement>() ||
+            (self.is::<HTMLAnchorElement>() && element.has_attribute(&local_name!("href")))
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-draggable>
+    fn SetDraggable(&self, cx: &mut JSContext, value: bool) {
+        self.as_element().set_string_attribute(
+            cx,
+            &local_name!("draggable"),
+            if value {
+                DOMString::from_static("true")
+            } else {
+                DOMString::from_static("false")
             },
         );
     }

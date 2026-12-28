@@ -16,6 +16,7 @@ path = "lib.rs"
 [dependencies]
 arrayvec = { workspace = true, features = ["serde"] }
 euclid = { workspace = true }
+glow = { workspace = true }
 log = { workspace = true }
 paint_api = { workspace = true }
 pixels = { workspace = true }
@@ -39,6 +40,34 @@ wgpu-core = { workspace = true, features = ["gles", "vulkan"] }
 
 [target.'cfg(windows)'.dependencies]
 wgpu-core = { workspace = true, features = ["dx12", "vulkan"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = "0.38"
+khronos-egl = { version = "6", features = ["dynamic"] }
+libc = { workspace = true }
+wgpu-hal = { version = "31.0.1", features = ["vulkan"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cgl = "0.3.2"
+objc2 = { workspace = true }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVPixelBuffer"] }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "libc", "objc2", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture"] }
+wgpu-hal = { version = "31.0.1", features = ["metal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+khronos-egl = { version = "6", features = ["dynamic"] }
+wgpu-hal = { version = "31.0.1", features = ["dx12"] }
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+] }
+windows-core = "0.62"
 
 [lints]
 workspace = true

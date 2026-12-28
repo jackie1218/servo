@@ -65,6 +65,7 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel;
 use servo_base::generic_channel::GenericSend;
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+use servo_config::pref;
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, LoadData, LoadOrigin, NavigationHistoryBehavior,
     ScriptToConstellationMessage,
@@ -799,7 +800,13 @@ impl WindowProxy {
         //   activation and the user agent has been configured to not show popups
         //   (i.e., the user agent has a "popup blocker" enabled)
         //    - The user agent may inform the user that a popup has been blocked.
-        // TODO: Implement this.
+        if pref!(dom_popup_blocker_enabled) &&
+            !current_navigable
+                .document()
+                .is_some_and(|document| document.window().has_transient_activation())
+        {
+            return (None, WindowOpenType::ExistingOrNone);
+        }
         //
         // ↪ If sandboxingFlagSet has the sandboxed auxiliary navigation browsing context flag set
         //   - The user agent may report to a developer console that a popup has been blocked.

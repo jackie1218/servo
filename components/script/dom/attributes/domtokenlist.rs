@@ -3,10 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use html5ever::LocalName;
+use html5ever::{LocalName, ns};
 use js::context::JSContext;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use style::str::HTML_SPACE_CHARACTERS;
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::DOMTokenListBinding::DOMTokenListMethods;
@@ -57,15 +56,57 @@ impl DOMTokenList {
         )
     }
 
-    fn check_token_exceptions(&self, token: &DOMString) -> Fallible<Atom> {
-        let token = token.str();
-        match &*token {
-            "" => Err(Error::Syntax(Some("Token is empty".into()))),
-            slice if slice.find(HTML_SPACE_CHARACTERS).is_some() => Err(Error::InvalidCharacter(
-                Some("Token contains whitespace".into()),
-            )),
-            slice => Ok(Atom::from(slice)),
+    fn check_token_exceptions(&self, token: DOMString) -> Fallible<Atom> {
+        if token.is_empty() {
+            return Err(Error::Syntax(Some("Token is empty".into())));
         }
+        if token.contains_html_space_characters() {
+            return Err(Error::InvalidCharacter(Some(
+                "Token contains whitespace".into(),
+            )));
+        }
+        Ok(Atom::from(token))
+    }
+
+    /// Returns `true` when skipping a no-op attribute write is 100% indistinguishable from
+    /// running the update steps: no `MutationObserver` is active on the window, the element is
+    /// not a custom element, and either the attribute is absent (with an empty token set) or its
+    /// raw value is already equal to the ordered-set serialization of its tokens.
+    fn can_skip_noop_update(&self) -> bool {
+        if self.element.is_custom() || self.element.owner_window().get_exists_mut_observer() {
+            return false;
+        }
+        self.element
+            .with_attribute(&ns!(), &self.local_name, |attr| {
+                let value = attr.value();
+                let raw: &str = value.as_ref();
+                let tokens = value.as_tokens();
+                let mut expected_len = 0usize;
+                for (i, token) in tokens.iter().enumerate() {
+                    if i > 0 {
+                        expected_len += 1;
+                    }
+                    expected_len += token.len();
+                }
+                if raw.len() != expected_len {
+                    return false;
+                }
+                let mut rest = raw;
+                for (i, token) in tokens.iter().enumerate() {
+                    if i > 0 {
+                        let Some(after_space) = rest.strip_prefix(' ') else {
+                            return false;
+                        };
+                        rest = after_space;
+                    }
+                    let Some(after_token) = rest.strip_prefix(&**token) else {
+                        return false;
+                    };
+                    rest = after_token;
+                }
+                rest.is_empty()
+            })
+            .unwrap_or(true)
     }
 
     /// <https://dom.spec.whatwg.org/#concept-dtl-update>
@@ -80,17 +121,14 @@ impl DOMTokenList {
     }
 
     /// <https://dom.spec.whatwg.org/#concept-domtokenlist-validation>
-    fn validation_steps(&self, token: &str) -> Fallible<bool> {
+    fn validation_steps(&self, token: DOMString) -> Fallible<bool> {
         match &self.supported_tokens {
             None => Err(Error::Type(
                 c"This attribute has no supported tokens".to_owned(),
             )),
             Some(supported_tokens) => {
                 let token = Atom::from(token).to_ascii_lowercase();
-                if supported_tokens.contains(&token) {
-                    return Ok(true);
-                }
-                Ok(false)
+                Ok(supported_tokens.contains(&token))
             },
         }
     }
@@ -124,12 +162,34 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-add>
     fn Add(&self, cx: &mut JSContext, tokens: Vec<DOMString>) -> ErrorResult {
-        let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
-        for token in &tokens {
-            let token = self.check_token_exceptions(token)?;
+        if tokens.len() == 1 {
+            let token = self.check_token_exceptions(tokens.into_iter().next().unwrap())?;
+            if self
+                .element
+                .any_tokenlist_attribute(&self.local_name, |atom| *atom == token) &&
+                self.can_skip_noop_update()
+            {
+                return Ok(());
+            }
+            let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
             if !atoms.contains(&token) {
                 atoms.push(token);
             }
+            self.perform_update_steps(cx, atoms);
+            return Ok(());
+        }
+
+        let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
+        let mut changed = false;
+        for token in tokens {
+            let token = self.check_token_exceptions(token)?;
+            if !atoms.contains(&token) {
+                atoms.push(token);
+                changed = true;
+            }
+        }
+        if !changed && self.can_skip_noop_update() {
+            return Ok(());
         }
         self.perform_update_steps(cx, atoms);
         Ok(())
@@ -137,13 +197,34 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-remove>
     fn Remove(&self, cx: &mut JSContext, tokens: Vec<DOMString>) -> ErrorResult {
+        if tokens.len() == 1 {
+            let token = self.check_token_exceptions(tokens.into_iter().next().unwrap())?;
+            if !self
+                .element
+                .any_tokenlist_attribute(&self.local_name, |atom| *atom == token) &&
+                self.can_skip_noop_update()
+            {
+                return Ok(());
+            }
+            let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
+            if let Some(index) = atoms.iter().position(|atom| *atom == token) {
+                atoms.remove(index);
+            }
+            self.perform_update_steps(cx, atoms);
+            return Ok(());
+        }
+
         let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
-        for token in &tokens {
+        let mut changed = false;
+        for token in tokens {
             let token = self.check_token_exceptions(token)?;
-            atoms
-                .iter()
-                .position(|atom| *atom == token)
-                .map(|index| atoms.remove(index));
+            if let Some(index) = atoms.iter().position(|atom| *atom == token) {
+                atoms.remove(index);
+                changed = true;
+            }
+        }
+        if !changed && self.can_skip_noop_update() {
+            return Ok(());
         }
         self.perform_update_steps(cx, atoms);
         Ok(())
@@ -151,8 +232,8 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-toggle>
     fn Toggle(&self, cx: &mut JSContext, token: DOMString, force: Option<bool>) -> Fallible<bool> {
+        let token = self.check_token_exceptions(token)?;
         let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
-        let token = self.check_token_exceptions(&token)?;
         match atoms.iter().position(|atom| *atom == token) {
             Some(index) => match force {
                 Some(true) => Ok(true),
@@ -239,7 +320,7 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-supports>
     fn Supports(&self, token: DOMString) -> Fallible<bool> {
-        self.validation_steps(&token.str())
+        self.validation_steps(token)
     }
 
     // check-tidy: no specs after this line

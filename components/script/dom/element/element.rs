@@ -2641,19 +2641,53 @@ impl Element {
         F: Fn(AttrRef<'_>) -> bool,
     {
         // Step 1. Let attribute be the result of getting an attribute given namespace, localName, and element.
-        // First check if a matching attribute exists (works for both Raw and Dom).
-        let found_idx = self.attrs.borrow().iter().position(find);
-        if let Some(idx) = found_idx {
-            let attr = self.attrs.ensure_dom(cx, idx, self);
-            // Step 3. Change attribute to value.
-            self.change_attribute(cx, &attr, value);
-        } else {
-            // Step 2. If attribute is null, create an attribute whose namespace is namespace,
-            // namespace prefix is prefix, local name is localName, value is value,
-            // and node document is element’s node document,
-            // then append this attribute to element, and then return.
-            self.push_new_attribute(cx, local_name, value, name, namespace, prefix);
+        // Inspect whether a matching attribute exists without materializing a DOM Attr node
+        // for lightweight Raw entries.
+        let found = {
+            let attrs = self.attrs.borrow();
+            attrs
+                .iter()
+                .position(find)
+                .map(|idx| match attrs.get(idx).unwrap() {
+                    AttrRef::Dom(attr) => Ok(DomRoot::from_ref(attr)),
+                    AttrRef::Raw(data) => Err((idx, data.identifier.clone(), data.value.clone())),
+                })
         };
+        match found {
+            Some(Ok(attr)) => {
+                // Step 3. Change attribute to value.
+                self.change_attribute(cx, &attr, value);
+            },
+            Some(Err((idx, identifier, old_value))) => {
+                // Step 3. Mutate the Raw entry in place without allocating an Attr node or JS reflector.
+                let mut data = ContentAttributeData {
+                    identifier,
+                    value: old_value,
+                };
+                self.will_mutate_attr(cx, AttrRef::Raw(&data));
+                let old_value = std::mem::replace(&mut data.value, value);
+                self.attrs.set(
+                    idx,
+                    AttributeEntry::Raw(ContentAttributeData {
+                        identifier: data.identifier.clone(),
+                        value: data.value.clone(),
+                    }),
+                );
+                self.handle_attribute_changes(
+                    cx,
+                    AttrRef::Raw(&data),
+                    Some(&old_value),
+                    Some(&data.value),
+                );
+            },
+            None => {
+                // Step 2. If attribute is null, create an attribute whose namespace is namespace,
+                // namespace prefix is prefix, local name is localName, value is value,
+                // and node document is element’s node document,
+                // then append this attribute to element, and then return.
+                self.push_new_attribute(cx, local_name, value, name, namespace, prefix);
+            },
+        }
     }
 
     pub(crate) fn parse_attribute(
@@ -2688,6 +2722,25 @@ impl Element {
         self.remove_first_matching_attribute(cx, |attr| attr.name() == name)
     }
 
+    /// Remove an attribute by namespace and local name without materializing a DOM `Attr` node
+    /// when the caller does not need the removed `Attr`.
+    fn remove_attribute_without_dom(
+        &self,
+        cx: &mut JSContext,
+        namespace: &Namespace,
+        local_name: &LocalName,
+    ) {
+        self.remove_first_matching_attribute_without_dom(cx, |attr| {
+            attr.namespace() == namespace && attr.local_name() == local_name
+        });
+    }
+
+    /// Remove an attribute by qualified name without materializing a DOM `Attr` node
+    /// when the caller does not need the removed `Attr`.
+    fn remove_attribute_by_name_without_dom(&self, cx: &mut JSContext, name: &LocalName) {
+        self.remove_first_matching_attribute_without_dom(cx, |attr| attr.name() == name);
+    }
+
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-remove>
     fn remove_first_matching_attribute<F>(
         &self,
@@ -2711,6 +2764,43 @@ impl Element {
 
             attr
         })
+    }
+
+    /// <https://dom.spec.whatwg.org/#concept-element-attributes-remove>
+    fn remove_first_matching_attribute_without_dom<F>(&self, cx: &mut JSContext, find: F)
+    where
+        F: Fn(AttrRef<'_>) -> bool,
+    {
+        let found = {
+            let attrs = self.attrs.borrow();
+            attrs
+                .iter()
+                .position(find)
+                .map(|idx| match attrs.get(idx).unwrap() {
+                    AttrRef::Dom(attr) => Ok((idx, DomRoot::from_ref(attr))),
+                    AttrRef::Raw(data) => Err((idx, data.identifier.clone(), data.value.clone())),
+                })
+        };
+        match found {
+            Some(Ok((idx, attr))) => {
+                // Step 2. Remove attribute from element’s attribute list.
+                self.will_mutate_attr(cx, AttrRef::Dom(&attr));
+                self.attrs.remove(idx);
+                // Step 3. Set attribute’s element to null.
+                attr.set_owner(cx, None);
+                // Step 4. Handle attribute changes for attribute with element, attribute’s value, and null.
+                self.handle_attribute_changes(cx, AttrRef::Dom(&attr), Some(&attr.value()), None);
+            },
+            Some(Err((idx, identifier, value))) => {
+                // Remove Raw entry directly without allocating a DOM Attr node or JS reflector.
+                let data = ContentAttributeData { identifier, value };
+                let attr_ref = AttrRef::Raw(&data);
+                self.will_mutate_attr(cx, attr_ref);
+                self.attrs.remove(idx);
+                self.handle_attribute_changes(cx, attr_ref, Some(&data.value), None);
+            },
+            None => {},
+        }
     }
 
     pub(crate) fn has_class(&self, name: &Atom, case_sensitivity: CaseSensitivity) -> bool {
@@ -3410,7 +3500,7 @@ impl Element {
                 .remove(attr);
 
             // Step 1.2. Run this's delete the content attribute.
-            self.remove_attribute(cx, &ns!(), attr);
+            self.remove_attribute_without_dom(cx, &ns!(), attr);
 
             // Step 1.3. Return.
             return;
@@ -3608,7 +3698,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             Some(()) => match force {
                 // Step 5.
                 None | Some(false) => {
-                    self.remove_attribute_by_name(cx, &name);
+                    self.remove_attribute_by_name_without_dom(cx, &name);
                     Ok(false)
                 },
                 // Step 6.
@@ -3718,7 +3808,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     /// <https://dom.spec.whatwg.org/#dom-element-removeattribute>
     fn RemoveAttribute(&self, cx: &mut JSContext, name: DOMString) {
         let name = self.parsed_name(name);
-        self.remove_attribute_by_name(cx, &name);
+        self.remove_attribute_by_name_without_dom(cx, &name);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-removeattributens>
@@ -3730,7 +3820,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     ) {
         let namespace = namespace_from_domstring(namespace);
         let local_name = LocalName::from(local_name);
-        self.remove_attribute(cx, &namespace, &local_name);
+        self.remove_attribute_without_dom(cx, &namespace, &local_name);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-removeattributenode>
@@ -6670,7 +6760,7 @@ pub(crate) fn set_cross_origin_attribute(
     match value {
         Some(val) => element.set_string_attribute(cx, &local_name!("crossorigin"), val),
         None => {
-            element.remove_attribute(cx, &ns!(), &local_name!("crossorigin"));
+            element.remove_attribute_without_dom(cx, &ns!(), &local_name!("crossorigin"));
         },
     }
 }

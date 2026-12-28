@@ -3,9 +3,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use embedder_traits::AllowOrDeny;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
 use script_bindings::reflector::reflect_dom_object;
+use servo_base::generic_channel::GenericCallback;
 use servo_media::ServoMedia;
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::capture::{Constrain, ConstrainRange, MediaTrackConstraintSet};
@@ -14,10 +16,16 @@ use crate::conversions::Convert;
 use crate::dom::bindings::codegen::Bindings::MediaDevicesBinding::{
     MediaDevicesMethods, MediaStreamConstraints,
 };
+use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
+    PermissionName, PermissionState,
+};
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::{
     BooleanOrMediaTrackConstraints, ClampedUnsignedLongOrConstrainULongRange as ConstrainULong,
     DoubleOrConstrainDoubleRange as ConstrainDouble,
 };
+use crate::dom::bindings::error::Error;
+use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::eventtarget::EventTarget;
@@ -25,6 +33,10 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::media::mediadeviceinfo::MediaDeviceInfo;
 use crate::dom::media::mediastream::MediaStream;
 use crate::dom::media::mediastreamtrack::MediaStreamTrack;
+use crate::dom::permissions::{
+    AsyncPermissionRequest, descriptor_permission_state, record_permission_request_result,
+    request_permission_to_use_async,
+};
 use crate::dom::promise::{Promise, RootedPromise};
 
 #[dom_struct]
@@ -42,6 +54,133 @@ impl MediaDevices {
     pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<MediaDevices> {
         reflect_dom_object(cx, Box::new(MediaDevices::new_inherited()), global)
     }
+
+    fn resolve_user_media_stream(
+        &self,
+        cx: &mut JSContext,
+        promise: &RootedPromise,
+        audio_constraints: Option<MediaTrackConstraintSet>,
+        video_constraints: Option<MediaTrackConstraintSet>,
+    ) {
+        let media = ServoMedia::get();
+        let global = self.global();
+        let stream = MediaStream::new(cx, &global);
+        if let Some(constraints) = audio_constraints &&
+            let Some(audio) = media.create_audioinput_stream(constraints)
+        {
+            let track = MediaStreamTrack::new(cx, &global, audio, MediaStreamType::Audio);
+            stream.add_track(&track);
+        }
+        if let Some(constraints) = video_constraints &&
+            let Some(video) = media.create_videoinput_stream(constraints)
+        {
+            let track = MediaStreamTrack::new(cx, &global, video, MediaStreamType::Video);
+            stream.add_track(&track);
+        }
+        promise.resolve_native(cx, &stream);
+    }
+
+    fn request_next_media_permission(
+        &self,
+        cx: &mut JSContext,
+        promise: RootedPromise,
+        mut pending_permissions: Vec<PermissionName>,
+        audio_constraints: Option<MediaTrackConstraintSet>,
+        video_constraints: Option<MediaTrackConstraintSet>,
+    ) {
+        let global = self.global();
+        while let Some(permission_name) = pending_permissions.pop() {
+            match descriptor_permission_state(permission_name, Some(&global)) {
+                PermissionState::Granted => continue,
+                PermissionState::Denied => {
+                    promise.reject_error(
+                        cx,
+                        Error::NotAllowed(Some(
+                            "User denied access to requested media devices".into(),
+                        )),
+                    );
+                    return;
+                },
+                PermissionState::Prompt => {
+                    if global.webview_id().is_none() {
+                        promise.reject_error(
+                            cx,
+                            Error::NotAllowed(Some(
+                                "User denied access to requested media devices".into(),
+                            )),
+                        );
+                        return;
+                    }
+                    let this = Trusted::new(self);
+                    let task_source = global
+                        .task_manager()
+                        .media_element_task_source()
+                        .to_sendable();
+                    let mut pending_state = Some((
+                        TrustedPromise::from(&promise),
+                        pending_permissions,
+                        audio_constraints,
+                        video_constraints,
+                    ));
+                    let callback = GenericCallback::new(move |response: Result<AllowOrDeny, _>| {
+                        let Some((
+                            trusted_promise,
+                            remaining,
+                            audio_constraints,
+                            video_constraints,
+                        )) = pending_state.take()
+                        else {
+                            return;
+                        };
+                        let this = this.clone();
+                        task_source.queue(task!(get_user_media_permission_response: move |cx| {
+                            let this = this.root();
+                            let promise = trusted_promise.root(cx);
+                            let state = match response {
+                                Ok(response) => record_permission_request_result(
+                                    permission_name,
+                                    &this.global(),
+                                    response,
+                                ),
+                                Err(_) => PermissionState::Denied,
+                            };
+                            if state == PermissionState::Granted {
+                                this.request_next_media_permission(
+                                    cx,
+                                    promise,
+                                    remaining,
+                                    audio_constraints,
+                                    video_constraints,
+                                );
+                            } else {
+                                promise.reject_error(
+                                    cx,
+                                    Error::NotAllowed(Some(
+                                        "User denied access to requested media devices".into(),
+                                    )),
+                                );
+                            }
+                        }));
+                    })
+                    .expect("Could not create MediaDevices permission callback.");
+
+                    if let AsyncPermissionRequest::Settled(state) =
+                        request_permission_to_use_async(permission_name, &global, callback) &&
+                        state != PermissionState::Granted
+                    {
+                        promise.reject_error(
+                            cx,
+                            Error::NotAllowed(Some(
+                                "User denied access to requested media devices".into(),
+                            )),
+                        );
+                    }
+                    return;
+                },
+            }
+        }
+        self.resolve_user_media_stream(cx, &promise, audio_constraints, video_constraints);
+    }
 }
 
 impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
@@ -52,22 +191,52 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
         constraints: &MediaStreamConstraints,
     ) -> RootedPromise {
         let p = Promise::new_in_realm(cx);
-        let media = ServoMedia::get();
-        let stream = MediaStream::new(cx, &self.global());
-        if let Some(constraints) = convert_constraints(&constraints.audio) &&
-            let Some(audio) = media.create_audioinput_stream(constraints)
-        {
-            let track = MediaStreamTrack::new(cx, &self.global(), audio, MediaStreamType::Audio);
-            stream.add_track(&track);
-        }
-        if let Some(constraints) = convert_constraints(&constraints.video) &&
-            let Some(video) = media.create_videoinput_stream(constraints)
-        {
-            let track = MediaStreamTrack::new(cx, &self.global(), video, MediaStreamType::Video);
-            stream.add_track(&track);
+        let audio_constraints = convert_constraints(&constraints.audio);
+        let video_constraints = convert_constraints(&constraints.video);
+
+        // Step 4: If requestedMediaTypes is the empty set, return a promise rejected with TypeError.
+        if audio_constraints.is_none() && video_constraints.is_none() {
+            p.reject_error(
+                cx,
+                Error::Type(c"At least one of audio or video must be requested".to_owned()),
+            );
+            return p;
         }
 
-        p.resolve_native(cx, &stream);
+        let global = self.global();
+        if !global.is_secure_context() {
+            p.reject_error(
+                cx,
+                Error::NotAllowed(Some("getUserMedia requires a secure context".into())),
+            );
+            return p;
+        }
+
+        let document = global.as_window().Document();
+        if !document.is_fully_active() {
+            p.reject_error(
+                cx,
+                Error::InvalidState(Some("Document is not fully active".into())),
+            );
+            return p;
+        }
+
+        // Collect required permissions (popped in reverse order: microphone then camera).
+        let mut pending_permissions = Vec::new();
+        if video_constraints.is_some() {
+            pending_permissions.push(PermissionName::Camera);
+        }
+        if audio_constraints.is_some() {
+            pending_permissions.push(PermissionName::Microphone);
+        }
+
+        self.request_next_media_permission(
+            cx,
+            p.clone(),
+            pending_permissions,
+            audio_constraints,
+            video_constraints,
+        );
         p
     }
 
@@ -82,6 +251,13 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
         // XXX Steps 2.1 - 2.4
 
         // Step 2.5
+        let global = self.global();
+        let has_device_info_permission =
+            descriptor_permission_state(PermissionName::Camera, Some(&global)) ==
+                PermissionState::Granted ||
+                descriptor_permission_state(PermissionName::Microphone, Some(&global)) ==
+                    PermissionState::Granted;
+
         let media = ServoMedia::get();
         let device_monitor = media.get_device_monitor();
         let result_list = device_monitor
@@ -90,13 +266,20 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
                 devices
                     .iter()
                     .map(|device| {
+                        // Per W3C Media Capture & Streams §10.2.1, hide device labels and IDs
+                        // until camera or microphone permission has been granted.
+                        let (device_id, label) = if has_device_info_permission {
+                            (device.device_id.as_str(), device.label.as_str())
+                        } else {
+                            ("", "")
+                        };
                         // XXX The media backend has no way to group devices yet.
                         MediaDeviceInfo::new(
                             cx,
-                            &self.global(),
-                            &device.device_id,
+                            &global,
+                            device_id,
                             device.kind.convert(),
-                            &device.label,
+                            label,
                             "",
                         )
                     })

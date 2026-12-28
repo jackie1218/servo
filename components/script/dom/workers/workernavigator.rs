@@ -10,11 +10,13 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_config::pref;
 
 use crate::dom::bindings::codegen::Bindings::WorkerNavigatorBinding::WorkerNavigatorMethods;
+use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::utils::to_frozen_array;
-use crate::dom::navigator::hardware_concurrency;
+use crate::dom::mediacapabilities::MediaCapabilities;
+use crate::dom::navigator::{device_memory, hardware_concurrency};
 use crate::dom::navigatorinfo;
 use crate::dom::permissions::Permissions;
 use crate::dom::serviceworkercontainer::ServiceWorkerContainer;
@@ -32,6 +34,7 @@ pub(crate) struct WorkerNavigator {
     #[cfg(feature = "webgpu")]
     gpu: MutNullableDom<GPU>,
     service_worker: MutNullableDom<ServiceWorkerContainer>,
+    media_capabilities: MutNullableDom<MediaCapabilities>,
 }
 
 impl WorkerNavigator {
@@ -43,6 +46,7 @@ impl WorkerNavigator {
             #[cfg(feature = "webgpu")]
             gpu: Default::default(),
             service_worker: Default::default(),
+            media_capabilities: Default::default(),
         }
     }
 
@@ -141,6 +145,31 @@ impl WorkerNavigatorMethods<crate::DomTypeHolder> for WorkerNavigator {
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-hardwareconcurrency>
     fn HardwareConcurrency(&self) -> u64 {
         hardware_concurrency()
+    }
+
+    /// <https://www.w3.org/TR/device-memory/#dom-navigatordevicememory-devicememory>
+    fn DeviceMemory(&self) -> Finite<f64> {
+        Finite::wrap(device_memory())
+    }
+
+    /// <https://www.w3.org/TR/gpc/#dom-globalprivacycontrol-globalprivacycontrol>
+    fn GlobalPrivacyControl(&self) -> bool {
+        pref!(privacy_global_privacy_control_enabled)
+    }
+
+    /// <https://www.w3.org/TR/tracking-dnt/#dom-navigator-donottrack>
+    fn GetDoNotTrack(&self) -> Option<DOMString> {
+        if pref!(privacy_do_not_track_enabled) {
+            Some(DOMString::from_static("1"))
+        } else {
+            None
+        }
+    }
+
+    /// <https://w3c.github.io/media-capabilities/#dom-workernavigator-mediacapabilities>
+    fn MediaCapabilities(&self, cx: &mut JSContext) -> DomRoot<MediaCapabilities> {
+        self.media_capabilities
+            .or_init(|| MediaCapabilities::new(cx, &self.global()))
     }
 
     /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-attribute>

@@ -6,7 +6,6 @@ use std::cell::{Cell, RefCell};
 
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
-use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use script_bindings::DomTypes;
 use script_bindings::cell::DomRefCell;
@@ -15,36 +14,16 @@ use script_bindings::codegen::GenericBindings::WebGPUBinding::{
 };
 use script_bindings::interfaces::PromiseHelpers;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_wrap};
-use webgpu_traits::{
-    ComputePassEncoderCommand, DebugCommand, WebGPU, WebGPUComputePass, WebGPURequest,
-};
+use webgpu_traits::{ComputePassDescriptor, ComputePassEncoderCommand, DebugCommand};
 
 use crate::JSTraceable;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::USVString;
 use crate::gpubindgroup::GPUBindGroup;
 use crate::gpubuffer::GPUBuffer;
-use crate::gpucommandencoder::GPUCommandEncoder;
+use crate::gpucommandencoder::{GPUCommandEncoder, PassState};
 use crate::gpucomputepipeline::GPUComputePipeline;
 use crate::traits::{Equivalence, WebGPUPromise};
-
-#[derive(MallocSizeOf)]
-struct DroppableGPUComputePassEncoder {
-    channel: WebGPU,
-    compute_pass: WebGPUComputePass,
-}
-
-impl Drop for DroppableGPUComputePassEncoder {
-    fn drop(&mut self) {
-        if let Err(e) = self
-            .channel
-            .0
-            .send(WebGPURequest::DropComputePass(self.compute_pass.0))
-        {
-            warn!("Failed to send WebGPURequest::DropComputePass with {e:?}");
-        }
-    }
-}
 
 #[dom_struct]
 pub struct GPUComputePassEncoder<D: DomTypes> {
@@ -53,10 +32,12 @@ pub struct GPUComputePassEncoder<D: DomTypes> {
     command_encoder: Dom<GPUCommandEncoder<D>>,
     #[no_trace]
     #[ignore_malloc_size_of = "External type"]
-    commands: RefCell<Vec<ComputePassEncoderCommand>>,
-    ended: Cell<bool>,
+    descriptor: RefCell<Option<ComputePassDescriptor<'static>>>,
     #[no_trace]
-    droppable: DroppableGPUComputePassEncoder,
+    #[ignore_malloc_size_of = "External type"]
+    commands: RefCell<Vec<ComputePassEncoderCommand>>,
+    #[no_trace]
+    state: Cell<PassState>,
 }
 
 impl<D> GPUComputePassEncoder<D>
@@ -65,66 +46,52 @@ where
     <D::Promise as PromiseHelpers<D>>::StackRoot: WebGPUPromise<D>,
 {
     fn new_inherited(
-        channel: WebGPU,
         parent: &GPUCommandEncoder<D>,
-        compute_pass: WebGPUComputePass,
+        descriptor: Option<ComputePassDescriptor<'static>>,
+        state: PassState,
         label: USVString,
     ) -> Self {
         Self {
             reflector_: Reflector::new(),
             label: DomRefCell::new(label),
             command_encoder: Dom::from_ref(parent),
+            descriptor: RefCell::new(descriptor),
             commands: RefCell::new(Vec::new()),
-            ended: Cell::new(false),
-            droppable: DroppableGPUComputePassEncoder {
-                channel,
-                compute_pass,
-            },
+            state: Cell::new(state),
         }
     }
 
     pub(crate) fn new(
         cx: &mut JSContext,
         global: &D::GlobalScope,
-        channel: WebGPU,
         parent: &GPUCommandEncoder<D>,
-        compute_pass: WebGPUComputePass,
+        descriptor: Option<ComputePassDescriptor<'static>>,
+        state: PassState,
         label: USVString,
     ) -> DomRoot<Self> {
         reflect_dom_object_with_wrap::<D, _, _>(
             cx,
             Box::new(GPUComputePassEncoder::new_inherited(
-                channel,
-                parent,
-                compute_pass,
-                label,
+                parent, descriptor, state, label,
             )),
             global,
             GPUComputePassEncoderWrap::<D>,
         )
     }
 
-    fn flush_commands(&self, compute_commands: Vec<ComputePassEncoderCommand>) {
-        if let Err(e) = self
-            .droppable
-            .channel
-            .0
-            .send(WebGPURequest::ComputePassCommands {
-                compute_pass_id: self.droppable.compute_pass.0,
-                compute_commands,
-                device_id: self.command_encoder.device_id().0,
-            })
-        {
-            warn!("Error sending WebGPURequest::ComputePassCommands: {e:?}")
-        }
-    }
-
-    fn send_command(&self, command: ComputePassEncoderCommand) {
-        if self.ended.get() {
-            // Preserve spec validation errors for commands recorded after `end()`.
-            self.flush_commands(vec![command]);
-        } else {
-            self.commands.borrow_mut().push(command);
+    fn send_command(&self, command: ComputePassEncoderCommand) -> bool {
+        match self.state.get() {
+            PassState::Open => {
+                self.commands.borrow_mut().push(command);
+                true
+            },
+            PassState::Ended => {
+                // Preserve spec validation errors for commands recorded after `end()`.
+                self.command_encoder
+                    .dispatch_validation_error("Command encoding has already ended");
+                false
+            },
+            PassState::InvalidLocked | PassState::InvalidEnded | PassState::InvalidParent => false,
         }
     }
 }
@@ -155,34 +122,41 @@ where
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpucomputepassencoder-dispatchworkgroupsindirect>
     fn DispatchWorkgroupsIndirect(&self, buffer: &GPUBuffer<D>, offset: u64) {
-        self.send_command(ComputePassEncoderCommand::DispatchWorkgroupsIndirect {
+        if self.send_command(ComputePassEncoderCommand::DispatchWorkgroupsIndirect {
             indirect_buffer: buffer.id().0,
             indirect_offset: offset,
-        });
+        }) {
+            self.command_encoder.retain_buffer(buffer);
+        }
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderpassencoder-endpass>
     fn End(&self) {
-        let mut commands = std::mem::take(&mut *self.commands.borrow_mut());
-        commands.push(ComputePassEncoderCommand::End);
-        self.ended.set(true);
-        self.flush_commands(commands);
+        let prev_state = self.state.replace(PassState::Ended);
+        let descriptor = self.descriptor.borrow_mut().take();
+        let commands = std::mem::take(&mut *self.commands.borrow_mut());
+        self.command_encoder
+            .end_compute_pass(prev_state, descriptor, commands);
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpuprogrammablepassencoder-setbindgroup>
     fn SetBindGroup(&self, index: u32, bind_group: &GPUBindGroup<D>, offsets: Vec<u32>) {
-        self.send_command(ComputePassEncoderCommand::BindingCommand(
+        if self.send_command(ComputePassEncoderCommand::BindingCommand(
             webgpu_traits::BindingCommand::SetBindGroup {
                 index,
                 bind_group: Some(bind_group.id().0),
                 dynamic_offsets: offsets,
             },
-        ));
+        )) {
+            self.command_encoder.retain_bind_group(bind_group);
+        }
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpucomputepassencoder-setpipeline>
     fn SetPipeline(&self, pipeline: &GPUComputePipeline<D>) {
-        self.send_command(ComputePassEncoderCommand::SetPipeline(pipeline.id().0));
+        if self.send_command(ComputePassEncoderCommand::SetPipeline(pipeline.id().0)) {
+            self.command_encoder.retain_compute_pipeline(pipeline);
+        }
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpudebugcommandsmixin-pushdebuggroup>

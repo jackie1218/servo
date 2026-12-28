@@ -14,6 +14,7 @@ use embedder_traits::{EmbedderMsg, ProtocolHandlerUpdateRegistration, RegisterOr
 use headers::HeaderMap;
 use http::header::{self, HeaderValue};
 use js::context::JSContext;
+use js::realm::CurrentRealm;
 use js::rust::MutableHandleValue;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{
@@ -30,12 +31,14 @@ use servo_config::pref;
 use servo_url::ServoUrl;
 
 use crate::ScriptThread;
+use crate::dom::bindings::codegen::Bindings::MediaKeySystemAccessBinding::MediaKeySystemConfiguration;
 use crate::dom::bindings::codegen::Bindings::NavigatorBinding::NavigatorMethods;
 #[cfg(feature = "gamepad")]
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::codegen::Bindings::XMLHttpRequestBinding::BodyInit;
 use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
@@ -49,6 +52,8 @@ use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::gamepad::Gamepad;
 use crate::dom::geolocation::Geolocation;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::media::eme::mediakeysystemaccess::request_media_key_system_access;
+use crate::dom::mediacapabilities::MediaCapabilities;
 use crate::dom::mediadevices::MediaDevices;
 use crate::dom::mediasession::MediaSession;
 use crate::dom::mimetypearray::MimeTypeArray;
@@ -56,6 +61,7 @@ use crate::dom::navigatorinfo;
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::permissions::Permissions;
 use crate::dom::pluginarray::PluginArray;
+use crate::dom::promise::RootedPromise;
 use crate::dom::serviceworkercontainer::ServiceWorkerContainer;
 use crate::dom::servointernals::ServoInternals;
 use crate::dom::storagemanager::StorageManager;
@@ -76,6 +82,133 @@ pub(crate) fn hardware_concurrency() -> u64 {
     static CPUS: LazyLock<u64> = LazyLock::new(|| num_cpus::get().try_into().unwrap_or(1));
 
     *CPUS
+}
+
+/// Quantize total physical RAM in bytes per W3C Device Memory spec §3
+/// into `{0.25, 0.5, 1.0, 2.0, 4.0, 8.0}` GiB (capped at `8.0`).
+fn quantize_device_memory_gib(total_bytes: u64) -> f64 {
+    let gib = (total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    if gib >= 6.0 {
+        8.0
+    } else if gib >= 3.0 {
+        4.0
+    } else if gib >= 1.5 {
+        2.0
+    } else if gib >= 0.75 {
+        1.0
+    } else if gib >= 0.375 {
+        0.5
+    } else {
+        0.25
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_env = "ohos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+#[expect(unsafe_code)]
+fn system_total_memory_bytes() -> Option<u64> {
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if pages > 0 && page_size > 0 {
+        (pages as u64).checked_mul(page_size as u64)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[expect(unsafe_code)]
+fn system_total_memory_bytes() -> Option<u64> {
+    let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+    let mut memsize: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let ret = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            (&raw mut memsize).cast::<libc::c_void>(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ret == 0 && memsize > 0 {
+        Some(memsize)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[expect(unsafe_code)]
+fn system_total_memory_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) };
+    if ok != 0 && status.ull_total_phys > 0 {
+        Some(status.ull_total_phys)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_env = "ohos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows"
+)))]
+fn system_total_memory_bytes() -> Option<u64> {
+    None
+}
+
+/// <https://www.w3.org/TR/device-memory/#dom-navigatordevicememory-devicememory>
+pub(crate) fn device_memory() -> f64 {
+    static DEVICE_MEMORY: LazyLock<f64> = LazyLock::new(|| {
+        system_total_memory_bytes()
+            .map(quantize_device_memory_gib)
+            .unwrap_or(4.0)
+    });
+
+    *DEVICE_MEMORY
 }
 
 /// <https://html.spec.whatwg.org/multipage/#safelisted-scheme>
@@ -125,6 +258,7 @@ pub(crate) struct Navigator {
     service_worker: MutNullableDom<ServiceWorkerContainer>,
     #[cfg(feature = "webxr")]
     xr: MutNullableDom<XRSystem>,
+    media_capabilities: MutNullableDom<MediaCapabilities>,
     mediadevices: MutNullableDom<MediaDevices>,
     geolocation: MutNullableDom<Geolocation>,
     /// <https://www.w3.org/TR/gamepad/#dfn-gamepads>
@@ -156,6 +290,7 @@ impl Navigator {
             service_worker: Default::default(),
             #[cfg(feature = "webxr")]
             xr: Default::default(),
+            media_capabilities: Default::default(),
             mediadevices: Default::default(),
             geolocation: Default::default(),
             #[cfg(feature = "gamepad")]
@@ -674,6 +809,46 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
     /// <https://w3c.github.io/screen-wake-lock/#dom-navigator-wakelock>
     fn WakeLock(&self, cx: &mut js::context::JSContext) -> DomRoot<WakeLock> {
         self.wake_lock.or_init(|| WakeLock::new(cx, &self.global()))
+    }
+
+    /// <https://www.w3.org/TR/device-memory/#dom-navigatordevicememory-devicememory>
+    fn DeviceMemory(&self) -> Finite<f64> {
+        Finite::wrap(device_memory())
+    }
+
+    /// <https://www.w3.org/TR/gpc/#dom-globalprivacycontrol-globalprivacycontrol>
+    fn GlobalPrivacyControl(&self) -> bool {
+        pref!(privacy_global_privacy_control_enabled)
+    }
+
+    /// <https://www.w3.org/TR/tracking-dnt/#dom-navigator-donottrack>
+    fn GetDoNotTrack(&self) -> Option<DOMString> {
+        if pref!(privacy_do_not_track_enabled) {
+            Some(DOMString::from_static("1"))
+        } else {
+            None
+        }
+    }
+
+    /// <https://w3c.github.io/pointerevents/#dom-navigator-maxtouchpoints>
+    fn MaxTouchPoints(&self) -> i32 {
+        0
+    }
+
+    /// <https://w3c.github.io/media-capabilities/#dom-navigator-mediacapabilities>
+    fn MediaCapabilities(&self, cx: &mut JSContext) -> DomRoot<MediaCapabilities> {
+        self.media_capabilities
+            .or_init(|| MediaCapabilities::new(cx, &self.global()))
+    }
+
+    /// <https://w3c.github.io/encrypted-media/#dom-navigator-requestmediakeysystemaccess>
+    fn RequestMediaKeySystemAccess(
+        &self,
+        realm: &mut CurrentRealm,
+        key_system: DOMString,
+        supported_configurations: Vec<MediaKeySystemConfiguration>,
+    ) -> RootedPromise {
+        request_media_key_system_access(realm, &self.global(), key_system, supported_configurations)
     }
 }
 

@@ -14,6 +14,9 @@ Navigator includes NavigatorContentUtils;
 Navigator includes NavigatorPlugins;
 Navigator includes NavigatorCookies;
 Navigator includes NavigatorConcurrentHardware;
+Navigator includes NavigatorDeviceMemory;
+Navigator includes GlobalPrivacyControl;
+Navigator includes NavigatorDoNotTrack;
 
 // https://html.spec.whatwg.org/multipage/#navigatorid
 [Exposed=(Window,Worker)]
@@ -70,6 +73,42 @@ partial interface Navigator {
 // https://html.spec.whatwg.org/multipage/#navigatorconcurrenthardware
 interface mixin NavigatorConcurrentHardware {
   readonly attribute unsigned long long hardwareConcurrency;
+};
+
+// https://www.w3.org/TR/device-memory/
+[Exposed=(Window,Worker)]
+interface mixin NavigatorDeviceMemory {
+  [SecureContext] readonly attribute double deviceMemory;
+};
+
+// https://www.w3.org/TR/gpc/
+[Exposed=(Window,Worker)]
+interface mixin GlobalPrivacyControl {
+  readonly attribute boolean globalPrivacyControl;
+};
+
+// https://www.w3.org/TR/tracking-dnt/
+[Exposed=(Window,Worker)]
+interface mixin NavigatorDoNotTrack {
+  readonly attribute DOMString? doNotTrack;
+};
+
+// https://w3c.github.io/pointerevents/#extensions-to-the-navigator-interface
+partial interface Navigator {
+  readonly attribute long maxTouchPoints;
+};
+
+// https://w3c.github.io/media-capabilities/#dom-navigator-mediacapabilities
+partial interface Navigator {
+  [SameObject, Pref="dom_media_capabilities_enabled"] readonly attribute MediaCapabilities mediaCapabilities;
+};
+
+// https://w3c.github.io/encrypted-media/#navigator-extension-requestmediakeysystemaccess
+partial interface Navigator {
+  [SecureContext, Pref="dom_encrypted_media_enabled"] Promise<MediaKeySystemAccess> requestMediaKeySystemAccess(
+    DOMString keySystem,
+    sequence<MediaKeySystemConfiguration> supportedConfigurations
+  );
 };
 
 // https://w3c.github.io/clipboard-apis/#navigator-interface

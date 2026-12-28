@@ -4,11 +4,14 @@
 
 //! Main process implementation of [GPUCanvasContext](https://www.w3.org/TR/webgpu/#canvas-context)
 
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use arrayvec::ArrayVec;
 use euclid::default::Size2D;
-use log::warn;
+use glow::HasContext as _;
+use log::{debug, warn};
+use paint_api::rendering_context::RenderingContext;
 use paint_api::{
     CrossProcessPaintApi, ExternalImageSource, SerializableImageData, WebRenderExternalImageApi,
 };
@@ -22,25 +25,99 @@ use webgpu_traits::{
 };
 use webrender_api::units::DeviceIntSize;
 use webrender_api::{
-    ExternalImageData, ExternalImageId, ExternalImageType, ImageDescriptor, ImageDescriptorFlags,
-    ImageFormat, ImageKey,
+    ExternalImageData, ExternalImageId, ExternalImageType, ImageBufferKind, ImageDescriptor,
+    ImageDescriptorFlags, ImageFormat, ImageKey,
 };
 use wgpu_core::command::CommandBuffer;
 use wgpu_core::device::Device;
 use wgpu_core::device::queue::Queue;
 use wgpu_core::resource::{BufferAccessError, BufferMapping, ParentDevice, Texture};
-use wgpu_types::{BufferUsages, COPY_BYTES_PER_ROW_ALIGNMENT};
+use wgpu_types::{BufferUsages, COPY_BYTES_PER_ROW_ALIGNMENT, TextureUses};
 
+use crate::native_surface::{
+    self, GlImportedTexture, GlInteropCaps, NATIVE_POOL_MAX_SLOTS, NativePresentationSlot,
+    PendingGlDelete, PlatformGlImporter, SlotLifecycle, SlotState, SurfaceSpec,
+};
 use crate::wgpu_thread::WGPU;
 
-pub type WebGpuExternalImageMap = Arc<Mutex<FxHashMap<WebGPUContextId, ContextData>>>;
+/// WebRender `channel_index` tag for CPU staging-buffer (`ExternalImageType::Buffer`) images.
+const CHANNEL_BUFFER: u8 = 0;
+/// WebRender `channel_index` tag for zero-copy GPU (`ExternalImageType::TextureHandle`) images.
+const CHANNEL_NATIVE_TEXTURE: u8 = 1;
 
-const fn image_data(context_id: WebGPUContextId) -> ExternalImageData {
+#[derive(Default)]
+struct WebGpuExternalImageMapInner {
+    contexts: Mutex<FxHashMap<WebGPUContextId, ContextData>>,
+    gl_interop_caps: Mutex<Option<Arc<GlInteropCaps>>>,
+    pending_gl_deletes: Mutex<Vec<PendingGlDelete>>,
+}
+
+/// Shared state between the `WGPU` / `WGPU poller` threads and the Paint / WebRender thread.
+///
+/// Lock-ordering invariant: never nest locks on `contexts`, `gl_interop_caps`, or
+/// `pending_gl_deletes`, and never call `Buffer::unmap()` while holding `contexts`.
+#[derive(Clone, Default)]
+pub struct WebGpuExternalImageMap(Arc<WebGpuExternalImageMapInner>);
+
+impl WebGpuExternalImageMap {
+    fn contexts(&self) -> MutexGuard<'_, FxHashMap<WebGPUContextId, ContextData>> {
+        self.0.contexts.lock().unwrap()
+    }
+
+    fn set_gl_interop_caps(&self, caps: Arc<GlInteropCaps>) {
+        *self.0.gl_interop_caps.lock().unwrap() = Some(caps);
+    }
+
+    fn gl_interop_caps(&self) -> Option<Arc<GlInteropCaps>> {
+        self.0.gl_interop_caps.lock().unwrap().clone()
+    }
+
+    fn queue_gl_deletes(&self, slot_ids: impl IntoIterator<Item = u64>) {
+        let mut queue = self.0.pending_gl_deletes.lock().unwrap();
+        queue.extend(
+            slot_ids
+                .into_iter()
+                .map(|slot_id| PendingGlDelete { slot_id }),
+        );
+    }
+
+    fn take_pending_gl_deletes(&self) -> Vec<PendingGlDelete> {
+        std::mem::take(&mut *self.0.pending_gl_deletes.lock().unwrap())
+    }
+}
+
+const fn buffer_image_data(context_id: WebGPUContextId) -> ExternalImageData {
     ExternalImageData {
         id: ExternalImageId(context_id.0),
-        channel_index: 0,
+        channel_index: CHANNEL_BUFFER,
         image_type: ExternalImageType::Buffer,
         normalized_uvs: false,
+    }
+}
+
+const fn native_image_data(
+    context_id: WebGPUContextId,
+    kind: ImageBufferKind,
+) -> ExternalImageData {
+    ExternalImageData {
+        id: ExternalImageId(context_id.0),
+        channel_index: CHANNEL_NATIVE_TEXTURE,
+        image_type: ExternalImageType::TextureHandle(kind),
+        normalized_uvs: false,
+    }
+}
+
+fn native_image_descriptor(config: &ResolvedContextConfiguration) -> ImageDescriptor {
+    ImageDescriptor {
+        format: config.format,
+        size: config.size.cast().cast_unit(),
+        stride: None,
+        offset: 0,
+        flags: if config.is_opaque {
+            ImageDescriptorFlags::IS_OPAQUE
+        } else {
+            ImageDescriptorFlags::empty()
+        },
     }
 }
 
@@ -259,31 +336,128 @@ impl StagingBuffer {
     }
 }
 
+/// Paint/WebRender-thread external image handler for WebGPU canvases.
+///
+/// Owns all GL/EGL/CGL/ANGLE objects (`imported_textures`, `retiring_fences`, `gl_importer`)
+/// strictly on the Paint thread so the `WGPU` and `WGPU poller` threads never touch OpenGL.
 pub struct WebGpuExternalImages {
     pub image_map: WebGpuExternalImageMap,
+    rendering_context: Rc<dyn RenderingContext>,
+    gl_importer: Option<PlatformGlImporter>,
+    imported_textures: FxHashMap<u64, GlImportedTexture>,
+    retiring_fences: Vec<(WebGPUContextId, u64, glow::NativeFence)>,
+    deferred_gl_deletes: Vec<u64>,
     pub locked_ids: FxHashMap<WebGPUContextId, BufferMapping>,
+    locked_native: FxHashMap<WebGPUContextId, u64>,
 }
 
 impl WebGpuExternalImages {
-    pub fn new(image_map: WebGpuExternalImageMap) -> Self {
+    pub fn new(
+        image_map: WebGpuExternalImageMap,
+        rendering_context: Rc<dyn RenderingContext>,
+    ) -> Self {
+        let (caps, gl_importer) = native_surface::probe_gl_interop(&*rendering_context);
+        image_map.set_gl_interop_caps(Arc::new(caps));
         Self {
             image_map,
-            locked_ids: Default::default(),
+            rendering_context,
+            gl_importer,
+            imported_textures: FxHashMap::default(),
+            retiring_fences: Vec::new(),
+            deferred_gl_deletes: Vec::new(),
+            locked_ids: FxHashMap::default(),
+            locked_native: FxHashMap::default(),
         }
     }
-}
 
-impl WebRenderExternalImageApi for WebGpuExternalImages {
-    fn lock(&mut self, id: u64) -> (ExternalImageSource<'_>, Size2D<i32>) {
-        let id = WebGPUContextId(id);
+    fn destroy_imported_slot(&mut self, gl: &glow::Context, slot_id: u64) {
+        if let Some(imported) = self.imported_textures.remove(&slot_id) {
+            if let Some(importer) = self.gl_importer.as_ref() {
+                importer.destroy_texture(gl, imported);
+            } else {
+                unsafe { gl.delete_texture(imported.gl_texture) };
+            }
+        }
+    }
+
+    /// Polls in-flight GL sync fences non-blockingly and destroys any deferred GL textures whose
+    /// fences have signaled and are no longer locked by WebRender.
+    fn maintenance_on_gl_thread(&mut self) {
+        let gl = self.rendering_context.glow_gl_api();
+
+        // 1. Pull newly queued deletes from the shared map into Paint-thread-local queue.
+        for pending in self.image_map.take_pending_gl_deletes() {
+            if !self.deferred_gl_deletes.contains(&pending.slot_id) {
+                self.deferred_gl_deletes.push(pending.slot_id);
+            }
+        }
+
+        // 2. Non-blocking poll of retiring GL sync fences.
+        let mut signaled = Vec::new();
+        let mut idx = 0;
+        while idx < self.retiring_fences.len() {
+            let (ctx_id, slot_id, fence) = self.retiring_fences[idx];
+            let status = unsafe { gl.client_wait_sync(fence, glow::SYNC_FLUSH_COMMANDS_BIT, 0) };
+            if status == glow::ALREADY_SIGNALED
+                || status == glow::CONDITION_SATISFIED
+                || status == glow::WAIT_FAILED
+            {
+                unsafe { gl.delete_sync(fence) };
+                self.retiring_fences.swap_remove(idx);
+                signaled.push((ctx_id, slot_id));
+            } else {
+                idx += 1;
+            }
+        }
+
+        if !signaled.is_empty() {
+            let mut newly_retired = Vec::new();
+            {
+                let mut contexts = self.image_map.contexts();
+                for (ctx_id, slot_id) in signaled {
+                    if let Some(context_data) = contexts.get_mut(&ctx_id) {
+                        if context_data.native_pool.on_gl_fence_signaled(slot_id) {
+                            newly_retired.push(slot_id);
+                        }
+                    }
+                }
+            }
+            for slot_id in newly_retired {
+                if !self.deferred_gl_deletes.contains(&slot_id) {
+                    self.deferred_gl_deletes.push(slot_id);
+                }
+            }
+        }
+
+        // 3. Destroy any deferred GL textures that are neither locked nor awaiting a GL fence.
+        let mut del_idx = 0;
+        while del_idx < self.deferred_gl_deletes.len() {
+            let slot_id = self.deferred_gl_deletes[del_idx];
+            let still_locked = self.locked_native.values().any(|&locked| locked == slot_id);
+            let still_fenced = self
+                .retiring_fences
+                .iter()
+                .any(|&(_, fenced, _)| fenced == slot_id);
+            if !still_locked && !still_fenced {
+                self.deferred_gl_deletes.swap_remove(del_idx);
+                self.destroy_imported_slot(&gl, slot_id);
+            } else {
+                del_idx += 1;
+            }
+        }
+    }
+
+    fn lock_buffer(&mut self, id: WebGPUContextId) -> (ExternalImageSource<'_>, Size2D<i32>) {
         // Acquire `BufferMapping` (which holds `buffer.map_state.read()`) while holding
         // `self.image_map`, so a concurrent presentation swap on the poller thread cannot
         // unmap the buffer between lookup and `get_mapped_range()`. Stale presentations are
         // always unmapped outside `self.image_map`, preserving strict lock ordering.
         let locked = {
-            let webgpu_contexts = self.image_map.lock().unwrap();
+            let webgpu_contexts = self.image_map.contexts();
             webgpu_contexts.get(&id).and_then(|context_data| {
-                let presentation = context_data.presentation.as_ref()?;
+                let Presentation::Buffer(presentation) = context_data.presentation.as_ref()? else {
+                    return None;
+                };
                 let buffer_mapping = presentation
                     .mapped_buffer
                     .buffer
@@ -304,9 +478,130 @@ impl WebRenderExternalImageApi for WebGpuExternalImages {
         )
     }
 
+    fn lock_native(&mut self, id: WebGPUContextId) -> (ExternalImageSource<'_>, Size2D<i32>) {
+        let Some(importer) = self.gl_importer.as_ref() else {
+            return (ExternalImageSource::Invalid, Size2D::zero());
+        };
+        let gl = self.rendering_context.glow_gl_api();
+
+        let locked = {
+            let mut contexts = self.image_map.contexts();
+            let Some(context_data) = contexts.get_mut(&id) else {
+                return (ExternalImageSource::Invalid, Size2D::zero());
+            };
+            let Some(Presentation::Native { slot_id, .. }) = context_data.presentation.as_ref()
+            else {
+                return (ExternalImageSource::Invalid, Size2D::zero());
+            };
+            let slot_id = *slot_id;
+            let Some(slot) = context_data.native_pool.slot_mut(slot_id) else {
+                return (ExternalImageSource::Invalid, Size2D::zero());
+            };
+
+            let gl_tex_id = if let Some(imported) = self.imported_textures.get(&slot_id) {
+                imported.gl_texture.0.get()
+            } else {
+                match importer.import_texture(&gl, &slot.handle) {
+                    Ok(imported) => {
+                        let tex_id = imported.gl_texture.0.get();
+                        self.imported_textures.insert(slot_id, imported);
+                        tex_id
+                    },
+                    Err(err) => {
+                        warn!(
+                            "WebGPU native GL texture import failed ({err}); falling back to staging buffer"
+                        );
+                        context_data.native_pool.native_disabled = true;
+                        return (ExternalImageSource::Invalid, Size2D::zero());
+                    },
+                }
+            };
+
+            slot.lifecycle.on_wr_lock();
+            (slot_id, gl_tex_id, slot.spec.size2d())
+        };
+
+        let (slot_id, gl_tex_id, size) = locked;
+        self.locked_native.insert(id, slot_id);
+        (
+            ExternalImageSource::NativeTexture(gl_tex_id),
+            size.cast().cast_unit(),
+        )
+    }
+}
+
+impl Drop for WebGpuExternalImages {
+    fn drop(&mut self) {
+        let _ = self.rendering_context.make_current();
+        let gl = self.rendering_context.glow_gl_api();
+        for (_, _, fence) in self.retiring_fences.drain(..) {
+            unsafe { gl.delete_sync(fence) };
+        }
+        let imported: Vec<GlImportedTexture> =
+            self.imported_textures.drain().map(|(_, tex)| tex).collect();
+        for tex in imported {
+            if let Some(importer) = self.gl_importer.as_ref() {
+                importer.destroy_texture(&gl, tex);
+            } else {
+                unsafe { gl.delete_texture(tex.gl_texture) };
+            }
+        }
+        let _ = self.image_map.take_pending_gl_deletes();
+    }
+}
+
+impl WebRenderExternalImageApi for WebGpuExternalImages {
+    fn lock(&mut self, id: u64) -> (ExternalImageSource<'_>, Size2D<i32>) {
+        self.lock_with_channel(id, CHANNEL_BUFFER)
+    }
+
+    fn lock_with_channel(
+        &mut self,
+        id: u64,
+        channel_index: u8,
+    ) -> (ExternalImageSource<'_>, Size2D<i32>) {
+        self.maintenance_on_gl_thread();
+        let id = WebGPUContextId(id);
+        match channel_index {
+            CHANNEL_NATIVE_TEXTURE => self.lock_native(id),
+            _ => self.lock_buffer(id),
+        }
+    }
+
     fn unlock(&mut self, id: u64) {
         let id = WebGPUContextId(id);
         let _ = self.locked_ids.remove(&id);
+
+        if let Some(slot_id) = self.locked_native.remove(&id) {
+            let gl = self.rendering_context.glow_gl_api();
+            let fence = unsafe { gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0).ok() };
+            let mut retired_now = false;
+            {
+                let mut contexts = self.image_map.contexts();
+                if let Some(context_data) = contexts.get_mut(&id) {
+                    let is_still_active = matches!(
+                        context_data.presentation,
+                        Some(Presentation::Native {
+                            slot_id: active_slot_id,
+                            ..
+                        }) if active_slot_id == slot_id
+                    );
+                    retired_now = context_data.native_pool.on_wr_unlock(
+                        slot_id,
+                        is_still_active,
+                        fence.is_some(),
+                    );
+                }
+            }
+            if let Some(fence) = fence {
+                self.retiring_fences.push((id, slot_id, fence));
+            }
+            if retired_now && !self.deferred_gl_deletes.contains(&slot_id) {
+                self.deferred_gl_deletes.push(slot_id);
+            }
+        }
+
+        self.maintenance_on_gl_thread();
     }
 }
 
@@ -333,6 +628,150 @@ impl PresentationStagingBuffer {
     }
 }
 
+/// Active presentation backing for a WebGPU canvas context.
+enum Presentation {
+    Buffer(PresentationStagingBuffer),
+    Native {
+        epoch: Epoch,
+        slot_id: u64,
+        config: ResolvedContextConfiguration,
+    },
+}
+
+impl Presentation {
+    fn epoch(&self) -> Epoch {
+        match self {
+            Self::Buffer(p) => p.epoch,
+            Self::Native { epoch, .. } => *epoch,
+        }
+    }
+}
+
+/// Pool of OS-backed native presentation slots owned by a single [`ContextData`].
+#[derive(Default)]
+struct NativePresentationPool {
+    slots: Vec<NativePresentationSlot>,
+    native_disabled: bool,
+}
+
+impl NativePresentationPool {
+    fn slot_mut(&mut self, slot_id: u64) -> Option<&mut NativePresentationSlot> {
+        self.slots.iter_mut().find(|s| s.slot_id == slot_id)
+    }
+
+    /// Marks any slot whose spec or device no longer matches `config` for retirement, returning
+    /// `slot_id`s that are immediately free and ready for GL-thread teardown.
+    fn retire_incompatible(&mut self, device: &Arc<Device>, spec: SurfaceSpec) -> Vec<u64> {
+        let mut retired = Vec::new();
+        let mut idx = 0;
+        while idx < self.slots.len() {
+            let compatible =
+                self.slots[idx].spec == spec && Arc::ptr_eq(&self.slots[idx].device, device);
+            if !compatible {
+                self.slots[idx].lifecycle.retire_on_free = true;
+                if self.slots[idx].lifecycle.can_retire_now() {
+                    let slot = self.slots.swap_remove(idx);
+                    retired.push(slot.slot_id);
+                    continue;
+                }
+            }
+            idx += 1;
+        }
+        retired
+    }
+
+    /// Finds an idle compatible slot and transitions it to [`SlotState::InFlightWgpu`].
+    fn acquire_reusable(
+        &mut self,
+        device: &Arc<Device>,
+        spec: SurfaceSpec,
+    ) -> Option<(u64, Arc<Texture>, TextureUses)> {
+        let slot = self.slots.iter_mut().find(|s| {
+            s.lifecycle.is_reusable() && s.spec == spec && Arc::ptr_eq(&s.device, device)
+        })?;
+        slot.lifecycle.state = SlotState::InFlightWgpu;
+        Some((slot.slot_id, slot.texture.clone(), slot.tracked_state))
+    }
+
+    fn active_compatible_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| !s.lifecycle.retire_on_free)
+            .count()
+    }
+
+    /// Marks a previously active slot as superseded; removes it immediately if `retire_on_free`
+    /// and already idle.
+    fn supersede_slot(&mut self, slot_id: u64) -> Vec<u64> {
+        let mut retired = Vec::new();
+        if let Some(pos) = self.slots.iter().position(|s| s.slot_id == slot_id) {
+            self.slots[pos].lifecycle.on_superseded();
+            if self.slots[pos].lifecycle.can_retire_now() {
+                let slot = self.slots.swap_remove(pos);
+                retired.push(slot.slot_id);
+            }
+        }
+        retired
+    }
+
+    /// Reverts an in-flight slot back to `Free` / `RetiringGl` (e.g. stale epoch or failed submit).
+    fn discard_in_flight(&mut self, slot_id: u64) -> Vec<u64> {
+        let mut retired = Vec::new();
+        if let Some(pos) = self.slots.iter().position(|s| s.slot_id == slot_id) {
+            self.slots[pos].lifecycle.on_wgpu_discarded();
+            if self.slots[pos].lifecycle.can_retire_now() {
+                let slot = self.slots.swap_remove(pos);
+                retired.push(slot.slot_id);
+            }
+        }
+        retired
+    }
+
+    fn on_wr_unlock(&mut self, slot_id: u64, is_still_active: bool, fence_inserted: bool) -> bool {
+        if let Some(pos) = self.slots.iter().position(|s| s.slot_id == slot_id) {
+            self.slots[pos]
+                .lifecycle
+                .on_wr_unlock(is_still_active, fence_inserted);
+            if self.slots[pos].lifecycle.can_retire_now() {
+                let _ = self.slots.swap_remove(pos);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_gl_fence_signaled(&mut self, slot_id: u64) -> bool {
+        if let Some(pos) = self.slots.iter().position(|s| s.slot_id == slot_id) {
+            self.slots[pos].lifecycle.on_gl_fence_signaled();
+            if self.slots[pos].lifecycle.can_retire_now() {
+                let _ = self.slots.swap_remove(pos);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn finish_readback(&mut self, slot_id: u64, copy_succeeded: bool) -> Vec<u64> {
+        let mut retired = Vec::new();
+        if let Some(pos) = self.slots.iter().position(|s| s.slot_id == slot_id) {
+            self.slots[pos].lifecycle.active_readbacks =
+                self.slots[pos].lifecycle.active_readbacks.saturating_sub(1);
+            if copy_succeeded {
+                self.slots[pos].tracked_state = TextureUses::COPY_SRC;
+            }
+            if self.slots[pos].lifecycle.can_retire_now() {
+                let slot = self.slots.swap_remove(pos);
+                retired.push(slot.slot_id);
+            }
+        }
+        retired
+    }
+
+    fn drain_all_slot_ids(&mut self) -> Vec<u64> {
+        self.slots.drain(..).map(|s| s.slot_id).collect()
+    }
+}
+
 fn recycle_stale_presentation(
     wgpu_image_map: &WebGpuExternalImageMap,
     context_id: WebGPUContextId,
@@ -344,7 +783,7 @@ fn recycle_stale_presentation(
     // Unmap outside `wgpu_image_map` so `WebGpuExternalImages::lock` (which acquires
     // `wgpu_image_map` -> `buffer.map_state.read()`) can never race or deadlock with us.
     let staging_buffer = stale.destroy();
-    if let Some(context_data) = wgpu_image_map.lock().unwrap().get_mut(&context_id) {
+    if let Some(context_data) = wgpu_image_map.contexts().get_mut(&context_id) {
         context_data.return_staging_buffer(staging_buffer);
     }
 }
@@ -357,13 +796,16 @@ pub struct ContextData {
     size: DeviceIntSize,
     /// Staging buffers that are not actively used.
     ///
-    /// Staging buffer here are either [`StagingBufferState::Unassigned`] or [`StagingBufferState::Available`].
-    /// They are removed from here when they are in process of being mapped or are already mapped.
+    /// Staging buffers here are either [`StagingBuffer::Unassigned`] or
+    /// [`StagingBuffer::Available`]. They are removed from here when they are in process of being
+    /// mapped or are already mapped.
     inactive_staging_buffers: ArrayVec<StagingBuffer, PRESENTATION_BUFFER_COUNT>,
-    /// The [`PresentationStagingBuffer`] of the most recent presentation. This will
-    /// be `None` directly after initialization, as clearing is handled completely in
-    /// the `ScriptThread`.
-    presentation: Option<PresentationStagingBuffer>,
+    /// Native zero-copy GPU presentation surface pool for this context.
+    native_pool: NativePresentationPool,
+    /// The most recent presentation (either zero-copy [`Presentation::Native`] or CPU fallback
+    /// [`Presentation::Buffer`]). `None` directly after initialization, as clearing is handled
+    /// completely in the `ScriptThread`.
+    presentation: Option<Presentation>,
     /// Next epoch to be used
     next_epoch: Epoch,
 }
@@ -374,12 +816,19 @@ impl ContextData {
             image_key: None,
             size,
             inactive_staging_buffers: (0..PRESENTATION_BUFFER_COUNT)
-                .into_iter()
                 .map(|_| StagingBuffer::new())
                 .collect(),
+            native_pool: NativePresentationPool::default(),
             presentation: None,
             next_epoch: Epoch(1),
         }
+    }
+
+    fn presentation_epoch(&self) -> Epoch {
+        self.presentation
+            .as_ref()
+            .map(Presentation::epoch)
+            .unwrap_or_default()
     }
 
     /// Returns `None` if no staging buffer is unused or failure when making it available
@@ -399,7 +848,7 @@ impl ContextData {
                     .iter()
                     .position(|staging_buffer| staging_buffer.needs_assignment())
             })
-            // Or just the use first one.
+            // Or just use the first one.
             .or_else(|| {
                 if self.inactive_staging_buffers.is_empty() {
                     None
@@ -421,10 +870,11 @@ impl ContextData {
 
     /// Destroy the context that this [`ContextData`] represents,
     /// freeing all of its buffers, and deleting the associated WebRender image.
-    fn destroy(mut self, paint_api: &CrossProcessPaintApi) {
+    fn destroy(mut self, paint_api: &CrossProcessPaintApi) -> Vec<u64> {
         if let Some(image_key) = self.image_key.take() {
             paint_api.delete_image(image_key);
         }
+        self.native_pool.drain_all_slot_ids()
     }
 
     /// Advance the [`Epoch`] and return the new one.
@@ -434,29 +884,41 @@ impl ContextData {
         epoch
     }
 
-    /// If the given [`PresentationStagingBuffer`] is for a newer presentation, replace the existing
-    /// one and return any stale presentation so the caller can unmap and recycle it outside the
-    /// `image_map` lock.
+    /// If `presentation` is for a newer epoch, replace the existing one and return any stale
+    /// [`PresentationStagingBuffer`] plus any retired native `slot_id`s so the caller can unmap
+    /// and enqueue GL deletes outside the `contexts` lock.
     #[must_use]
     fn replace_presentation(
         &mut self,
-        presentation: PresentationStagingBuffer,
-    ) -> Option<PresentationStagingBuffer> {
-        if presentation.epoch >=
-            self.presentation
-                .as_ref()
-                .map(|p| p.epoch)
-                .unwrap_or_default()
-        {
-            self.presentation.replace(presentation)
+        presentation: Presentation,
+    ) -> (Option<PresentationStagingBuffer>, Vec<u64>) {
+        if presentation.epoch() >= self.presentation_epoch() {
+            match self.presentation.replace(presentation) {
+                Some(Presentation::Buffer(stale)) => (Some(stale), Vec::new()),
+                Some(Presentation::Native { slot_id, .. }) => {
+                    (None, self.native_pool.supersede_slot(slot_id))
+                },
+                None => (None, Vec::new()),
+            }
         } else {
-            Some(presentation)
+            match presentation {
+                Presentation::Buffer(stale) => (Some(stale), Vec::new()),
+                Presentation::Native { slot_id, .. } => {
+                    (None, self.native_pool.discard_in_flight(slot_id))
+                },
+            }
         }
     }
 
     #[must_use]
-    fn clear_presentation(&mut self) -> Option<PresentationStagingBuffer> {
-        self.presentation.take()
+    fn clear_presentation(&mut self) -> (Option<PresentationStagingBuffer>, Vec<u64>) {
+        match self.presentation.take() {
+            Some(Presentation::Buffer(stale)) => (Some(stale), Vec::new()),
+            Some(Presentation::Native { slot_id, .. }) => {
+                (None, self.native_pool.supersede_slot(slot_id))
+            },
+            None => (None, Vec::new()),
+        }
     }
 
     fn return_staging_buffer(&mut self, staging_buffer: StagingBuffer) {
@@ -469,8 +931,7 @@ impl crate::WGPU {
         let context_data = ContextData::new(size);
         assert!(
             self.wgpu_image_map
-                .lock()
-                .unwrap()
+                .contexts()
                 .insert(context_id, context_data)
                 .is_none(),
             "Context should be created only once!"
@@ -478,7 +939,7 @@ impl crate::WGPU {
     }
 
     pub(crate) fn set_image_key(&self, context_id: WebGPUContextId, image_key: ImageKey) {
-        let mut webgpu_contexts = self.wgpu_image_map.lock().unwrap();
+        let mut webgpu_contexts = self.wgpu_image_map.contexts();
         let context_data = webgpu_contexts.get_mut(&context_id).unwrap();
 
         if let Some(old_image_key) = context_data.image_key.replace(image_key) {
@@ -494,7 +955,7 @@ impl crate::WGPU {
                 offset: 0,
                 flags: ImageDescriptorFlags::empty(),
             },
-            SerializableImageData::External(image_data(context_id)),
+            SerializableImageData::External(buffer_image_data(context_id)),
             false,
         );
     }
@@ -505,7 +966,7 @@ impl crate::WGPU {
         pending_texture: Option<ResolvedPendingTexture>,
         sender: GenericSender<SharedSnapshot>,
     ) {
-        let mut webgpu_contexts = self.wgpu_image_map.lock().unwrap();
+        let mut webgpu_contexts = self.wgpu_image_map.contexts();
         let context_data = webgpu_contexts.get_mut(&context_id).unwrap();
         if let Some(PendingTexture {
             texture,
@@ -523,7 +984,6 @@ impl crate::WGPU {
 
             let epoch = context_data.next_epoch();
             let wgpu_image_map = self.wgpu_image_map.clone();
-            let sender = sender;
             drop(webgpu_contexts);
             self.texture_download(
                 texture,
@@ -537,43 +997,132 @@ impl crate::WGPU {
                         .map(|snapshot| snapshot.to_shared())
                         .unwrap_or_else(|| SharedSnapshot::cleared(configuration.size));
                     let _ = sender.send(snapshot);
-                    let stale = {
-                        let mut webgpu_contexts = wgpu_image_map.lock().unwrap();
+                    let (stale, retired_slot_ids) = {
+                        let mut webgpu_contexts = wgpu_image_map.contexts();
                         if let Some(context_data) = webgpu_contexts.get_mut(&context_id) {
                             match result {
-                                Ok(mapped_buffer) => context_data.replace_presentation(
-                                    PresentationStagingBuffer::new(epoch, mapped_buffer),
-                                ),
+                                Ok(mapped_buffer) => {
+                                    // If this context is presenting via NativeTexture, do not
+                                    // overwrite its active native presentation with a Buffer one;
+                                    // simply recycle the temporary staging buffer.
+                                    if matches!(
+                                        context_data.presentation,
+                                        Some(Presentation::Native { .. })
+                                    ) {
+                                        (
+                                            Some(PresentationStagingBuffer::new(
+                                                epoch,
+                                                mapped_buffer,
+                                            )),
+                                            Vec::new(),
+                                        )
+                                    } else {
+                                        context_data.replace_presentation(Presentation::Buffer(
+                                            PresentationStagingBuffer::new(epoch, mapped_buffer),
+                                        ))
+                                    }
+                                },
                                 Err(staging_buffer) => {
                                     context_data.return_staging_buffer(staging_buffer);
-                                    None
+                                    (None, Vec::new())
                                 },
                             }
                         } else {
-                            None
+                            (None, Vec::new())
                         }
                     };
+                    if !retired_slot_ids.is_empty() {
+                        wgpu_image_map.queue_gl_deletes(retired_slot_ids);
+                    }
                     recycle_stale_presentation(&wgpu_image_map, context_id, stale);
                 },
             );
         } else {
-            sender
-                .send(
-                    context_data
-                        .presentation
-                        .as_ref()
-                        .and_then(|presentation_staging_buffer| {
-                            presentation_staging_buffer.mapped_buffer.snapshot()
-                        })
+            match context_data.presentation.as_ref() {
+                Some(Presentation::Buffer(presentation_staging_buffer)) => {
+                    let snapshot = presentation_staging_buffer
+                        .mapped_buffer
+                        .snapshot()
                         .unwrap_or_else(Snapshot::empty)
-                        .into_shared(),
-                )
-                .unwrap();
+                        .into_shared();
+                    drop(webgpu_contexts);
+                    let _ = sender.send(snapshot);
+                },
+                Some(Presentation::Native {
+                    slot_id, config, ..
+                }) => {
+                    let slot_id = *slot_id;
+                    let config = config.clone();
+                    let Some(staging_buffer) = context_data.get_or_make_available_buffer(&config)
+                    else {
+                        warn!("Failure obtaining available staging buffer for native readback");
+                        drop(webgpu_contexts);
+                        let _ = sender.send(SharedSnapshot::cleared(config.size));
+                        return;
+                    };
+                    let Some(slot) = context_data.native_pool.slot_mut(slot_id) else {
+                        context_data.return_staging_buffer(staging_buffer);
+                        drop(webgpu_contexts);
+                        let _ = sender.send(Snapshot::empty().into_shared());
+                        return;
+                    };
+                    slot.lifecycle.active_readbacks += 1;
+                    let slot_texture = slot.texture.clone();
+                    let tracked_state = slot.tracked_state;
+                    let wgpu_image_map = self.wgpu_image_map.clone();
+                    drop(webgpu_contexts);
+
+                    self.native_slot_download(
+                        slot_texture,
+                        tracked_state,
+                        staging_buffer,
+                        config.clone(),
+                        move |result, copy_succeeded| {
+                            let snapshot = result
+                                .as_ref()
+                                .ok()
+                                .and_then(|mb| mb.snapshot())
+                                .map(|snapshot| snapshot.to_shared())
+                                .unwrap_or_else(|| SharedSnapshot::cleared(config.size));
+                            let _ = sender.send(snapshot);
+
+                            let staging_to_return = match result {
+                                Ok(mapped_buffer) => {
+                                    // Unmap outside `contexts` lock.
+                                    mapped_buffer.buffer.0.unmap();
+                                    StagingBuffer::Available(mapped_buffer.buffer)
+                                },
+                                Err(staging_buffer) => staging_buffer,
+                            };
+
+                            let retired_slot_ids = {
+                                let mut contexts = wgpu_image_map.contexts();
+                                if let Some(context_data) = contexts.get_mut(&context_id) {
+                                    context_data.return_staging_buffer(staging_to_return);
+                                    context_data
+                                        .native_pool
+                                        .finish_readback(slot_id, copy_succeeded)
+                                } else {
+                                    Vec::new()
+                                }
+                            };
+                            if !retired_slot_ids.is_empty() {
+                                wgpu_image_map.queue_gl_deletes(retired_slot_ids);
+                            }
+                        },
+                    );
+                },
+                None => {
+                    drop(webgpu_contexts);
+                    let _ = sender.send(Snapshot::empty().into_shared());
+                },
+            }
         }
     }
 
-    /// Read the texture to the staging buffer, map it to CPU memory, and update the
-    /// image in WebRender when complete.
+    /// Presents the canvas frame to WebRender, using the zero-copy GPU `ExternalImageType::TextureHandle`
+    /// path whenever supported and falling back seamlessly to the CPU `StagingBuffer` (`ExternalImageType::Buffer`)
+    /// path on headless/software renderers or unsupported drivers.
     pub(crate) fn present(
         &self,
         context_id: WebGPUContextId,
@@ -581,22 +1130,25 @@ impl crate::WGPU {
         size: Size2D<u32>,
         canvas_epoch: Epoch,
     ) {
-        let mut webgpu_contexts = self.wgpu_image_map.lock().unwrap();
-        let Some(context_data) = webgpu_contexts.get_mut(&context_id) else {
-            return;
-        };
-
-        let Some(image_key) = context_data.image_key else {
-            return;
-        };
-
         let Some(PendingTexture {
             texture,
             configuration,
         }) = pending_texture
         else {
-            let stale = context_data.clear_presentation();
-            drop(webgpu_contexts);
+            let (image_key, stale, retired_slot_ids) = {
+                let mut webgpu_contexts = self.wgpu_image_map.contexts();
+                let Some(context_data) = webgpu_contexts.get_mut(&context_id) else {
+                    return;
+                };
+                let Some(image_key) = context_data.image_key else {
+                    return;
+                };
+                let (stale, retired) = context_data.clear_presentation();
+                (image_key, stale, retired)
+            };
+            if !retired_slot_ids.is_empty() {
+                self.wgpu_image_map.queue_gl_deletes(retired_slot_ids);
+            }
             recycle_stale_presentation(&self.wgpu_image_map, context_id, stale);
             self.paint_api.update_image(
                 image_key,
@@ -607,20 +1159,310 @@ impl crate::WGPU {
                     offset: 0,
                     flags: ImageDescriptorFlags::empty(),
                 },
-                SerializableImageData::External(image_data(context_id)),
+                SerializableImageData::External(buffer_image_data(context_id)),
                 Some(canvas_epoch),
             );
             return;
         };
+
+        // Try native zero-copy GPU-to-GPU presentation first.
+        if let Some(caps) = self.wgpu_image_map.gl_interop_caps()
+            && caps.enabled
+            && native_surface::image_format_to_wgpu(configuration.format).is_some()
+            && configuration.size.width > 0
+            && configuration.size.height > 0
+        {
+            if self.try_present_native(context_id, &texture, &configuration, canvas_epoch, &caps) {
+                return;
+            }
+        }
+
+        // Fallback: CPU staging buffer (`ExternalImageType::Buffer`).
+        self.present_buffer(context_id, texture, configuration, canvas_epoch);
+    }
+
+    /// Attempts to present via the zero-copy native shared-texture pool.
+    ///
+    /// Returns `true` if the frame was handed off (or the context no longer exists); returns
+    /// `false` if the caller should immediately present this same frame via [`Self::present_buffer`].
+    fn try_present_native(
+        &self,
+        context_id: WebGPUContextId,
+        src_texture: &Arc<Texture>,
+        configuration: &ResolvedContextConfiguration,
+        canvas_epoch: Epoch,
+        caps: &GlInteropCaps,
+    ) -> bool {
+        let spec = SurfaceSpec {
+            width: configuration.size.width,
+            height: configuration.size.height,
+            format: configuration.format,
+            is_opaque: configuration.is_opaque,
+        };
+
+        enum SlotPlan {
+            UseExisting {
+                image_key: ImageKey,
+                epoch: Epoch,
+                slot_id: u64,
+                slot_texture: Arc<Texture>,
+                tracked_state: TextureUses,
+            },
+            AllocateNew {
+                image_key: ImageKey,
+                epoch: Epoch,
+            },
+            Fallback,
+        }
+
+        let (plan, retired_on_resize) = {
+            let mut contexts = self.wgpu_image_map.contexts();
+            let Some(context_data) = contexts.get_mut(&context_id) else {
+                return true;
+            };
+            let Some(image_key) = context_data.image_key else {
+                return true;
+            };
+            if context_data.native_pool.native_disabled {
+                (SlotPlan::Fallback, Vec::new())
+            } else {
+                let retired = context_data
+                    .native_pool
+                    .retire_incompatible(&configuration.device, spec);
+                if let Some((slot_id, slot_texture, tracked_state)) = context_data
+                    .native_pool
+                    .acquire_reusable(&configuration.device, spec)
+                {
+                    let epoch = context_data.next_epoch();
+                    (
+                        SlotPlan::UseExisting {
+                            image_key,
+                            epoch,
+                            slot_id,
+                            slot_texture,
+                            tracked_state,
+                        },
+                        retired,
+                    )
+                } else if context_data.native_pool.active_compatible_count() < NATIVE_POOL_MAX_SLOTS
+                {
+                    let epoch = context_data.next_epoch();
+                    (SlotPlan::AllocateNew { image_key, epoch }, retired)
+                } else {
+                    debug!(
+                        "All {} native WebGPU presentation slots are busy; falling back to buffer for this frame",
+                        NATIVE_POOL_MAX_SLOTS
+                    );
+                    (SlotPlan::Fallback, retired)
+                }
+            }
+        };
+
+        if !retired_on_resize.is_empty() {
+            self.wgpu_image_map.queue_gl_deletes(retired_on_resize);
+        }
+
+        let (image_key, epoch, slot_id, slot_texture, tracked_state) = match plan {
+            SlotPlan::Fallback => return false,
+            SlotPlan::UseExisting {
+                image_key,
+                epoch,
+                slot_id,
+                slot_texture,
+                tracked_state,
+            } => (image_key, epoch, slot_id, slot_texture, tracked_state),
+            SlotPlan::AllocateNew { image_key, epoch } => {
+                match native_surface::allocate_native_surface(&configuration.device, spec, caps) {
+                    Ok((slot_texture, handle)) => {
+                        let slot_id = native_surface::next_slot_id();
+                        let mut contexts = self.wgpu_image_map.contexts();
+                        let Some(context_data) = contexts.get_mut(&context_id) else {
+                            return true;
+                        };
+                        if context_data.native_pool.native_disabled {
+                            return false;
+                        }
+                        context_data.native_pool.slots.push(NativePresentationSlot {
+                            slot_id,
+                            spec,
+                            device: configuration.device.clone(),
+                            texture: slot_texture.clone(),
+                            handle,
+                            lifecycle: SlotLifecycle::new_in_flight(),
+                            tracked_state: TextureUses::COPY_DST,
+                        });
+                        (
+                            image_key,
+                            epoch,
+                            slot_id,
+                            slot_texture,
+                            TextureUses::COPY_DST,
+                        )
+                    },
+                    Err(reason) => {
+                        debug!(
+                            "WebGPU native surface allocation failed ({reason}); disabling native interop for context"
+                        );
+                        if let Some(context_data) =
+                            self.wgpu_image_map.contexts().get_mut(&context_id)
+                        {
+                            context_data.native_pool.native_disabled = true;
+                        }
+                        return false;
+                    },
+                }
+            },
+        };
+
+        let cmd_buffers = match native_surface::record_present_copy(
+            &configuration.device,
+            src_texture.clone(),
+            slot_texture,
+            spec,
+            tracked_state,
+        ) {
+            Ok(cmds) => cmds,
+            Err(err) => {
+                warn!(
+                    "WebGPU native present copy recording failed ({err}); falling back to buffer"
+                );
+                let retired = {
+                    let mut contexts = self.wgpu_image_map.contexts();
+                    if let Some(context_data) = contexts.get_mut(&context_id) {
+                        context_data.native_pool.native_disabled = true;
+                        context_data.native_pool.discard_in_flight(slot_id)
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if !retired.is_empty() {
+                    self.wgpu_image_map.queue_gl_deletes(retired);
+                }
+                return false;
+            },
+        };
+
+        configuration
+            .device
+            .push_error_scope(webgpu_traits::ErrorFilter::Validation);
+        configuration.queue.submit(&cmd_buffers);
+        if let Ok(Some(err)) = configuration.device.pop_error_scope() {
+            warn!("WebGPU native present submit failed ({err:?}); falling back to buffer");
+            let retired = {
+                let mut contexts = self.wgpu_image_map.contexts();
+                if let Some(context_data) = contexts.get_mut(&context_id) {
+                    context_data.native_pool.native_disabled = true;
+                    context_data.native_pool.discard_in_flight(slot_id)
+                } else {
+                    Vec::new()
+                }
+            };
+            if !retired.is_empty() {
+                self.wgpu_image_map.queue_gl_deletes(retired);
+            }
+            return false;
+        }
+
+        let token = self.poller.token();
+        let wgpu_image_map = self.wgpu_image_map.clone();
+        let paint_api = self.paint_api.clone();
+        let image_buffer_kind = caps.image_buffer_kind;
+        let config_for_cb = configuration.clone();
+        configuration
+            .queue
+            .on_submitted_work_done(Box::new(move || {
+                drop(token);
+                enum UpdateAction {
+                    None,
+                    Native,
+                    FallbackBuffer,
+                }
+                let (stale_buffer, retired_slot_ids, action) = {
+                    let mut contexts = wgpu_image_map.contexts();
+                    if let Some(context_data) = contexts.get_mut(&context_id) {
+                        if context_data.native_pool.native_disabled {
+                            let mut retired = context_data.native_pool.discard_in_flight(slot_id);
+                            let (stale_buf, cleared_retired) = context_data.clear_presentation();
+                            retired.extend(cleared_retired);
+                            (stale_buf, retired, UpdateAction::FallbackBuffer)
+                        } else if epoch < context_data.presentation_epoch() {
+                            let retired = context_data.native_pool.discard_in_flight(slot_id);
+                            (None, retired, UpdateAction::None)
+                        } else {
+                            if let Some(slot) = context_data.native_pool.slot_mut(slot_id) {
+                                slot.tracked_state = TextureUses::COPY_DST;
+                                slot.lifecycle.on_wgpu_presented();
+                            }
+                            let (stale_buf, retired) =
+                                context_data.replace_presentation(Presentation::Native {
+                                    epoch,
+                                    slot_id,
+                                    config: config_for_cb.clone(),
+                                });
+                            (stale_buf, retired, UpdateAction::Native)
+                        }
+                    } else {
+                        (None, Vec::new(), UpdateAction::None)
+                    }
+                };
+                if !retired_slot_ids.is_empty() {
+                    wgpu_image_map.queue_gl_deletes(retired_slot_ids);
+                }
+                recycle_stale_presentation(&wgpu_image_map, context_id, stale_buffer);
+                match action {
+                    UpdateAction::Native => {
+                        paint_api.update_image(
+                            image_key,
+                            native_image_descriptor(&config_for_cb),
+                            SerializableImageData::External(native_image_data(
+                                context_id,
+                                image_buffer_kind,
+                            )),
+                            Some(canvas_epoch),
+                        );
+                    },
+                    UpdateAction::FallbackBuffer => {
+                        paint_api.update_image(
+                            image_key,
+                            config_for_cb.into(),
+                            SerializableImageData::External(buffer_image_data(context_id)),
+                            Some(canvas_epoch),
+                        );
+                    },
+                    UpdateAction::None => {},
+                }
+            }));
+        self.poller.wake();
+        true
+    }
+
+    fn present_buffer(
+        &self,
+        context_id: WebGPUContextId,
+        texture: Arc<Texture>,
+        configuration: ResolvedContextConfiguration,
+        canvas_epoch: Epoch,
+    ) {
+        let mut webgpu_contexts = self.wgpu_image_map.contexts();
+        let Some(context_data) = webgpu_contexts.get_mut(&context_id) else {
+            return;
+        };
+        let Some(image_key) = context_data.image_key else {
+            return;
+        };
+
         let Some(staging_buffer) = context_data.get_or_make_available_buffer(&configuration) else {
             warn!("Failure obtaining available staging buffer");
-            let stale = context_data.clear_presentation();
+            let (stale, retired_slot_ids) = context_data.clear_presentation();
             drop(webgpu_contexts);
+            if !retired_slot_ids.is_empty() {
+                self.wgpu_image_map.queue_gl_deletes(retired_slot_ids);
+            }
             recycle_stale_presentation(&self.wgpu_image_map, context_id, stale);
             self.paint_api.update_image(
                 image_key,
                 configuration.into(),
-                SerializableImageData::External(image_data(context_id)),
+                SerializableImageData::External(buffer_image_data(context_id)),
                 Some(canvas_epoch),
             );
             return;
@@ -634,30 +1476,35 @@ impl crate::WGPU {
             staging_buffer,
             configuration.clone(),
             move |result| {
-                let (stale, context_alive) = {
-                    let mut webgpu_contexts = wgpu_image_map.lock().unwrap();
+                let (stale, retired_slot_ids, context_alive) = {
+                    let mut webgpu_contexts = wgpu_image_map.contexts();
                     if let Some(context_data) = webgpu_contexts.get_mut(&context_id) {
-                        let stale = match result {
-                            Ok(mapped_buffer) => context_data.replace_presentation(
-                                PresentationStagingBuffer::new(epoch, mapped_buffer),
-                            ),
+                        let (stale, retired) = match result {
+                            Ok(mapped_buffer) => {
+                                context_data.replace_presentation(Presentation::Buffer(
+                                    PresentationStagingBuffer::new(epoch, mapped_buffer),
+                                ))
+                            },
                             Err(staging_buffer) => {
                                 context_data.return_staging_buffer(staging_buffer);
                                 context_data.clear_presentation()
                             },
                         };
-                        (stale, true)
+                        (stale, retired, true)
                     } else {
-                        (None, false)
+                        (None, Vec::new(), false)
                     }
                 };
+                if !retired_slot_ids.is_empty() {
+                    wgpu_image_map.queue_gl_deletes(retired_slot_ids);
+                }
                 recycle_stale_presentation(&wgpu_image_map, context_id, stale);
                 if context_alive {
                     // update image in WR
                     paint_api.update_image(
                         image_key,
                         configuration.into(),
-                        SerializableImageData::External(image_data(context_id)),
+                        SerializableImageData::External(buffer_image_data(context_id)),
                         Some(canvas_epoch),
                     );
                 }
@@ -665,12 +1512,90 @@ impl crate::WGPU {
         );
     }
 
+    /// Reads back a presented native GPU slot into `staging_buffer`, keeping Vulkan/DX12
+    /// layout/queue-family ownership consistent with `wgpu-core`'s internal resource tracker.
+    ///
+    /// `callback` is guaranteed to be called with `(result, copy_succeeded)`.
+    fn native_slot_download(
+        &self,
+        slot_texture: Arc<Texture>,
+        tracked_state: TextureUses,
+        mut staging_buffer: StagingBuffer,
+        config: ResolvedContextConfiguration,
+        callback: impl FnOnce(Result<MappedBuffer, StagingBuffer>, bool) + Send + 'static,
+    ) {
+        if staging_buffer.ensure_available(&config).is_err() {
+            return callback(Err(staging_buffer), false);
+        }
+        let StagingBuffer::Available(buffer) = &staging_buffer else {
+            unreachable!("`ensure_available` should make buffer available")
+        };
+        let buffer = buffer.0.clone();
+        let buffer_size = buffer.size();
+
+        let Ok(cmd_buffers) = native_surface::record_readback_commands(
+            &config.device,
+            slot_texture,
+            buffer.clone(),
+            config.size,
+            config.stride(),
+            tracked_state,
+        ) else {
+            return callback(Err(staging_buffer), false);
+        };
+
+        {
+            config
+                .device
+                .push_error_scope(webgpu_traits::ErrorFilter::Validation);
+            config.queue.submit(&cmd_buffers);
+            if let Ok(Some(_)) = config.device.pop_error_scope() {
+                return callback(Err(staging_buffer), false);
+            }
+        }
+
+        let t = std::mem::take(&mut staging_buffer);
+        staging_buffer = match t {
+            StagingBuffer::Available(buffer) => StagingBuffer::Mapping(buffer),
+            _ => unreachable!("`ensure_available` should make buffer available"),
+        };
+        let map_callback = {
+            let token = self.poller.token();
+            Box::new(move |result: Result<HostMap, BufferAccessError>| {
+                drop(token);
+                let result = match staging_buffer {
+                    StagingBuffer::Mapping(buffer) => match result {
+                        Ok(_) => Ok(MappedBuffer {
+                            buffer,
+                            image_size: config.size,
+                            image_format: config.format,
+                            is_opaque: config.is_opaque,
+                        }),
+                        Err(_) => Err(StagingBuffer::Available(buffer)),
+                    },
+                    _ => {
+                        unreachable!("Mapping buffer should have StagingBuffer::Mapping state")
+                    },
+                };
+                callback(result, true);
+            })
+        };
+        {
+            config
+                .device
+                .push_error_scope(webgpu_traits::ErrorFilter::Validation);
+            buffer.map_async(HostMap::Read, 0, Some(buffer_size), Some(map_callback));
+            self.poller.wake();
+            let _ = config.device.pop_error_scope();
+        }
+    }
+
     /// Copies data from provided texture using `encoder_id` to the provided [`StagingBuffer`].
     ///
     /// `callback` is guaranteed to be called.
     ///
-    /// Returns a [`StagingBuffer`] with the [`StagingBufferState::Mapped`] state
-    /// on success or [`StagingBufferState::Available`] on failure.
+    /// Returns a [`StagingBuffer`] with the [`StagingBuffer::Mapping`] state
+    /// on success or [`StagingBuffer::Available`] on failure.
     fn texture_download(
         &self,
         texture: Arc<Texture>,
@@ -736,9 +1661,12 @@ impl crate::WGPU {
     }
 
     pub(crate) fn destroy_context(&mut self, context_id: WebGPUContextId) {
-        let context_data = self.wgpu_image_map.lock().unwrap().remove(&context_id);
+        let context_data = self.wgpu_image_map.contexts().remove(&context_id);
         if let Some(context_data) = context_data {
-            context_data.destroy(&self.paint_api);
+            let retired_slot_ids = context_data.destroy(&self.paint_api);
+            if !retired_slot_ids.is_empty() {
+                self.wgpu_image_map.queue_gl_deletes(retired_slot_ids);
+            }
         }
     }
 }
