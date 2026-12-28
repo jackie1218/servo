@@ -1155,6 +1155,11 @@ impl WebView {
             EmbedderToConstellationMessage::ClearSessionHistory(self.id()),
         );
     }
+
+    /// Returns whether this [`WebView`] belongs to a private (incognito) browsing session.
+    pub fn is_private(&self) -> bool {
+        self.inner().is_private
+    }
 }
 
 /// A structure used to expose a view of the [`WebView`] to the Servo
@@ -1184,10 +1189,6 @@ impl WebViewTrait for ServoRendererWebView {
         if let Some(webview) = WebView::from_weak_handle(&self.weak_handle) {
             webview.note_accessibility_viewport_changed();
         }
-    }
-    /// Returns whether this [`WebView`] belongs to a private (incognito) browsing session.
-    pub fn is_private(&self) -> bool {
-        self.inner().is_private
     }
 }
 
