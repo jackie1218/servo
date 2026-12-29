@@ -55,9 +55,30 @@ input[type="radio"]:disabled {
   border: none;
 }
 
+input::-servo-text-control-inner-container,
+textarea::-servo-text-control-inner-container {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr);
+  position: relative;
+}
+
 input::-servo-text-control-inner-container {
   pointer-events: none;
-  position: relative;
+  align-items: center;
+  block-size: 100%;
+}
+
+textarea::-servo-text-control-inner-container {
+  align-items: start;
+}
+
+input::-servo-text-control-inner-editor,
+input::placeholder,
+textarea::-servo-text-control-inner-editor,
+textarea::placeholder {
+  grid-area: 1 / 1;
+  min-inline-size: 0;
+  overflow-wrap: normal;
 }
 
 input::-servo-text-control-inner-editor,
@@ -65,34 +86,24 @@ input::placeholder {
   white-space: pre;
 }
 
-input::-servo-text-control-inner-editor,
-input::placeholder,
-textarea::-servo-text-control-inner-editor,
-textarea::placeholder {
-  overflow-wrap: normal;
-}
-
 input:not(:placeholder-shown)::placeholder,
 textarea:not(:placeholder-shown)::placeholder {
-  display: none !important;
-}
-
-input:placeholder-shown::-servo-text-control-inner-editor,
-textarea:placeholder-shown::-servo-text-control-inner-editor {
   display: none !important;
 }
 
 input::placeholder,
 textarea::placeholder {
   color: grey;
+  pointer-events: none !important;
+}
+
+input::-servo-text-control-inner-editor,
+textarea::-servo-text-control-inner-editor {
+  z-index: 1;
 }
 
 input::-servo-text-control-inner-editor {
   pointer-events: auto !important;
-}
-
-input::placeholder {
-  pointer-events: none !important;
 }
 
 input::selection,

@@ -133,14 +133,17 @@ impl AnimationManager {
 
         let sets = self.sets.sets.read();
         let rooted_nodes = self.rooted_animation_nodes.borrow();
+        let mut marked_any = false;
         for node in sets
-            .keys()
-            .filter_map(|key| rooted_nodes.get(&NoTrace(key.node)))
+            .iter()
+            .filter(|(_, set)| set.needs_animation_ticks())
+            .filter_map(|(key, _)| rooted_nodes.get(&NoTrace(key.node)))
         {
             node.dirty(no_gc, NodeDamage::Style);
+            marked_any = true;
         }
 
-        true
+        marked_any
     }
 
     pub(crate) fn update_for_new_timeline_value(&self, window: &Window, now: f64) {

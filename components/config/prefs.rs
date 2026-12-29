@@ -102,6 +102,10 @@ pub fn set(preferences: Preferences) {
         "layout.css.writing-mode.text-orientation.enabled",
         preferences.layout_css_writing_mode_enabled
     );
+    stylo_static_prefs::set_pref!(
+        "layout.css.scrollbar-styling.enabled",
+        preferences.layout_css_scrollbar_styling_enabled
+    );
     stylo_static_prefs::set_pref!("layout.css.baseline-metric.modern.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.nth-child-of.enabled", true);
@@ -364,6 +368,8 @@ pub struct Preferences {
     pub layout_css_ellipse_corners_enabled: bool,
     // feature: Variable fonts | #38800 | Web/CSS/Guides/Fonts/Variable_fonts
     pub layout_css_font_variations_enabled: bool,
+    /// Enable CSS Scrollbars Styling Level 1 (`scrollbar-width`, `scrollbar-color`).
+    pub layout_css_scrollbar_styling_enabled: bool,
     pub layout_css_webkit_text_fill_color_enabled: bool,
     // feature: CSS writing modes | #2560 | Web/CSS/Guides/Writing_modes
     pub layout_css_writing_mode_enabled: bool,
@@ -445,6 +451,8 @@ pub struct Preferences {
     pub session_history_max_length: i64,
     /// The background color of shell's viewport. This will be used by OpenGL's `glClearColor`.
     pub shell_background_color_rgba: [f64; 4],
+    /// Render native overlay scrollbars for scrollable viewports and containers.
+    pub shell_scrollbars_enabled: bool,
     /// Hide the `WEBGL_debug_renderer_info` extension to reduce GPU fingerprinting.
     pub webgl_mask_debug_renderer_info: bool,
     pub webgl_testing_context_creation_error: bool,
@@ -634,6 +642,7 @@ impl Preferences {
             layout_css_container_queries_enabled: false,
             layout_css_ellipse_corners_enabled: false,
             layout_css_font_variations_enabled: false,
+            layout_css_scrollbar_styling_enabled: true,
             layout_css_webkit_text_fill_color_enabled: false,
             layout_css_writing_mode_enabled: false,
             layout_style_sharing_cache_enabled: true,
@@ -663,6 +672,7 @@ impl Preferences {
             privacy_global_privacy_control_enabled: false,
             session_history_max_length: 20,
             shell_background_color_rgba: [1.0, 1.0, 1.0, 1.0],
+            shell_scrollbars_enabled: false,
             log_filter: String::new(),
             thread_pool_workers_max: 4,
             thread_pool_async_runtime_workers_max: 6,

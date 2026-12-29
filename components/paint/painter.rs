@@ -318,19 +318,24 @@ impl Painter {
 
     pub(crate) fn perform_updates(&mut self) {
         let mut need_zoom = false;
-        let scroll_offset_updates: Vec<_> = self
-            .webview_renderers
-            .values_mut()
-            .filter_map(|webview_renderer| {
-                let (zoom, scroll_result) = webview_renderer
-                    .process_pending_scroll_and_pinch_zoom_events(&self.webrender_api);
-                need_zoom = need_zoom || (zoom == PinchZoomResult::DidPinchZoom);
-                scroll_result
-            })
-            .collect();
+        let mut any_scrollbar_dirty = false;
+        let mut scroll_offset_updates = Vec::new();
+        for webview_renderer in self.webview_renderers.values_mut() {
+            let (zoom, scroll_result) = webview_renderer
+                .process_pending_scroll_and_pinch_zoom_events(&self.webrender_api);
+            need_zoom = need_zoom || (zoom == PinchZoomResult::DidPinchZoom);
+            if let Some(scroll_result) = scroll_result {
+                scroll_offset_updates.push(scroll_result);
+            }
+            scroll_offset_updates.extend(webview_renderer.take_pending_scrollbar_scrolls());
+            any_scrollbar_dirty |= webview_renderer.take_scrollbar_dirty();
+        }
 
         let dynamic_properties_updated =
-            self.web_content_animator.update(&self.webview_renderers) || need_zoom;
+            self.web_content_animator.update(&self.webview_renderers) ||
+                need_zoom ||
+                !scroll_offset_updates.is_empty() ||
+                any_scrollbar_dirty;
         self.maybe_send_scroll_and_dynamic_property_updates_transaction(
             dynamic_properties_updated,
             scroll_offset_updates,
@@ -681,8 +686,8 @@ impl Painter {
     /// transaction. This resets the state of all dynamic WebRender properties.
     fn add_dynamic_properties_to_transaction(&self, transaction: &mut Transaction) {
         transaction.reset_dynamic_properties();
-        let colors = self.web_content_animator.values(&self.webview_renderers);
-        let transforms: Vec<_> = self
+        let mut colors = self.web_content_animator.values(&self.webview_renderers);
+        let mut transforms: Vec<_> = self
             .webview_renderers
             .values()
             .filter_map(|webview_renderer| {
@@ -695,6 +700,13 @@ impl Painter {
                 })
             })
             .collect();
+        for webview_renderer in self.webview_renderers.values() {
+            crate::scrollbar::collect_dynamic_properties(
+                webview_renderer,
+                &mut transforms,
+                &mut colors,
+            );
+        }
         transaction.append_dynamic_properties(DynamicProperties {
             transforms,
             floats: Vec::new(),
@@ -1036,6 +1048,7 @@ impl Painter {
                 generation: 0,
             }],
         );
+        self.add_dynamic_properties_to_transaction(&mut transaction);
 
         self.generate_frame(&mut transaction, RenderReasons::APZ);
         self.send_transaction(transaction);
@@ -1051,8 +1064,9 @@ impl Painter {
         };
         let (pinch_zoom_result, scroll_results) = webview_renderer.scroll_viewport_by_delta(delta);
         let did_pinch_zoom = pinch_zoom_result == PinchZoomResult::DidPinchZoom;
+        let dynamic_properties_updated = did_pinch_zoom || !scroll_results.is_empty();
         self.maybe_send_scroll_and_dynamic_property_updates_transaction(
-            did_pinch_zoom,
+            dynamic_properties_updated,
             scroll_results,
         );
     }
@@ -1108,6 +1122,7 @@ impl Painter {
         details.install_new_scroll_tree_and_iframes(
             display_list_info.scroll_tree,
             display_list_info.iframes,
+            display_list_info.scrollbars,
         );
         details.viewport_scale = Some(display_list_info.viewport_details.hidpi_scale_factor);
 
@@ -1160,6 +1175,7 @@ impl Painter {
         transaction.set_display_list(epoch, (pipeline_id, built_display_list));
 
         self.update_transaction_with_all_scroll_offsets(&mut transaction);
+        self.add_dynamic_properties_to_transaction(&mut transaction);
         self.send_transaction(transaction);
     }
 
@@ -1509,6 +1525,25 @@ impl Painter {
 
                 webview_renderer.notify_input_event(&self.webrender_api, &self.needs_repaint, event)
             })
+    }
+
+    pub(crate) fn set_webview_fullscreen(&mut self, webview_id: WebViewId, fullscreen: bool) {
+        let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
+            return;
+        };
+        if !webview_renderer.set_fullscreen(fullscreen) {
+            return;
+        }
+        let mut transaction = Transaction::new();
+        self.add_dynamic_properties_to_transaction(&mut transaction);
+        self.generate_frame(&mut transaction, RenderReasons::ANIMATED_PROPERTY);
+        self.send_transaction(transaction);
+    }
+
+    pub(crate) fn set_shift_pressed(&mut self, webview_id: WebViewId, pressed: bool) {
+        if let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) {
+            webview_renderer.set_shift_pressed(pressed);
+        }
     }
 
     pub(crate) fn notify_scroll_event(

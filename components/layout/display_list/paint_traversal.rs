@@ -22,6 +22,7 @@ use crate::style_ext::ComputedValuesExt;
 pub(crate) struct PaintTraversal<'a, Handler: PaintTraversalHandler> {
     handler: &'a mut Handler,
     outlines: Vec<(TraversalState, Arc<BoxFragment>)>,
+    scrollbars: Vec<(TraversalState, Arc<BoxFragment>)>,
     floats: Vec<(TraversalState, Arc<BoxFragment>)>,
 }
 
@@ -30,6 +31,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         Self {
             handler,
             outlines: Vec::new(),
+            scrollbars: Vec::new(),
             floats: Vec::new(),
         }
         .traverse_stacking_context(&TraversalState::default(), root_stacking_context);
@@ -42,6 +44,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         stacking_context: &StackingContext,
     ) {
         let old_outlines_length = self.outlines.len();
+        let old_scrollbars_length = self.scrollbars.len();
         let state = state.push_stacking_context(stacking_context);
         let stacking_context_state = self.handler.visit_stacking_context(stacking_context);
 
@@ -69,6 +72,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         {
             self.handle_box(&state, root_fragment);
         }
+        // Keep this stacking context's own root box scrollbar (if any) for Step 11 so it
+        // paints above all descendants of this stacking context.
+        let root_scrollbar = if self.scrollbars.len() > old_scrollbars_length {
+            self.scrollbars.pop()
+        } else {
+            None
+        };
 
         // > Step 5: For each of root’s positioned descendants with negative (non-zero) z-index
         // > values, sort those descendants by z-index order (most negative first) then tree
@@ -91,12 +101,27 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         // >     Paint a stacking container given the descendant and canvas.
         // >   ↪ descendant has z-index: 0
         // >     Paint a stacking context given the descendant and canvas.
-        //
+        while children.peek().is_some_and(|child| child.z_index == 0) {
+            self.traverse_stacking_context(
+                &state,
+                children.next().expect("Should have a value due to peek."),
+            );
+        }
+
+        // Paint overlay scrollbars of non-root scrollable boxes after z-index <= 0 children
+        // and before z-index > 0 popovers/modals/fixed headers.
+        if old_scrollbars_length < self.scrollbars.len() {
+            for (sb_state, sb_fragment) in &self.scrollbars.split_off(old_scrollbars_length) {
+                self.handler
+                    .visit_box_for_scrollbars(sb_state, sb_fragment);
+            }
+        }
+
         // > Step 10: For each of root’s positioned descendants with positive (non-zero)
         // > z-index values, sort those descendants by z-index order (smallest first) then
         // > tree order, and paint a stacking context given each descendant and canvas.
         for child in children {
-            assert!(child.z_index >= 0);
+            assert!(child.z_index > 0);
             self.traverse_stacking_context(&state, child);
         }
 
@@ -107,6 +132,11 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
             for (state, outline_fragment) in &self.outlines.split_off(old_outlines_length) {
                 self.handler.visit_box_for_outline(state, outline_fragment);
             }
+        }
+
+        if let Some((sb_state, sb_fragment)) = root_scrollbar {
+            self.handler
+                .visit_box_for_scrollbars(&sb_state, &sb_fragment);
         }
 
         self.handler
@@ -191,6 +221,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         is_block_level: bool,
     ) {
         let old_outlines_length = self.outlines.len();
+        let old_scrollbars_length = self.scrollbars.len();
 
         // > Step 4: If root is a block-level box, paint a block’s decorations given root
         // > and canvas.
@@ -207,6 +238,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         if old_outlines_length < self.outlines.len() {
             for (state, outline_fragment) in &self.outlines.split_off(old_outlines_length) {
                 self.handler.visit_box_for_outline(state, outline_fragment);
+            }
+        }
+
+        if old_scrollbars_length < self.scrollbars.len() {
+            for (sb_state, sb_fragment) in &self.scrollbars.split_off(old_scrollbars_length) {
+                self.handler
+                    .visit_box_for_scrollbars(sb_state, sb_fragment);
             }
         }
     }
@@ -524,6 +562,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
             self.outlines
                 .push((state.clone(), fragment.box_fragment.clone()));
         }
+        if fragment.generated_scroll_tree_node_id().is_some() {
+            self.scrollbars
+                .push((state.clone(), fragment.box_fragment.clone()));
+        }
         self.handler.visit_box(state, fragment);
     }
 }
@@ -561,6 +603,7 @@ pub(crate) trait PaintTraversalHandler {
 
     fn visit_box_for_root_background(&mut self, _state: &TraversalState) {}
     fn visit_box_for_outline(&mut self, _state: &TraversalState, _fragment: &Arc<BoxFragment>) {}
+    fn visit_box_for_scrollbars(&mut self, _state: &TraversalState, _fragment: &Arc<BoxFragment>) {}
     fn visit_box_for_collapsed_table_borders(
         &mut self,
         _state: &TraversalState,

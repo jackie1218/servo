@@ -13,8 +13,8 @@ interface HTMLAreaElement : HTMLElement {
   //         attribute DOMString coords;
   // [CEReactions]
   //         attribute DOMString shape;
-  // [CEReactions]
-  //         attribute DOMString download;
+  [CEReactions]
+             attribute DOMString download;
   // [CEReactions]
   //         attribute USVString ping;
   [CEReactions]

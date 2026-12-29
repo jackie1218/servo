@@ -65,17 +65,10 @@ impl TextInputWidget {
             return false;
         };
 
-        let mut updated = false;
         if let Some(character_data) = shadow_tree.value_character_data() {
-            updated |= character_data.set_text_run_selection(new_range, true);
+            return character_data.set_text_run_selection(new_range, true);
         }
-        if let Some(character_data) = shadow_tree.placeholder_character_data_if_exists() {
-            // The placeholder doesn't actually need an accurate selection. It just needs a
-            // selection at (0, 0), so that it can paint the caret in the placeholder.
-            let new_range = new_range.map(|_| RangeAny::collapsed_at(Utf32CodeUnits(0)));
-            updated |= character_data.set_text_run_selection(new_range, true);
-        }
-        updated
+        false
     }
 
     pub(crate) fn mask_string_for_password(string: &str) -> String {
@@ -174,14 +167,6 @@ impl TextInputWidgetShadowTree {
         self.placeholder_container
             .set(Some(&*placeholder_container));
         Some(placeholder_container)
-    }
-
-    fn placeholder_character_data_if_exists(&self) -> Option<DomRoot<CharacterData>> {
-        let node = self
-            .placeholder_container
-            .get()
-            .and_then(|container| container.upcast::<Node>().GetFirstChild())?;
-        DomRoot::downcast(node)
     }
 
     fn placeholder_character_data(

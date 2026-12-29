@@ -18,6 +18,9 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use devtools_traits::ScriptToDevtoolsControlMsg;
 use dom_struct::dom_struct;
 use embedder_traits::resources::{self, Resource};
+use embedder_traits::{
+    DownloadEvent, DownloadId, DownloadInfo, EmbedderMsg, ScriptToEmbedderChan,
+};
 use encoding_rs::{Encoding, UTF_8};
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tendril::StrTendril;
@@ -88,6 +91,10 @@ use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
+use crate::dom::html::links::relations::{
+    extract_content_disposition, extract_content_length, extract_mime_type,
+    resolve_download_filename, send_download_chunks,
+};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::node::{Node, NodeTraits};
@@ -963,6 +970,11 @@ struct NavigationParams {
     iframe_element_referrer_policy: ReferrerPolicy,
 }
 
+struct ActiveNavigationDownload {
+    id: DownloadId,
+    embedder_chan: ScriptToEmbedderChan,
+}
+
 /// The context required for asynchronously fetching a document
 /// and parsing it progressively.
 pub(crate) struct ParserContext {
@@ -990,6 +1002,10 @@ pub(crate) struct ParserContext {
     /// will be a non-aliased copy of the origin.
     source_origin: Option<MutableOrigin>,
     document: Option<Trusted<Document>>,
+    /// Active navigation-triggered download (`Content-Disposition: attachment` or non-renderable MIME).
+    active_download: Option<ActiveNavigationDownload>,
+    /// Ensures Constellation is notified at most once if this load was cancelled before headers committed.
+    cancelled_load_notified: bool,
 }
 
 impl ParserContext {
@@ -1024,6 +1040,22 @@ impl ParserContext {
             target_snapshot_params,
             source_origin,
             document: None,
+            active_download: None,
+            cancelled_load_notified: false,
+        }
+    }
+
+    pub(crate) fn has_active_download(&self) -> bool {
+        self.active_download.is_some()
+    }
+
+    pub(crate) fn abort_active_download(&mut self, reason: &str) {
+        if let Some(download) = self.active_download.take() {
+            let _ = download.embedder_chan.send(EmbedderMsg::DownloadEvent(
+                self.webview_id,
+                download.id,
+                DownloadEvent::Finished(Err(reason.to_string())),
+            ));
         }
     }
 
@@ -1392,7 +1424,17 @@ impl ParserContext {
     ) {
         let (metadata, mut error) = match meta_result {
             Ok(meta) => (meta.into(), None),
-            Err(NetworkError::LoadCancelled) => return,
+            Err(NetworkError::LoadCancelled) => {
+                if self.document.is_none() && !self.cancelled_load_notified {
+                    self.cancelled_load_notified = true;
+                    script_thread.abort_cancelled_load(
+                        self.webview_id,
+                        self.pipeline_id,
+                        self.parent_info.is_some(),
+                    );
+                }
+                return;
+            },
             Err(error) => {
                 let mut meta = Metadata::default(self.url.clone());
                 let mime: Option<Mime> = "text/html".parse().ok();
@@ -1405,6 +1447,58 @@ impl ParserContext {
             .clone()
             .map(Serde::into_inner)
             .map(Into::into);
+
+        // Before committing the navigation to a new document, detect responses that
+        // should be downloaded instead of rendered (`Content-Disposition: attachment`
+        // or explicit non-renderable MIME types).
+        if error.is_none() && !metadata.status.in_range(204..=205) {
+            let content_disposition = extract_content_disposition(metadata.headers.as_deref());
+            let is_attachment = content_disposition
+                .as_ref()
+                .is_some_and(|cd| cd.is_attachment);
+            let is_non_renderable_mime = content_type.as_ref().is_some_and(|ct| {
+                let essence = ct.essence_str();
+                !essence.eq_ignore_ascii_case("unknown/unknown") &&
+                    !essence.eq_ignore_ascii_case("*/*") &&
+                    !essence.eq_ignore_ascii_case("application/unknown") &&
+                    MimeClassifier::get_media_type(ct).is_none()
+            });
+            if is_attachment || is_non_renderable_mime {
+                if !script_thread.abort_load_for_download(
+                    self.webview_id,
+                    self.pipeline_id,
+                    self.parent_info.is_some(),
+                ) {
+                    return;
+                }
+                let download_id = DownloadId::new();
+                let mime_type = extract_mime_type(&metadata);
+                let content_length = extract_content_length(metadata.headers.as_deref());
+                let suggested_filename = resolve_download_filename(
+                    None,
+                    content_disposition.as_ref().and_then(|cd| cd.filename.as_deref()),
+                    &metadata.final_url,
+                    mime_type.as_deref(),
+                );
+                let info = DownloadInfo {
+                    url: metadata.final_url.clone().into_url(),
+                    suggested_filename,
+                    mime_type,
+                    content_length,
+                };
+                let embedder_chan = script_thread.pipeline_to_embedder_sender();
+                let _ = embedder_chan.send(EmbedderMsg::DownloadEvent(
+                    self.webview_id,
+                    download_id,
+                    DownloadEvent::Started(info),
+                ));
+                self.active_download = Some(ActiveNavigationDownload {
+                    id: download_id,
+                    embedder_chan,
+                });
+                return;
+            }
+        }
 
         // <https://html.spec.whatwg.org/multipage/#create-navigation-params-by-fetching>
         // Step 21.9. Set responsePolicyContainer to the result of creating a
@@ -1604,6 +1698,21 @@ impl ParserContext {
     }
 
     pub(crate) fn process_response_chunk(&mut self, cx: &mut JSContext, payload: Bytes) {
+        if let Some(ref download) = self.active_download {
+            if !payload.is_empty() {
+                send_download_chunks(
+                    |event| {
+                        let _ = download.embedder_chan.send(EmbedderMsg::DownloadEvent(
+                            self.webview_id,
+                            download.id,
+                            event,
+                        ));
+                    },
+                    payload.as_ref(),
+                );
+            }
+            return;
+        }
         if self.is_synthesized_document {
             return;
         }
@@ -1635,10 +1744,21 @@ impl ParserContext {
     // Resource listeners are called via net_traits::Action::process, which handles submission for them
     pub(crate) fn process_response_eof(
         mut self,
+        script_thread: &ScriptThread,
         cx: &mut JSContext,
         status: Result<(), NetworkError>,
         timing: ResourceFetchTiming,
     ) {
+        if let Some(download) = self.active_download.take() {
+            let result = status.map_err(|err| format!("{err:?}"));
+            let _ = download.embedder_chan.send(EmbedderMsg::DownloadEvent(
+                self.webview_id,
+                download.id,
+                DownloadEvent::Finished(result),
+            ));
+            return;
+        }
+
         let parser = self.parser.as_ref().map(|parser| parser.root());
         if parser.as_ref().is_some_and(|parser| parser.aborted.get()) ||
             self.is_synthesized_document
@@ -1652,6 +1772,14 @@ impl ParserContext {
         }
 
         let Some(document) = self.document.as_ref().map(|document| document.root()) else {
+            if matches!(status, Err(NetworkError::LoadCancelled)) && !self.cancelled_load_notified {
+                self.cancelled_load_notified = true;
+                script_thread.abort_cancelled_load(
+                    self.webview_id,
+                    self.pipeline_id,
+                    self.parent_info.is_some(),
+                );
+            }
             return;
         };
 

@@ -47,6 +47,7 @@ use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMeth
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
 use crate::dom::bindings::codegen::Bindings::HTMLInputElementBinding::HTMLInputElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
+use crate::dom::bindings::codegen::Bindings::WindowBinding::ScrollBehavior;
 use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
@@ -1313,6 +1314,9 @@ impl TextControlElement for HTMLInputElement {
         self.sanitize_value(&mut value);
         self.update_related_validity_states(cx);
         self.update_placeholder_shown_state(cx.no_gc());
+        if self.upcast::<Node>().is_connected() {
+            self.schedule_ua_shadow_tree_update(cx);
+        }
         self.upcast::<Node>()
             .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
         self.maybe_queue_compositionend_event_for_interrupted_composition();
@@ -1328,15 +1332,81 @@ impl TextControlElement for HTMLInputElement {
                 self.value_dirty.set(true);
                 self.handle_text_content_changed(cx);
                 self.maybe_update_shared_selection();
+                self.scroll_caret_into_view(cx);
             },
             KeyReaction::DispatchCompositionEnd(text) => {
                 self.queue_composition_event(atom!("compositionend"), text);
                 self.maybe_update_shared_selection();
+                self.scroll_caret_into_view(cx);
             },
             KeyReaction::RedrawSelection => {
                 self.maybe_update_shared_selection();
+                self.scroll_caret_into_view(cx);
             },
             KeyReaction::Nothing => (),
+        }
+    }
+}
+
+impl HTMLInputElement {
+    /// Keep the active caret horizontally visible inside overflowing single-line text inputs.
+    fn scroll_caret_into_view(&self, cx: &mut JSContext) {
+        if !self.is_textual_or_password() ||
+            !self.upcast::<Node>().is_connected() ||
+            !self.upcast::<Element>().focus_state() ||
+            !self.owner_document().is_fully_active()
+        {
+            return;
+        }
+
+        let element = self.upcast::<Element>();
+        let client_width = element.ClientWidth(cx) as f32;
+        if client_width <= 0.0 {
+            return;
+        }
+        let scroll_width = element.ScrollWidth(cx) as f32;
+        let scroll_left = element.ScrollLeft(cx) as f32;
+
+        if scroll_width <= client_width {
+            if scroll_left > 0.0 {
+                self.owner_window().scroll_an_element(
+                    cx,
+                    element,
+                    0.0,
+                    0.0,
+                    ScrollBehavior::Instant,
+                );
+            }
+            return;
+        }
+
+        let (caret_chars, total_chars) = self.text_input.borrow().edit_point_and_total_char_offsets();
+        let max_scroll = (scroll_width - client_width).max(0.0);
+        let caret_x = if total_chars == 0 || caret_chars == 0 {
+            0.0
+        } else if caret_chars >= total_chars {
+            scroll_width
+        } else {
+            scroll_width * (caret_chars as f32 / total_chars as f32)
+        };
+
+        const CARET_MARGIN_PX: f32 = 2.0;
+        let new_scroll_left = if caret_x + CARET_MARGIN_PX > scroll_left + client_width {
+            (caret_x + CARET_MARGIN_PX - client_width).clamp(0.0, max_scroll)
+        } else if caret_x < scroll_left {
+            (caret_x - CARET_MARGIN_PX).clamp(0.0, max_scroll)
+        } else {
+            return;
+        };
+
+        if (new_scroll_left - scroll_left).abs() > 0.5 {
+            self.owner_window().scroll_an_element(
+                cx,
+                element,
+                new_scroll_left,
+                0.0,
+                ScrollBehavior::Instant,
+            );
         }
     }
 }
@@ -3083,8 +3153,9 @@ impl VirtualMethods for HTMLInputElement {
             .as_specific()
             .handle_event(cx, self, event);
 
-        if event.is::<InputEvent>() {
+        if event.is::<InputEvent>() && event.type_() == atom!("input") {
             self.value_changed(cx, event.IsTrusted());
+            self.scroll_caret_into_view(cx);
         }
 
         self.fire_value_change_events(cx, value_change_events);

@@ -416,6 +416,7 @@ impl ServoInner {
         self.paint.borrow_mut().perform_updates();
         self.run_pending_paint_callbacks();
         self.resend_accessibility_root_nodes_for_viewport_changes();
+        self.flush_scrollbar_cursor_overrides();
         self.send_new_frame_ready_messages();
         self.handle_delegate_errors();
         self.clean_up_destroyed_webview_handles();
@@ -453,6 +454,21 @@ impl ServoInner {
             if webview.take_accessibility_viewport_changed() {
                 webview.send_accessibility_root_node();
             }
+        }
+    }
+
+    /// Notify [`WebViewDelegate::notify_cursor_changed`] for any [`WebView`] whose native
+    /// overlay scrollbar cursor override changed during input handling, after releasing
+    /// `self.paint` borrows to prevent `RefCell` re-entrancy.
+    fn flush_scrollbar_cursor_overrides(&self) {
+        let webviews: Vec<WebView> = self
+            .webviews
+            .borrow()
+            .values()
+            .filter_map(WebView::from_weak_handle)
+            .collect();
+        for webview in webviews {
+            webview.flush_scrollbar_cursor_override();
         }
     }
 
@@ -704,6 +720,9 @@ impl ServoInner {
                 }
             },
             EmbedderMsg::NotifyFullscreenStateChanged(webview_id, fullscreen) => {
+                self.paint
+                    .borrow()
+                    .set_webview_fullscreen(webview_id, fullscreen);
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview
                         .delegate()
@@ -910,6 +929,13 @@ impl ServoInner {
             EmbedderMsg::AccessibilityTreeUpdate(webview_id, tree_update, epoch) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.process_accessibility_tree_update(tree_update, epoch);
+                }
+            },
+            EmbedderMsg::DownloadEvent(webview_id, id, event) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview
+                        .delegate()
+                        .notify_download_event(webview, id, event);
                 }
             },
         }

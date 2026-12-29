@@ -45,7 +45,7 @@ use embedder_traits::user_contents::{UserContentManagerId, UserContents, UserScr
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FocusSequenceNumber,
     InputEventOutcome, JavaScriptEvaluationError, JavaScriptEvaluationId, MediaSessionActionType,
-    ViewportDetails, WebDriverScriptCommand,
+    ScriptToEmbedderChan, ViewportDetails, WebDriverScriptCommand,
 };
 use encoding_rs::Encoding;
 use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
@@ -338,6 +338,9 @@ pub struct ScriptThread {
     background_hang_monitor: Box<dyn BackgroundHangMonitor>,
     /// A flag set to `true` by the BHM on exit, and checked from within the interrupt handler.
     closing: Arc<AtomicBool>,
+
+    /// Whether `ExitScriptThread` arrived while an active navigation download is still streaming.
+    pending_exit: Cell<bool>,
 
     /// A [`TimerScheduler`] used to schedule timers for this [`ScriptThread`]. Timers are handled
     /// in the [`ScriptThread`] event loop.
@@ -1007,6 +1010,7 @@ impl ScriptThread {
                     task_queue,
                     background_hang_monitor,
                     closing,
+                    pending_exit: Cell::new(false),
                     timer_scheduler: Default::default(),
                     js_runtime: Rc::new(runtime),
                     mutation_observers: Default::default(),
@@ -1530,13 +1534,23 @@ impl ScriptThread {
         let result = self.profile_event(category, message.pipeline_id(), || {
             match message {
                 MixedMessage::FromConstellation(ScriptThreadMessage::ExitScriptThread) => {
+                    if self.has_active_navigation_downloads() {
+                        self.pending_exit.set(true);
+                        return ControlFlow::Continue(());
+                    }
                     self.handle_exit_script_thread_msg(cx);
                     return ControlFlow::Break(());
                 },
                 MixedMessage::FromConstellation(inner) => {
                     self.handle_msg_from_constellation(cx, inner)
                 },
-                MixedMessage::FromScript(inner) => self.handle_msg_from_script(cx, inner),
+                MixedMessage::FromScript(inner) => {
+                    self.handle_msg_from_script(cx, inner);
+                    if self.pending_exit.get() && !self.has_active_navigation_downloads() {
+                        self.handle_exit_script_thread_msg(cx);
+                        return ControlFlow::Break(());
+                    }
+                },
                 #[cfg(feature = "devtools")]
                 MixedMessage::FromDevtools(inner) => self.handle_msg_from_devtools(cx, *inner),
                 MixedMessage::FromImageCache(inner) => self.handle_msg_from_image_cache(cx, inner),
@@ -3332,33 +3346,91 @@ impl ScriptThread {
         let is_204_205 = metadata.status.in_range(204..=205);
 
         if is_204_205 {
-            // If we have an existing window that is being navigated:
-            if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
-                let window_proxy = window.window_proxy();
-                // https://html.spec.whatwg.org/multipage/
-                // #navigating-across-documents:delaying-load-events-mode-2
-                if window_proxy.parent().is_some() {
-                    // The user agent must take this nested browsing context
-                    // out of the delaying load events mode
-                    // when this navigation algorithm later matures,
-                    // or when it terminates (whether due to having run all the steps,
-                    // or being canceled, or being aborted), whichever happens first.
-                    window_proxy.stop_delaying_load_events_mode();
-                }
-            }
-            self.senders
-                .pipeline_to_constellation_sender
-                .send((
-                    webview_id,
-                    pipeline_id,
-                    ScriptToConstellationMessage::AbortLoadUrl,
-                ))
-                .unwrap();
+            let is_subframe = self.incomplete_loads.borrow()[idx].parent_info.is_some();
+            self.abort_cancelled_load(webview_id, pipeline_id, is_subframe);
             return None;
         };
 
         let load = self.incomplete_loads.borrow_mut().remove(idx);
         Some(self.load(cx, metadata, load, origin, inherited_cookie_url))
+    }
+
+    pub(crate) fn pipeline_to_embedder_sender(&self) -> ScriptToEmbedderChan {
+        self.senders.pipeline_to_embedder_sender.clone()
+    }
+
+    fn has_active_navigation_downloads(&self) -> bool {
+        self.incomplete_parser_contexts
+            .0
+            .borrow()
+            .iter()
+            .any(|(_, context)| context.has_active_download())
+    }
+
+    /// Abort committing a pending navigation because its response is being streamed
+    /// directly to the embedder as a file download. Returns `false` if the pipeline
+    /// was already closed.
+    pub(crate) fn abort_load_for_download(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        is_subframe: bool,
+    ) -> bool {
+        if self.task_queue.is_pipeline_closed(&pipeline_id) {
+            return false;
+        }
+        self.abort_cancelled_load(webview_id, pipeline_id, is_subframe);
+        true
+    }
+
+    /// Clean up an incomplete load that was cancelled before headers committed (e.g.
+    /// blocked by a content blocker/DNR rule or diverted into a download), notifying
+    /// Constellation so neither the WebView nor a parent `<iframe>` hangs.
+    pub(crate) fn abort_cancelled_load(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        is_subframe: bool,
+    ) {
+        if self.task_queue.is_pipeline_closed(&pipeline_id) {
+            return;
+        }
+
+        let incomplete_idx = self
+            .incomplete_loads
+            .borrow()
+            .iter()
+            .position(|load| load.pipeline_id == pipeline_id);
+        if let Some(idx) = incomplete_idx {
+            self.incomplete_loads.borrow_mut().remove(idx);
+        }
+
+        if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
+            let window_proxy = window.window_proxy();
+            if window_proxy.parent().is_some() {
+                window_proxy.stop_delaying_load_events_mode();
+            }
+        }
+
+        if is_subframe {
+            // Send `LoadFinished` before `AbortLoadUrl` closes the pipeline so
+            // Constellation's `handle_subframe_load_finished` still finds the parent
+            // pipeline and releases `HTMLIFrameElement::load_blocker`.
+            let _ = self.senders.pipeline_to_constellation_sender.send((
+                webview_id,
+                pipeline_id,
+                ScriptToConstellationMessage::LoadFinished {
+                    aborted: true,
+                    initial_about_blank: false,
+                },
+            ));
+        }
+
+        let _ = self.senders.pipeline_to_constellation_sender.send((
+            webview_id,
+            pipeline_id,
+            ScriptToConstellationMessage::AbortLoadUrl,
+        ));
     }
 
     /// Handles a request for the window title.
@@ -3472,6 +3544,10 @@ impl ScriptThread {
     /// Handles a request to exit the script thread and shut down layout.
     fn handle_exit_script_thread_msg(&self, cx: &mut JSContext) {
         debug!("Exiting script thread.");
+
+        for (_, context) in self.incomplete_parser_contexts.0.borrow_mut().iter_mut() {
+            context.abort_active_download("Script thread exited");
+        }
 
         let mut webview_and_pipeline_ids = Vec::new();
         webview_and_pipeline_ids.extend(
@@ -4385,7 +4461,7 @@ impl ScriptThread {
                 );
             }
 
-            context.process_response_eof(cx, eof, timing);
+            context.process_response_eof(self, cx, eof, timing);
         }
     }
 
@@ -4513,6 +4589,7 @@ impl ScriptThread {
         context.set_about_base_url(about_base_url);
         context.process_response_chunk(cx, chunk.into());
         context.process_response_eof(
+            self,
             cx,
             Ok(()),
             ResourceFetchTiming::new(ResourceTimingType::None),
@@ -4560,6 +4637,7 @@ impl ScriptThread {
         context.set_about_base_url(about_base_url);
         context.process_response_chunk(cx, Bytes::copy_from_slice(&chunk));
         context.process_response_eof(
+            self,
             cx,
             Ok(()),
             ResourceFetchTiming::new(ResourceTimingType::None),

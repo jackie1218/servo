@@ -1699,6 +1699,7 @@ impl LayoutThread {
             fragment_tree,
             image_resolver.clone(),
             self.device().device_pixel_ratio(),
+            self.device().color_scheme(),
             reflow_request.highlighted_dom_node,
             &self.debug,
             paint_timing_handler,

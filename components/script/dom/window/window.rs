@@ -875,6 +875,22 @@ impl Window {
         nodes.remove();
     }
 
+    /// Remove stale pending layout/rasterization entries associated with `node`
+    /// when its backing image is evicted (e.g. inline `<svg>` re-serialization).
+    pub(crate) fn clear_pending_images_for_node(&self, node: &Node) {
+        self.pending_layout_images.borrow_mut().0.retain(|_, nodes| {
+            nodes.retain(|entry| &*entry.node != node);
+            !nodes.is_empty()
+        });
+        self.pending_images_for_rasterization
+            .borrow_mut()
+            .0
+            .retain(|_, nodes| {
+                nodes.retain(|entry| &**entry != node);
+                !nodes.is_empty()
+            });
+    }
+
     pub(crate) fn pending_image_notification(
         &self,
         response: PendingImageResponse,

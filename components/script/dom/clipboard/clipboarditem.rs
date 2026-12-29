@@ -134,6 +134,14 @@ impl ClipboardItem {
     ) -> DomRoot<ClipboardItem> {
         reflect_dom_object_with_proto(cx, Box::new(ClipboardItem::new_inherited()), window, proto)
     }
+
+    pub(super) fn representations(&self) -> std::cell::Ref<'_, Vec<Representation>> {
+        self.representations.borrow()
+    }
+
+    pub(super) fn presentation_style(&self) -> PresentationStyle {
+        *self.presentation_style.borrow()
+    }
 }
 
 impl ClipboardItemMethods<crate::DomTypeHolder> for ClipboardItem {

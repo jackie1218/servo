@@ -4,23 +4,39 @@
 
 //! Defines shared hyperlink behaviour for `<link>`, `<a>`, `<area>` and `<form>` elements.
 
+use bytes::Bytes;
+use content_security_policy::Violation;
+use embedder_traits::{
+    DownloadEvent, DownloadId, DownloadInfo, EmbedderMsg, ScriptToEmbedderChan,
+};
 use html5ever::local_name;
+use http::HeaderMap;
+use http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use js::context::JSContext;
 use malloc_size_of::malloc_size_of_is_0;
-use net_traits::ReferrerPolicy;
-use net_traits::request::Referrer;
+use mime::Mime;
+use net_traits::request::{
+    CredentialsMode, Destination, Initiator, Referrer, RequestBuilder, RequestId, RequestMode,
+};
+use net_traits::{FetchMetadata, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming};
+use percent_encoding::percent_decode_str;
+use servo_base::id::WebViewId;
 use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
+use servo_url::ServoUrl;
 use style::str::HTML_SPACE_CHARACTERS;
 
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::referrer_policy_for_element;
+use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlformelement::HTMLFormElement;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::node::NodeTraits;
 use crate::dom::types::Element;
 use crate::dom::window::windowproxy::WindowOpenType;
+use crate::fetch::network_listener::FetchResponseListener;
 use crate::navigation::navigate;
+use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 bitflags::bitflags! {
     /// Describes the different relations that can be specified on elements using the `rel`
@@ -516,3 +532,453 @@ pub(crate) fn hyperlink_referrer_policy(
     // Step 2: Return the current state of subject's referrerpolicy content attribute.
     referrer_policy_for_element(subject)
 }
+
+/// Maximum bytes emitted per `DownloadEvent::Data` IPC message (512 KiB).
+pub(crate) const MAX_DOWNLOAD_CHUNK_BYTES: usize = 512 * 1024;
+
+/// Parsed fields from an HTTP `Content-Disposition` header (RFC 6266 / RFC 5987).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ContentDisposition {
+    pub(crate) is_attachment: bool,
+    pub(crate) filename: Option<String>,
+}
+
+/// Emit raw download payload bytes in IPC-safe chunks of at most `MAX_DOWNLOAD_CHUNK_BYTES`.
+pub(crate) fn send_download_chunks(mut send: impl FnMut(DownloadEvent), bytes: &[u8]) {
+    for chunk in bytes.chunks(MAX_DOWNLOAD_CHUNK_BYTES) {
+        if !chunk.is_empty() {
+            send(DownloadEvent::Data(chunk.to_vec()));
+        }
+    }
+}
+
+/// Parse an RFC 6266 / RFC 5987 `Content-Disposition` header value.
+///
+/// Prefers `filename*=` (RFC 5987 extended parameter with charset + percent-encoding)
+/// over `filename=` when both are present.
+pub(crate) fn parse_content_disposition(header_value: &str) -> ContentDisposition {
+    let bytes = header_value.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0;
+
+    // Skip leading ASCII whitespace.
+    while pos < len && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+
+    // Read disposition type up to the first ';'.
+    let type_start = pos;
+    while pos < len && bytes[pos] != b';' {
+        pos += 1;
+    }
+    let disp_type = header_value[type_start..pos].trim();
+    let is_attachment = disp_type.eq_ignore_ascii_case("attachment");
+
+    let mut filename_plain: Option<String> = None;
+    let mut filename_star: Option<String> = None;
+
+    while pos < len {
+        // Advance past ';' and whitespace.
+        while pos < len && (bytes[pos] == b';' || bytes[pos].is_ascii_whitespace()) {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+
+        // Read parameter name up to '=' or ';'.
+        let name_start = pos;
+        while pos < len && bytes[pos] != b'=' && bytes[pos] != b';' {
+            pos += 1;
+        }
+        let param_name = header_value[name_start..pos].trim();
+        if pos >= len || bytes[pos] == b';' {
+            continue;
+        }
+
+        // Skip '=' and leading whitespace before value.
+        pos += 1;
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+
+        // Read parameter value (either quoted-string or token).
+        let value = if bytes[pos] == b'"' {
+            pos += 1;
+            let mut unescaped = String::new();
+            while pos < len {
+                let b = bytes[pos];
+                if b == b'\\' && pos + 1 < len {
+                    pos += 1;
+                    let ch = header_value[pos..].chars().next().unwrap();
+                    unescaped.push(ch);
+                    pos += ch.len_utf8();
+                } else if b == b'"' {
+                    pos += 1;
+                    break;
+                } else {
+                    let ch = header_value[pos..].chars().next().unwrap();
+                    unescaped.push(ch);
+                    pos += ch.len_utf8();
+                }
+            }
+            // Advance to next ';' if there are trailing characters after the closing quote.
+            while pos < len && bytes[pos] != b';' {
+                pos += 1;
+            }
+            unescaped
+        } else {
+            let val_start = pos;
+            while pos < len && bytes[pos] != b';' {
+                pos += 1;
+            }
+            header_value[val_start..pos].trim().to_string()
+        };
+
+        if param_name.eq_ignore_ascii_case("filename*") {
+            if let Some(decoded) = decode_rfc5987_ext_value(&value) && !decoded.is_empty() {
+                filename_star = Some(decoded);
+            }
+        } else if param_name.eq_ignore_ascii_case("filename") && !value.is_empty() {
+            filename_plain = Some(value);
+        }
+    }
+
+    ContentDisposition {
+        is_attachment,
+        filename: filename_star.or(filename_plain),
+    }
+}
+
+/// Decode an RFC 5987 `ext-value` (`charset'language'value-chars`).
+fn decode_rfc5987_ext_value(ext_value: &str) -> Option<String> {
+    let first_quote = ext_value.find('\'')?;
+    let charset = ext_value[..first_quote].trim();
+    let rest = &ext_value[first_quote + 1..];
+    let second_quote = rest.find('\'')?;
+    let encoded = &rest[second_quote + 1..];
+
+    let raw_bytes: Vec<u8> = percent_decode_str(encoded).collect();
+    if charset.eq_ignore_ascii_case("iso-8859-1") ||
+        charset.eq_ignore_ascii_case("latin1") ||
+        charset.eq_ignore_ascii_case("latin-1")
+    {
+        Some(raw_bytes.into_iter().map(|b| b as char).collect())
+    } else {
+        Some(String::from_utf8_lossy(&raw_bytes).into_owned())
+    }
+}
+
+pub(crate) fn extract_content_disposition(
+    headers: Option<&HeaderMap>,
+) -> Option<ContentDisposition> {
+    let header_value = headers?.get(CONTENT_DISPOSITION)?;
+    let raw = match header_value.to_str() {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => std::borrow::Cow::Owned(
+            header_value
+                .as_bytes()
+                .iter()
+                .map(|&b| b as char)
+                .collect::<String>(),
+        ),
+    };
+    Some(parse_content_disposition(&raw))
+}
+
+pub(crate) fn extract_content_length(headers: Option<&HeaderMap>) -> Option<u64> {
+    headers?
+        .get(CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+pub(crate) fn extract_mime_type(metadata: &Metadata) -> Option<String> {
+    if let Some(ct) = metadata.content_type.as_ref() {
+        let mime: Mime = ct.clone().into_inner().into();
+        return Some(mime.essence_str().to_string());
+    }
+    metadata
+        .headers
+        .as_ref()
+        .and_then(|headers| headers.get(CONTENT_TYPE))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<Mime>().ok())
+        .map(|mime| mime.essence_str().to_string())
+}
+
+fn extension_for_mime_type(mime_type: &str) -> Option<&'static str> {
+    let essence = mime_type.split(';').next().unwrap_or(mime_type).trim();
+    if essence.eq_ignore_ascii_case("application/json") || essence.ends_with("+json") {
+        Some("json")
+    } else if essence.eq_ignore_ascii_case("text/csv") {
+        Some("csv")
+    } else if essence.eq_ignore_ascii_case("text/plain") {
+        Some("txt")
+    } else if essence.eq_ignore_ascii_case("text/html") {
+        Some("html")
+    } else if essence.eq_ignore_ascii_case("application/pdf") {
+        Some("pdf")
+    } else if essence.eq_ignore_ascii_case("application/zip") {
+        Some("zip")
+    } else if essence.eq_ignore_ascii_case("application/gzip") ||
+        essence.eq_ignore_ascii_case("application/x-gzip")
+    {
+        Some("gz")
+    } else if essence.eq_ignore_ascii_case("image/png") {
+        Some("png")
+    } else if essence.eq_ignore_ascii_case("image/jpeg") {
+        Some("jpg")
+    } else if essence.eq_ignore_ascii_case("image/svg+xml") {
+        Some("svg")
+    } else if essence.eq_ignore_ascii_case("image/webp") {
+        Some("webp")
+    } else if essence.eq_ignore_ascii_case("image/gif") {
+        Some("gif")
+    } else if essence.eq_ignore_ascii_case("application/xml") ||
+        essence.eq_ignore_ascii_case("text/xml")
+    {
+        Some("xml")
+    } else if essence.eq_ignore_ascii_case("text/javascript") ||
+        essence.eq_ignore_ascii_case("application/javascript")
+    {
+        Some("js")
+    } else if essence.eq_ignore_ascii_case("text/css") {
+        Some("css")
+    } else {
+        mime_guess::get_mime_extensions_str(essence).and_then(|exts| exts.first().copied())
+    }
+}
+
+/// Resolve the suggested download filename using WHATWG priority:
+/// 1. Same-origin / `blob:` / `data:` `<a download="name">` attribute (if non-empty)
+/// 2. `Content-Disposition` `filename*=` / `filename=`
+/// 3. Final non-empty URL path segment (for non-`blob:` / non-`data:` URLs)
+/// 4. `"download"` + inferred MIME extension
+pub(crate) fn resolve_download_filename(
+    preferred_attr_filename: Option<&str>,
+    content_disposition_filename: Option<&str>,
+    url: &ServoUrl,
+    mime_type: Option<&str>,
+) -> Option<String> {
+    if let Some(name) = preferred_attr_filename && !name.is_empty() {
+        return Some(name.to_string());
+    }
+    if let Some(name) = content_disposition_filename && !name.is_empty() {
+        return Some(name.to_string());
+    }
+    if !matches!(url.scheme(), "blob" | "data") {
+        if let Some(segment) = url
+            .path_segments()
+            .and_then(|mut segments| segments.rfind(|s| !s.is_empty()))
+        {
+            let decoded = percent_decode_str(segment).decode_utf8_lossy().into_owned();
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    if let Some(ext) = mime_type.and_then(extension_for_mime_type) {
+        Some(format!("download.{ext}"))
+    } else {
+        Some("download".to_string())
+    }
+}
+
+struct DownloadFetchListener {
+    download_id: DownloadId,
+    webview_id: WebViewId,
+    embedder_chan: ScriptToEmbedderChan,
+    preferred_filename: Option<String>,
+    started: bool,
+    failed: bool,
+}
+
+impl DownloadFetchListener {
+    fn new(
+        webview_id: WebViewId,
+        embedder_chan: ScriptToEmbedderChan,
+        preferred_filename: Option<String>,
+    ) -> Self {
+        Self {
+            download_id: DownloadId::new(),
+            webview_id,
+            embedder_chan,
+            preferred_filename,
+            started: false,
+            failed: false,
+        }
+    }
+
+    fn send_event(&self, event: DownloadEvent) {
+        let _ = self.embedder_chan.send(EmbedderMsg::DownloadEvent(
+            self.webview_id,
+            self.download_id,
+            event,
+        ));
+    }
+}
+
+impl FetchResponseListener for DownloadFetchListener {
+    fn process_request_body(&mut self, _global: &GlobalScope, _request_id: RequestId) {}
+
+    fn process_response(
+        &mut self,
+        _cx: &mut JSContext,
+        _global: &GlobalScope,
+        _request_id: RequestId,
+        metadata: Result<FetchMetadata, NetworkError>,
+    ) {
+        match metadata {
+            Ok(meta) => {
+                let meta = meta.metadata();
+                let mime_type = extract_mime_type(meta);
+                let content_disposition = extract_content_disposition(meta.headers.as_deref());
+                let content_length = extract_content_length(meta.headers.as_deref());
+                let suggested_filename = resolve_download_filename(
+                    self.preferred_filename.as_deref(),
+                    content_disposition.as_ref().and_then(|cd| cd.filename.as_deref()),
+                    &meta.final_url,
+                    mime_type.as_deref(),
+                );
+                let info = DownloadInfo {
+                    url: meta.final_url.clone().into_url(),
+                    suggested_filename,
+                    mime_type,
+                    content_length,
+                };
+                self.started = true;
+                self.send_event(DownloadEvent::Started(info));
+            },
+            Err(err) => {
+                self.failed = true;
+                self.send_event(DownloadEvent::Finished(Err(format!("{err:?}"))));
+            },
+        }
+    }
+
+    fn process_response_chunk(
+        &mut self,
+        _cx: &mut JSContext,
+        _global: &GlobalScope,
+        _request_id: RequestId,
+        chunk: Bytes,
+    ) {
+        if self.failed || !self.started || chunk.is_empty() {
+            return;
+        }
+        send_download_chunks(|event| self.send_event(event), chunk.as_ref());
+    }
+
+    fn process_response_eof(
+        self,
+        _cx: &mut JSContext,
+        _global: &GlobalScope,
+        _request_id: RequestId,
+        response: Result<(), NetworkError>,
+        _timing: ResourceFetchTiming,
+    ) {
+        if self.failed {
+            return;
+        }
+        let result = response.map_err(|err| format!("{err:?}"));
+        self.send_event(DownloadEvent::Finished(result));
+    }
+
+    fn process_csp_violations(
+        &mut self,
+        _cx: &mut JSContext,
+        _global: &GlobalScope,
+        _request_id: RequestId,
+        _violations: Vec<Violation>,
+    ) {
+    }
+}
+
+/// <https://html.spec.whatwg.org/multipage/#downloading-hyperlinks>
+pub(crate) fn download_hyperlink(
+    _cx: &mut JSContext,
+    subject: &Element,
+    relations: LinkRelations,
+    hyperlink_suffix: Option<String>,
+) {
+    // Step 1: If subject cannot navigate, then return.
+    if subject.cannot_navigate() {
+        return;
+    }
+
+    let Some(mut href) = subject.get_attribute_string_value(&local_name!("href")) else {
+        return;
+    };
+    if let Some(ref suffix) = hyperlink_suffix {
+        href.push_str(suffix);
+    }
+
+    let document = subject.owner_document();
+    let Ok(url) = document.encoding_parse_a_url(&href) else {
+        return;
+    };
+
+    if url.scheme() == "javascript" {
+        return;
+    }
+
+    let window = document.window();
+    let global = window.as_global_scope();
+
+    // Synchronously retain the blob URL claim BEFORE returning to JS so that
+    // `a.click(); URL.revokeObjectURL(a.href);` cannot race against the async fetch.
+    let url_with_claim = if hyperlink_suffix.is_none() {
+        subject
+            .as_maybe_hyperlink()
+            .and_then(|hyperlink| hyperlink.get_url().borrow().clone())
+            .filter(|claim| claim.as_str() == url.as_str())
+            .unwrap_or_else(|| ensure_blob_referenced_by_url_is_kept_alive(global, url.clone()))
+    } else {
+        ensure_blob_referenced_by_url_is_kept_alive(global, url.clone())
+    };
+
+    // Honor the `download` attribute filename per WHATWG spec for same-origin, `blob:`,
+    // and `data:` URLs; ignore it for cross-origin HTTP(S) URLs.
+    let download_attr = subject
+        .get_attribute_string_value(&local_name!("download"))
+        .unwrap_or_default();
+    let allow_attr_filename = matches!(url.scheme(), "blob" | "data") ||
+        url.origin() == *document.origin().immutable();
+    let preferred_filename = if allow_attr_filename && !download_attr.is_empty() {
+        Some(download_attr)
+    } else {
+        None
+    };
+
+    let referrer_policy = hyperlink_referrer_policy(subject, relations);
+    let referrer = if referrer_policy == ReferrerPolicy::NoReferrer {
+        Referrer::NoReferrer
+    } else {
+        global.get_referrer()
+    };
+
+    let request_builder = RequestBuilder::new(Some(window.webview_id()), url_with_claim, referrer)
+        .initiator(Initiator::Download)
+        .destination(Destination::None)
+        .mode(RequestMode::NoCors)
+        .credentials_mode(CredentialsMode::Include)
+        .referrer_policy(referrer_policy)
+        .origin(document.origin().immutable().clone())
+        .pipeline_id(Some(window.pipeline_id()));
+
+    debug!("downloading hyperlink {}", url);
+    let listener = DownloadFetchListener::new(
+        window.webview_id(),
+        global.script_to_embedder_chan().clone(),
+        preferred_filename,
+    );
+    document.fetch_background(request_builder, listener);
+}
+

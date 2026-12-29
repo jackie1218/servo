@@ -879,7 +879,7 @@ impl ImageCacheStore {
         &mut self,
         image_id: &PendingImageId,
         device_size: &DeviceIntSize,
-    ) {
+    ) -> Vec<(PipelineId, ImageCacheResponseCallback)> {
         if let Some(entry) = self
             .rasterized_vector_images
             .remove(&(*image_id, *device_size))
@@ -898,12 +898,14 @@ impl ImageCacheStore {
                 // KeyCache that it was evicted.
                 self.evict_image_from_keycache(image_id, device_size);
             }
+            entry.listeners
         } else {
             // If there is no corresponding rasterized_vector_image result,
             // then the vector image is either being rasterized or is in
             // self.store.key_cache.pending_image_keys. Either way, we need to notify the
             // KeyCache that it was evicted.
             self.evict_image_from_keycache(image_id, device_size);
+            Vec::new()
         }
     }
 
@@ -1360,18 +1362,41 @@ impl ImageCache for ImageCacheImpl {
     }
 
     fn evict_rasterized_image(&self, svg_id: &Uuid) {
-        let mut store = self.store.lock();
-        if let Some(mapped_image_id) = self.svg_id_image_id_map.lock().remove(svg_id) {
-            store.pending_loads.remove(&mapped_image_id);
-            store.vector_images.remove(&mapped_image_id);
-            let images_to_remove = store
-                .rasterized_vector_images
-                .keys()
-                .filter(|(id, _size)| *id == mapped_image_id)
-                .cloned()
-                .collect::<Vec<_>>();
-            for (id, requested_size) in images_to_remove {
-                store.remove_rasterized_vector_image(&id, &requested_size);
+        let mut evicted_load_listeners = Vec::new();
+        let mut evicted_raster_listeners = Vec::new();
+        {
+            let mut store = self.store.lock();
+            if let Some(mapped_image_id) = self.svg_id_image_id_map.lock().remove(svg_id) {
+                if let Some(pending_load) = store.pending_loads.remove(&mapped_image_id) {
+                    evicted_load_listeners = pending_load.listeners;
+                }
+                store.vector_images.remove(&mapped_image_id);
+                let images_to_remove = store
+                    .rasterized_vector_images
+                    .keys()
+                    .filter(|(id, _size)| *id == mapped_image_id)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for (id, requested_size) in images_to_remove {
+                    let listeners = store.remove_rasterized_vector_image(&id, &requested_size);
+                    if !listeners.is_empty() {
+                        evicted_raster_listeners.push((id, requested_size, listeners));
+                    }
+                }
+            }
+        }
+        for listener in evicted_load_listeners {
+            listener.respond(ImageResponse::FailedToLoadOrDecode);
+        }
+        for (image_id, requested_size, listeners) in evicted_raster_listeners {
+            for (pipeline_id, callback) in listeners {
+                callback(ImageCacheResponseMessage::VectorImageRasterizationComplete(
+                    RasterizationCompleteResponse {
+                        pipeline_id,
+                        image_id,
+                        requested_size,
+                    },
+                ));
             }
         }
     }

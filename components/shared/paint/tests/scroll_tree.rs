@@ -217,3 +217,73 @@ fn test_scroll_tree_chain_through_overflow_hidden() {
         Some(LayoutVector2D::new(0.0, 0.0))
     );
 }
+
+#[test]
+fn test_scroll_range_ltr_and_rtl_and_scrollable_node_info() {
+    use webrender_api::units::{LayoutPoint, LayoutRect};
+
+    let mut scroll_tree = ScrollTree::default();
+    let pipeline_id = PipelineId(1, 1);
+
+    // RTL container: content_rect extends to negative x [-400, 100] inside scrollport [0, 100].
+    let external_id = ExternalScrollId(7, pipeline_id);
+    let node_id = scroll_tree.add_scroll_tree_node(
+        None,
+        SpatialTreeNodeInfo::Scroll(ScrollableNodeInfo {
+            external_id,
+            content_rect: LayoutRect::new(
+                LayoutPoint::new(-400.0, 0.0),
+                LayoutPoint::new(100.0, 500.0),
+            ),
+            clip_rect: LayoutRect::new(LayoutPoint::new(0.0, 0.0), LayoutPoint::new(100.0, 200.0)),
+            scroll_sensitivity: AxesScrollSensitivity {
+                x: ScrollType::Script | ScrollType::InputEvents,
+                y: ScrollType::Script | ScrollType::InputEvents,
+            },
+            touch_action: TouchAction::Auto,
+            offset: LayoutVector2D::zero(),
+            offset_changed: Cell::new(false),
+        }),
+    );
+
+    let info = scroll_tree
+        .scrollable_node_info(node_id)
+        .expect("should locate scroll node");
+    let (min_range, max_range) = info.scroll_range();
+    assert_eq!(min_range, LayoutVector2D::new(-400.0, 0.0));
+    assert_eq!(max_range, LayoutVector2D::new(0.0, 300.0));
+
+    // Out-of-bounds index returns None safely.
+    assert!(
+        scroll_tree
+            .scrollable_node_info(ScrollTreeNodeId { index: 999 })
+            .is_none()
+    );
+}
+
+#[test]
+fn test_scrollbar_hit_tag_preserves_touch_action() {
+    use embedder_traits::{
+        SCROLLBAR_HIT_HORIZONTAL, SCROLLBAR_HIT_VERTICAL, decode_scrollbar_hit_is_vertical,
+    };
+
+    for action in [
+        TouchAction::Auto,
+        TouchAction::PanX,
+        TouchAction::PanY,
+        TouchAction::None,
+    ] {
+        let plain = action.encode();
+        assert_eq!(TouchAction::decode(plain), action);
+        assert_eq!(decode_scrollbar_hit_is_vertical(plain), None);
+
+        let vertical = plain | SCROLLBAR_HIT_VERTICAL;
+        assert_eq!(TouchAction::decode(vertical), action);
+        assert_eq!(decode_scrollbar_hit_is_vertical(vertical), Some(true));
+
+        let horizontal = plain | SCROLLBAR_HIT_HORIZONTAL;
+        assert_eq!(TouchAction::decode(horizontal), action);
+        assert_eq!(decode_scrollbar_hit_is_vertical(horizontal), Some(false));
+    }
+}
+

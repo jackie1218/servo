@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use cssparser::match_ignore_ascii_case;
+use embedder_traits::{ClipboardAction, InputEventResult};
 use js::context::JSContext;
 use script_bindings::inheritance::Castable;
 
@@ -119,6 +120,25 @@ impl Document {
         if is_command_listed_in_miscellaneous_section(command_name) {
             return Some(selection);
         }
+        if matches!(command_name, CommandName::Copy | CommandName::Cut) {
+            if !self.window().has_transient_activation() {
+                return None;
+            }
+            if command_name == CommandName::Cut {
+                let focused_node = self.focus_handler().focused_area().dom_anchor(self);
+                let editing_context = self.editing_context(cx.no_gc(), &focused_node);
+                if !editing_context.cutting_enabled() {
+                    let has_editable_selection = selection.active_range(cx).is_some_and(|range| {
+                        range.start_container().editing_host_of().is_some() &&
+                            range.end_container().editing_host_of().is_some()
+                    });
+                    if !has_editable_selection {
+                        return None;
+                    }
+                }
+            }
+            return Some(selection);
+        }
         // > The other commands defined here are enabled if the active range is not null,
         let range = selection.active_range(cx)?;
         // > its start node is either editable or an editing host,
@@ -154,7 +174,9 @@ impl Document {
         Some(match_ignore_ascii_case! { &command_id.str(),
             "backcolor" => CommandName::BackColor,
             "bold" => CommandName::Bold,
+            "copy" => CommandName::Copy,
             "createlink" => CommandName::CreateLink,
+            "cut" => CommandName::Cut,
             "delete" => CommandName::Delete,
             "defaultparagraphseparator" => CommandName::DefaultParagraphSeparator,
             "fontname" => CommandName::FontName,
@@ -276,6 +298,18 @@ impl DocumentExecCommandSupport for Document {
         let Some((command, mut selection)) = self.check_support_and_enabled(cx, &command_id) else {
             return false;
         };
+        if matches!(command, CommandName::Copy | CommandName::Cut) {
+            let focused_node = self.focus_handler().focused_area().dom_anchor(self);
+            let editing_context = self.editing_context(cx.no_gc(), &focused_node);
+            let action = if command == CommandName::Copy {
+                ClipboardAction::Copy
+            } else {
+                ClipboardAction::Cut
+            };
+            let result = self.handle_script_clipboard_action(cx, &editing_context, action);
+            return result.contains(InputEventResult::Consumed) ||
+                result.contains(InputEventResult::DefaultPrevented);
+        }
         // Step 4. If command is not in the Miscellaneous commands section:
         let affected_editing_host = if !is_command_listed_in_miscellaneous_section(command) {
             // Step 4.1. Let affected editing host be the editing host that is an inclusive ancestor

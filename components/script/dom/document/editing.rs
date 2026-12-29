@@ -112,19 +112,40 @@ impl Document {
         editing_context: &EditingContext,
         action: ClipboardAction,
     ) -> InputEventResult {
+        self.handle_clipboard_action_inner(cx, editing_context, action, false)
+    }
+
+    /// Script-triggered variant of [`Self::handle_clipboard_action`] used by
+    /// `document.execCommand("copy" | "cut")`.
+    pub(crate) fn handle_script_clipboard_action(
+        &self,
+        cx: &mut JSContext,
+        editing_context: &EditingContext,
+        action: ClipboardAction,
+    ) -> InputEventResult {
+        self.handle_clipboard_action_inner(cx, editing_context, action, true)
+    }
+
+    fn handle_clipboard_action_inner(
+        &self,
+        cx: &mut JSContext,
+        editing_context: &EditingContext,
+        action: ClipboardAction,
+        script_triggered: bool,
+    ) -> InputEventResult {
         let clipboard_event_type = match action {
             ClipboardAction::Copy => ClipboardEventType::Copy,
             ClipboardAction::Cut => ClipboardEventType::Cut,
             ClipboardAction::Paste => ClipboardEventType::Paste,
         };
 
-        // The script_triggered flag is set if the action runs because of a script, e.g. document.execCommand()
-        let script_triggered = false;
-
         // The script_may_access_clipboard flag is set
         // if action is paste and the script thread is allowed to read from clipboard or
         // if action is copy or cut and the script thread is allowed to modify the clipboard
-        let script_may_access_clipboard = false;
+        let script_may_access_clipboard = match action {
+            ClipboardAction::Copy | ClipboardAction::Cut => self.window().has_transient_activation(),
+            ClipboardAction::Paste => false,
+        };
 
         // Step 1. If the script-triggered flag is set and the script-may-access-clipboard flag is unset
         if script_triggered && !script_may_access_clipboard {
@@ -941,7 +962,7 @@ pub(crate) fn editing_action_from_keyboard_event(
         })
         .optional_shortcut(cfg!(target_os = "macos"), Modifiers::CONTROL, 'E', || {
             Some(EditingAction::MoveCursor(
-                EditingDirection::Backward,
+                EditingDirection::Forward,
                 EditingMotion::LineStartOrEnd,
                 update_selection,
             ))

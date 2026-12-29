@@ -249,6 +249,15 @@ impl<'dom> LayoutDom<'dom, Node> {
 
     #[expect(unsafe_code)]
     pub(crate) fn selection_for_text_node(&self) -> Option<RangeAny<Utf32CodeUnits>> {
+        if self.parent_node_ref().is_some_and(|parent| {
+            matches!(
+                parent.implemented_pseudo_element(),
+                Some(PseudoElement::Placeholder)
+            )
+        }) {
+            return None;
+        }
+
         if let Some(shadow_root) = self.containing_shadow_root_for_layout() {
             let host = shadow_root.get_host_for_layout();
             if let Some(input) = host.downcast::<HTMLInputElement>() {
@@ -282,7 +291,7 @@ impl<'dom> LayoutDom<'dom, Node> {
 
     pub(crate) fn text_node_paints_caret(&self) -> bool {
         self.parent_node_ref()
-            .is_some_and(|parent| parent.is_text_container_of_single_line_input()) ||
+            .is_some_and(|parent| parent.is_single_line_text_inner_editor()) ||
             (self
                 .unsafe_get()
                 .get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION) &&
@@ -292,9 +301,14 @@ impl<'dom> LayoutDom<'dom, Node> {
     }
 
     pub(crate) fn text_node_needs_caret_placeholder(&self) -> bool {
-        // TODO: Add support for `contenteditable`.
         self.parent_node_ref()
-            .is_some_and(|parent| parent.is_text_container_of_single_line_input())
+            .is_some_and(|parent| parent.is_single_line_text_inner_editor()) ||
+            (self
+                .unsafe_get()
+                .get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION) &&
+                self.owner_doc_for_layout()
+                    .visible_selection_for_layout()
+                    .is_some_and(|selection| selection.paints_caret_for_layout()))
     }
 
     pub(crate) fn replaced_is_selected(&self) -> bool {

@@ -556,6 +556,13 @@ impl<T: ClipboardProvider> TextInput<T> {
         RangeAny::new(start, end)
     }
 
+    /// Return `(caret_char_offset, total_char_count)` in UTF-32 code units.
+    pub(crate) fn edit_point_and_total_char_offsets(&self) -> (usize, usize) {
+        let caret = self.rope.index_to_character_offset(self.edit_point).0 as usize;
+        let total = self.rope.index_to_character_offset(self.rope.last_index()).0 as usize;
+        (caret, total)
+    }
+
     /// The state of the current selection. Can be used to compare whether selection state has changed.
     pub(crate) fn selection_state(&self) -> SelectionState {
         SelectionState {

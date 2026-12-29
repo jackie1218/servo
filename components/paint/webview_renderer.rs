@@ -8,20 +8,20 @@ use std::rc::Rc;
 
 use crossbeam_channel::Sender;
 use embedder_traits::{
-    AnimationState, InputEvent, InputEventAndId, InputEventId, InputEventResult,
-    PaintHitTestResult, Scroll, TouchAction, TouchEvent, TouchEventType, ViewportDetails,
-    WebViewPoint, WheelEvent,
+    AnimationState, InputEvent, InputEventAndId, InputEventId, InputEventResult, MouseButton,
+    MouseButtonAction, PaintHitTestResult, Scroll, TouchAction, TouchEvent, TouchEventType,
+    ViewportDetails, WebViewPoint, WheelEvent, decode_scrollbar_hit_is_vertical,
 };
 use euclid::{Box2D, Rect, Scale, Size2D, Vector2D};
 use log::{debug, warn};
 use malloc_size_of::MallocSizeOf;
-use paint_api::display_list::ScrollType;
+use paint_api::display_list::{ScrollType, ScrollbarAxis, ScrollbarPaintInfo};
 use paint_api::viewport_description::{
     DEFAULT_PAGE_ZOOM, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM, ViewportDescription,
 };
 use paint_api::{PipelineExitSource, SendableFrameTree, WebViewTrait};
 use rustc_hash::FxHashMap;
-use servo_base::id::{PipelineId, WebViewId};
+use servo_base::id::{PipelineId, ScrollTreeNodeId, WebViewId};
 use servo_constellation_traits::{
     EmbedderToConstellationMessage, ScrollStateUpdate, WindowSizeType,
 };
@@ -29,8 +29,8 @@ use servo_geometry::{DeviceIndependentPixel, FastLayoutTransform, au_rect_to_f32
 use style_traits::CSSPixel;
 use webrender::RenderApi;
 use webrender_api::units::{
-    Au, DevicePixel, DevicePoint, DeviceRect, DeviceVector2D, LayoutTransform, LayoutVector2D,
-    RectExt,
+    Au, DevicePixel, DevicePoint, DeviceRect, DeviceVector2D, LayoutPoint, LayoutTransform,
+    LayoutVector2D, RectExt, WorldPoint,
 };
 use webrender_api::{DocumentId, ExternalScrollId, PropertyBindingKey, ScrollLocation};
 
@@ -39,6 +39,7 @@ use crate::painter::Painter;
 use crate::pinch_zoom::PinchZoom;
 use crate::pipeline_details::PipelineDetails;
 use crate::refresh_driver::BaseRefreshDriver;
+use crate::scrollbar::{self, ActiveScrollbarDrag, ScrollbarId, ScrollbarInteractionState};
 use crate::touch::{
     MoveDispatch, PanPolicyInput, PendingTouchInputEvent, TouchHandler, TouchIdMoveTracking,
     TouchMoveAllowed, TouchSequenceState,
@@ -100,6 +101,12 @@ pub(crate) struct WebViewRenderer {
     pub pipelines: FxHashMap<PipelineId, PipelineDetails>,
     /// Pending scroll/zoom events.
     pending_scroll_zoom_events: Vec<ScrollZoomEvent>,
+    /// Local APZ scroll updates initiated by native overlay scrollbar drag/track-click.
+    pending_scrollbar_scrolls: Vec<ScrollResult>,
+    /// Hover/drag/modifier interaction state for native overlay scrollbars.
+    pub(crate) scrollbar_state: ScrollbarInteractionState,
+    /// Whether this WebView is currently in fullscreen mode (hides root overlay scrollbars).
+    pub(crate) is_fullscreen: bool,
     /// A map of pending wheel events. These are events that have been sent to script,
     /// but are waiting for processing. When they are handled by script, they may trigger
     /// scroll events depending on whether `preventDefault()` was called on the event.
@@ -159,6 +166,9 @@ impl WebViewRenderer {
             pipelines: Default::default(),
             touch_handler: TouchHandler::new(webview_id),
             pending_scroll_zoom_events: Default::default(),
+            pending_scrollbar_scrolls: Default::default(),
+            scrollbar_state: ScrollbarInteractionState::default(),
+            is_fullscreen: false,
             pending_wheel_events: Default::default(),
             page_zoom: DEFAULT_PAGE_ZOOM,
             pinch_zoom: PinchZoom::new(rect),
@@ -206,6 +216,10 @@ impl WebViewRenderer {
             return false;
         }
 
+        if new_value {
+            self.clear_scrollbar_interaction();
+        }
+
         let _ = self.embedder_to_constellation_sender.send(
             EmbedderToConstellationMessage::SetWebViewHidden(self.id, new_value),
         );
@@ -249,6 +263,7 @@ impl WebViewRenderer {
         pipeline.get_mut().lcp_candidates.clear();
 
         pipeline.remove_entry();
+        self.clear_scrollbar_interaction_for_pipeline(pipeline_id);
         true
     }
 
@@ -261,6 +276,7 @@ impl WebViewRenderer {
                 "Updating webview ({:?}) from pipeline {:?} to {:?}",
                 3, old_pipeline_id, self.root_pipeline_id
             );
+            self.clear_scrollbar_interaction();
         }
 
         self.set_frame_tree_on_pipeline_details(frame_tree, None);
@@ -374,6 +390,13 @@ impl WebViewRenderer {
     }
 
     pub(crate) fn for_each_connected_pipeline(&self, callback: &mut impl FnMut(&PipelineDetails)) {
+        self.for_each_connected_pipeline_with_id(&mut |_, details| callback(details));
+    }
+
+    pub(crate) fn for_each_connected_pipeline_with_id(
+        &self,
+        callback: &mut impl FnMut(PipelineId, &PipelineDetails),
+    ) {
         if let Some(root_pipeline_id) = self.root_pipeline_id {
             self.for_each_connected_pipeline_internal(root_pipeline_id, callback);
         }
@@ -382,14 +405,404 @@ impl WebViewRenderer {
     fn for_each_connected_pipeline_internal(
         &self,
         pipeline_id: PipelineId,
-        callback: &mut impl FnMut(&PipelineDetails),
+        callback: &mut impl FnMut(PipelineId, &PipelineDetails),
     ) {
         let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
             return;
         };
-        callback(pipeline);
+        callback(pipeline_id, pipeline);
         for child_pipeline_id in &pipeline.children {
             self.for_each_connected_pipeline_internal(*child_pipeline_id, callback);
+        }
+    }
+
+    fn set_scrollbar_cursor_override(&mut self, active: bool) {
+        if self.scrollbar_state.cursor_override_active != active {
+            self.scrollbar_state.cursor_override_active = active;
+            self.webview.set_scrollbar_cursor_override(active);
+        }
+    }
+
+    pub(crate) fn clear_scrollbar_interaction(&mut self) {
+        let changed = self.scrollbar_state.hovered.take().is_some() ||
+            self.scrollbar_state.active_drag.take().is_some();
+        self.scrollbar_state.shift_pressed = false;
+        self.set_scrollbar_cursor_override(false);
+        if changed {
+            self.scrollbar_state.dirty = true;
+        }
+    }
+
+    fn clear_scrollbar_interaction_for_pipeline(&mut self, pipeline_id: PipelineId) {
+        let mut changed = false;
+        if self
+            .scrollbar_state
+            .hovered
+            .is_some_and(|id| id.pipeline_id == pipeline_id)
+        {
+            self.scrollbar_state.hovered = None;
+            changed = true;
+        }
+        if self
+            .scrollbar_state
+            .active_drag
+            .is_some_and(|drag| drag.id.pipeline_id == pipeline_id)
+        {
+            self.scrollbar_state.active_drag = None;
+            changed = true;
+        }
+        if self.scrollbar_state.hovered.is_none() && self.scrollbar_state.active_drag.is_none() {
+            self.set_scrollbar_cursor_override(false);
+        }
+        if changed {
+            self.scrollbar_state.dirty = true;
+        }
+    }
+
+    pub(crate) fn set_fullscreen(&mut self, fullscreen: bool) -> bool {
+        if self.is_fullscreen == fullscreen {
+            return false;
+        }
+        self.is_fullscreen = fullscreen;
+        if fullscreen {
+            self.clear_scrollbar_interaction();
+        }
+        self.scrollbar_state.dirty = true;
+        true
+    }
+
+    pub(crate) fn set_shift_pressed(&mut self, pressed: bool) {
+        self.scrollbar_state.shift_pressed = pressed;
+    }
+
+    pub(crate) fn take_pending_scrollbar_scrolls(&mut self) -> Vec<ScrollResult> {
+        std::mem::take(&mut self.pending_scrollbar_scrolls)
+    }
+
+    pub(crate) fn take_scrollbar_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.scrollbar_state.dirty, false)
+    }
+
+    fn find_scrollbar(&self, id: ScrollbarId) -> Option<ScrollbarPaintInfo> {
+        let details = self.pipelines.get(&id.pipeline_id)?;
+        details
+            .scrollbars
+            .iter()
+            .copied()
+            .find(|sb| sb.external_scroll_id == id.external_scroll_id && sb.axis == id.axis)
+    }
+
+    fn hit_test_scrollbar(
+        &self,
+        render_api: &RenderApi,
+        point: DevicePoint,
+    ) -> Option<(ScrollbarId, ScrollbarPaintInfo, LayoutPoint)> {
+        let world_point = WorldPoint::from_untyped(point.to_untyped());
+        let results = render_api.hit_test(self.webrender_document, world_point);
+        let item = results.items.first()?;
+        let is_vertical = decode_scrollbar_hit_is_vertical(item.tag.1)?;
+        let axis = if is_vertical {
+            ScrollbarAxis::Vertical
+        } else {
+            ScrollbarAxis::Horizontal
+        };
+        let pipeline_id: PipelineId = item.pipeline.into();
+        let external_scroll_id = ExternalScrollId(item.tag.0, item.pipeline);
+        let details = self.pipelines.get(&pipeline_id)?;
+        let sb = details
+            .scrollbars
+            .iter()
+            .copied()
+            .find(|sb| sb.external_scroll_id == external_scroll_id && sb.axis == axis)?;
+        if self.is_fullscreen && sb.is_root {
+            return None;
+        }
+        let root_to_node = details
+            .scroll_tree
+            .cumulative_root_to_node_transform(sb.parent_scroll_node_id)?;
+        let point_in_pipeline = LayoutPoint::from_untyped(item.point_in_viewport.to_untyped());
+        let point_in_node = root_to_node.project_point2d(point_in_pipeline)?;
+        let id = ScrollbarId {
+            pipeline_id,
+            external_scroll_id,
+            axis,
+        };
+        Some((id, sb, point_in_node))
+    }
+
+    fn project_device_point_to_scrollbar_node(
+        &self,
+        mut pipeline_id: PipelineId,
+        parent_scroll_node_id: ScrollTreeNodeId,
+        device_point: DevicePoint,
+    ) -> Option<LayoutPoint> {
+        let details = self.pipelines.get(&pipeline_id)?;
+        let mut transform = details
+            .scroll_tree
+            .cumulative_node_to_root_transform(parent_scroll_node_id);
+        while Some(pipeline_id) != self.root_pipeline_id {
+            let (parent_pipeline_id, parent_details) = self.parent_pipeline(pipeline_id)?;
+            let (iframe_spatial_node, iframe_rect) =
+                parent_details.iframes.get(&(pipeline_id.into()))?;
+            let pipeline_transform = parent_details
+                .scroll_tree
+                .cumulative_node_to_root_transform(*iframe_spatial_node);
+            transform = transform
+                .then_translate(iframe_rect.top_left().to_vector())
+                .then(&pipeline_transform);
+            pipeline_id = parent_pipeline_id;
+        }
+        let full_forward = transform.to_transform().then(&self.root_transform());
+        let inverse = full_forward.inverse()?;
+        inverse.transform_point2d(LayoutPoint::from_untyped(device_point.to_untyped()))
+    }
+
+    fn apply_scrollbar_offset(
+        &mut self,
+        id: ScrollbarId,
+        sb: ScrollbarPaintInfo,
+        new_axis_offset: f32,
+    ) -> bool {
+        let Some(details) = self.pipelines.get_mut(&id.pipeline_id) else {
+            return false;
+        };
+        let Some(scroll_info) = details
+            .scroll_tree
+            .scrollable_node_info(sb.scroll_tree_node_id)
+        else {
+            return false;
+        };
+        let mut target_offset = scroll_info.offset;
+        match sb.axis {
+            ScrollbarAxis::Vertical => target_offset.y = new_axis_offset,
+            ScrollbarAxis::Horizontal => target_offset.x = new_axis_offset,
+        }
+        let Some(applied_offset) = details
+            .scroll_tree
+            .set_scroll_offset_for_node_with_external_scroll_id(
+                id.external_scroll_id,
+                target_offset,
+                ScrollType::InputEvents,
+            )
+        else {
+            return false;
+        };
+        self.pending_scrollbar_scrolls.push(ScrollResult {
+            hit_test_result: PaintHitTestResult {
+                pipeline_id: id.pipeline_id,
+                point_in_viewport: Default::default(),
+                external_scroll_id: id.external_scroll_id,
+                touch_action: TouchAction::Auto,
+            },
+            external_scroll_id: id.external_scroll_id,
+            offset: applied_offset,
+        });
+        self.scrollbar_state.dirty = true;
+        self.send_scroll_positions_to_layout_for_pipeline(id.pipeline_id, id.external_scroll_id);
+        true
+    }
+
+    /// Inspect `event` for native overlay scrollbar hover, thumb drag, track page-jump,
+    /// direct jump (middle click / Shift+Left), or wheel suppression while dragging.
+    /// Returns `true` when the event was consumed locally by the scrollbar.
+    fn try_handle_scrollbar_input_event(
+        &mut self,
+        render_api: &RenderApi,
+        event: &InputEvent,
+    ) -> bool {
+        match event {
+            InputEvent::MouseMove(mouse_move) => {
+                if let Some(drag) = self.scrollbar_state.active_drag {
+                    let Some(sb) = self.find_scrollbar(drag.id) else {
+                        self.scrollbar_state.active_drag = None;
+                        self.set_scrollbar_cursor_override(false);
+                        self.scrollbar_state.dirty = true;
+                        return true;
+                    };
+                    let Some((min_s, max_s)) = self
+                        .pipelines
+                        .get(&drag.id.pipeline_id)
+                        .and_then(|d| d.scroll_tree.scrollable_node_info(sb.scroll_tree_node_id))
+                        .map(|info| {
+                            let (min_r, max_r) = info.scroll_range();
+                            (
+                                scrollbar::axis_value(sb.axis, min_r),
+                                scrollbar::axis_value(sb.axis, max_r),
+                            )
+                        })
+                    else {
+                        self.scrollbar_state.active_drag = None;
+                        self.set_scrollbar_cursor_override(false);
+                        self.scrollbar_state.dirty = true;
+                        return true;
+                    };
+
+                    let device_point = mouse_move
+                        .point
+                        .as_device_point(self.device_pixels_per_page_pixel());
+                    if let Some(node_point) = self.project_device_point_to_scrollbar_node(
+                        drag.id.pipeline_id,
+                        sb.parent_scroll_node_id,
+                        device_point,
+                    ) {
+                        let cur_axis_pos = scrollbar::point_axis_value(sb.axis, node_point);
+                        let target = scrollbar::drag_target_offset(
+                            drag.grab_scroll_offset,
+                            drag.grab_axis_pos,
+                            cur_axis_pos,
+                            min_s,
+                            max_s,
+                            sb.max_thumb_travel,
+                        );
+                        self.apply_scrollbar_offset(drag.id, sb, target);
+                    }
+                    return true;
+                }
+
+                if mouse_move.is_compatibility_event_for_touch {
+                    return false;
+                }
+
+                let device_point = mouse_move
+                    .point
+                    .as_device_point(self.device_pixels_per_page_pixel());
+                if let Some((id, _, _)) = self.hit_test_scrollbar(render_api, device_point) {
+                    if self.scrollbar_state.hovered != Some(id) {
+                        self.scrollbar_state.hovered = Some(id);
+                        self.scrollbar_state.dirty = true;
+                    }
+                    self.set_scrollbar_cursor_override(true);
+                    true
+                } else {
+                    if self.scrollbar_state.hovered.take().is_some() {
+                        self.scrollbar_state.dirty = true;
+                    }
+                    self.set_scrollbar_cursor_override(false);
+                    false
+                }
+            },
+            InputEvent::MouseButton(mouse_btn) => match mouse_btn.action {
+                MouseButtonAction::Down => {
+                    if mouse_btn.is_compatibility_event_for_touch {
+                        return false;
+                    }
+                    if !matches!(
+                        mouse_btn.button,
+                        MouseButton::Primary | MouseButton::Auxiliary
+                    ) {
+                        return false;
+                    }
+
+                    let device_point = mouse_btn
+                        .point
+                        .as_device_point(self.device_pixels_per_page_pixel());
+                    let Some((id, sb, node_point)) =
+                        self.hit_test_scrollbar(render_api, device_point)
+                    else {
+                        return false;
+                    };
+
+                    self.touch_handler.stop_fling_if_needed();
+
+                    let Some((cur_offset, min_s, max_s, viewport_axis_size)) = self
+                        .pipelines
+                        .get(&id.pipeline_id)
+                        .and_then(|d| d.scroll_tree.scrollable_node_info(sb.scroll_tree_node_id))
+                        .map(|info| {
+                            let (min_r, max_r) = info.scroll_range();
+                            let viewport_size = match sb.axis {
+                                ScrollbarAxis::Vertical => info.clip_rect.height(),
+                                ScrollbarAxis::Horizontal => info.clip_rect.width(),
+                            };
+                            (
+                                scrollbar::axis_value(sb.axis, info.offset),
+                                scrollbar::axis_value(sb.axis, min_r),
+                                scrollbar::axis_value(sb.axis, max_r),
+                                viewport_size,
+                            )
+                        })
+                    else {
+                        return false;
+                    };
+
+                    let click_axis_pos = scrollbar::point_axis_value(sb.axis, node_point);
+                    let frac = scrollbar::scroll_fraction(cur_offset, min_s, max_s);
+                    let (thumb_start, thumb_end) = scrollbar::thumb_span_along_axis(&sb, frac);
+                    let is_direct_jump = mouse_btn.button == MouseButton::Auxiliary ||
+                        (mouse_btn.button == MouseButton::Primary &&
+                            self.scrollbar_state.shift_pressed);
+
+                    if mouse_btn.button == MouseButton::Primary &&
+                        !is_direct_jump &&
+                        click_axis_pos >= thumb_start &&
+                        click_axis_pos <= thumb_end
+                    {
+                        self.scrollbar_state.active_drag = Some(ActiveScrollbarDrag {
+                            id,
+                            button: mouse_btn.button,
+                            grab_axis_pos: click_axis_pos,
+                            grab_scroll_offset: cur_offset,
+                        });
+                    } else if is_direct_jump {
+                        let target = scrollbar::direct_jump_offset(click_axis_pos, &sb, min_s, max_s);
+                        self.apply_scrollbar_offset(id, sb, target);
+                        self.scrollbar_state.active_drag = Some(ActiveScrollbarDrag {
+                            id,
+                            button: mouse_btn.button,
+                            grab_axis_pos: click_axis_pos,
+                            grab_scroll_offset: target,
+                        });
+                    } else {
+                        let target = scrollbar::track_page_jump_offset(
+                            cur_offset,
+                            click_axis_pos,
+                            &sb,
+                            viewport_axis_size,
+                            min_s,
+                            max_s,
+                        );
+                        self.apply_scrollbar_offset(id, sb, target);
+                    }
+
+                    self.scrollbar_state.hovered = Some(id);
+                    self.set_scrollbar_cursor_override(true);
+                    self.scrollbar_state.dirty = true;
+                    true
+                },
+                MouseButtonAction::Up => {
+                    let Some(drag) = self.scrollbar_state.active_drag else {
+                        return false;
+                    };
+                    if drag.button != mouse_btn.button {
+                        return false;
+                    }
+                    self.scrollbar_state.active_drag = None;
+                    let device_point = mouse_btn
+                        .point
+                        .as_device_point(self.device_pixels_per_page_pixel());
+                    if let Some((id, _, _)) = self.hit_test_scrollbar(render_api, device_point) {
+                        self.scrollbar_state.hovered = Some(id);
+                        self.set_scrollbar_cursor_override(true);
+                    } else {
+                        self.scrollbar_state.hovered = None;
+                        self.set_scrollbar_cursor_override(false);
+                    }
+                    self.scrollbar_state.dirty = true;
+                    true
+                },
+            },
+            InputEvent::MouseLeftViewport(_) => {
+                self.scrollbar_state.shift_pressed = false;
+                if self.scrollbar_state.active_drag.is_none() {
+                    if self.scrollbar_state.hovered.take().is_some() {
+                        self.scrollbar_state.dirty = true;
+                    }
+                    self.set_scrollbar_cursor_override(false);
+                }
+                false
+            },
+            InputEvent::Wheel(_) => self.scrollbar_state.active_drag.is_some(),
+            _ => false,
         }
     }
 
@@ -483,6 +896,10 @@ impl WebViewRenderer {
         repaint_reason: &Cell<RepaintReason>,
         event_and_id: InputEventAndId,
     ) -> bool {
+        if self.try_handle_scrollbar_input_event(render_api, &event_and_id.event) {
+            return false;
+        }
+
         if let InputEvent::Touch(touch_event) = event_and_id.event {
             return self.on_touch_event(render_api, repaint_reason, touch_event, event_and_id.id);
         }

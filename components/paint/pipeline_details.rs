@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use euclid::Scale;
-use paint_api::display_list::{PaintTimingInfo, ScrollTree};
+use paint_api::display_list::{PaintTimingInfo, ScrollTree, ScrollbarPaintInfo};
 use paint_api::{CompositionPipeline, PipelineExitSource};
 use rustc_hash::FxHashMap;
 use servo_base::Epoch;
@@ -44,6 +44,9 @@ pub(crate) struct PipelineDetails {
     /// The `Paint`-side [ScrollTree]. This is used to allow finding and scrolling
     /// nodes in `Paint` before forwarding new offsets to WebRender.
     pub scroll_tree: ScrollTree,
+
+    /// Native overlay scrollbars emitted into this pipeline's latest display list.
+    pub scrollbars: Vec<ScrollbarPaintInfo>,
 
     /// The paint metric status of the first paint.
     pub first_paint_metric: PaintMetricState,
@@ -100,6 +103,7 @@ impl PipelineDetails {
             animation_callbacks_running: false,
             throttled: false,
             scroll_tree: ScrollTree::default(),
+            scrollbars: Vec::new(),
             first_paint_metric: PaintMetricState::Waiting,
             first_contentful_paint_metric: PaintMetricState::Waiting,
             lcp_candidates: VecDeque::new(),
@@ -114,10 +118,12 @@ impl PipelineDetails {
         &mut self,
         new_scroll_tree: ScrollTree,
         iframes: FxHashMap<WebRenderPipelineId, (ScrollTreeNodeId, LayoutRect)>,
+        scrollbars: Vec<ScrollbarPaintInfo>,
     ) {
         let old_scroll_offsets = self.scroll_tree.scroll_offsets();
         self.scroll_tree = new_scroll_tree;
         self.scroll_tree.set_all_scroll_offsets(&old_scroll_offsets);
         self.iframes = iframes;
+        self.scrollbars = scrollbars;
     }
 }

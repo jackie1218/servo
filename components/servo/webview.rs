@@ -139,6 +139,12 @@ pub(crate) struct WebViewInner {
     focused: bool,
     animating: bool,
     cursor: Cursor,
+    /// Whether the paint layer is overriding the cursor to `NamedCursor::Default`
+    /// while the pointer hovers or drags a native overlay scrollbar.
+    scrollbar_cursor_override: Cell<bool>,
+    /// Set when `scrollbar_cursor_override` changed and needs to be flushed to the
+    /// [`WebViewDelegate`] from `Servo::spin_event_loop` to avoid `Paint` `RefCell` re-entrancy.
+    scrollbar_cursor_dirty: Cell<bool>,
     /// Registry of custom cursors mapped via their [`CursorId`]. Image data is stored in a `Rc` and
     /// can then be shared with all custom cursors that use the same image.
     cursor_registry: HashMap<CursorId, Cursor>,
@@ -198,6 +204,8 @@ impl WebView {
             focused: true,
             animating: false,
             cursor: Cursor::Named(NamedCursor::Pointer),
+            scrollbar_cursor_override: Cell::new(false),
+            scrollbar_cursor_dirty: Cell::new(false),
             cursor_registry: Default::default(),
             back_forward_list: Default::default(),
             back_forward_list_index: 0,
@@ -427,7 +435,32 @@ impl WebView {
     /// can use [`WebViewDelegate::notify_cursor_changed`] to subscribe to changes in
     /// the  [`WebView`]'s cursor.
     pub fn cursor(&self) -> Cursor {
-        self.inner().cursor.clone()
+        let inner = self.inner();
+        if inner.scrollbar_cursor_override.get() {
+            Cursor::Named(NamedCursor::Default)
+        } else {
+            inner.cursor.clone()
+        }
+    }
+
+    /// Record whether the paint layer is temporarily overriding this [`WebView`]'s cursor to
+    /// [`NamedCursor::Default`] while interacting with a native overlay scrollbar.
+    /// The delegate notification is deferred to `Servo::spin_event_loop` to avoid `Paint` `RefCell`
+    /// re-entrancy.
+    pub(crate) fn note_scrollbar_cursor_override(&self, active: bool) {
+        let inner = self.inner();
+        if inner.scrollbar_cursor_override.replace(active) != active {
+            inner.scrollbar_cursor_dirty.set(true);
+        }
+    }
+
+    /// Flush a pending scrollbar cursor override transition to the [`WebViewDelegate`].
+    pub(crate) fn flush_scrollbar_cursor_override(&self) {
+        if !self.inner().scrollbar_cursor_dirty.take() {
+            return;
+        }
+        let cursor = self.cursor();
+        self.delegate().notify_cursor_changed(self.clone(), cursor);
     }
 
     /// Registers a new custom cursor in the cursor registry.
@@ -456,8 +489,11 @@ impl WebView {
             },
         };
         if self.inner().cursor != cursor {
+            let overridden = self.inner().scrollbar_cursor_override.get();
             self.inner_mut().cursor = cursor.clone();
-            self.delegate().notify_cursor_changed(self, cursor);
+            if !overridden {
+                self.delegate().notify_cursor_changed(self, cursor);
+            }
         }
     }
 
@@ -469,9 +505,12 @@ impl WebView {
 
         for id in &cursor_ids {
             if current_cursor_id == Some(*id) {
+                let overridden = self.inner().scrollbar_cursor_override.get();
                 self.inner_mut().cursor = Cursor::default();
-                self.delegate()
-                    .notify_cursor_changed(self.clone(), Cursor::default());
+                if !overridden {
+                    self.delegate()
+                        .notify_cursor_changed(self.clone(), Cursor::default());
+                }
             }
             self.inner_mut().cursor_registry.remove(id);
         }
@@ -695,8 +734,16 @@ impl WebView {
         let webview_id = self.id();
         let servo = &self.inner().servo;
 
-        // Events with a `point` first go to `Paint` for hit testing.
-        if event.event.point().is_some() {
+        if let InputEvent::Keyboard(ref keyboard_event) = event.event {
+            servo
+                .paint()
+                .set_shift_pressed(webview_id, keyboard_event.event.modifiers.shift());
+        }
+
+        // Events with a `point` (and `MouseLeftViewport`) first go to `Paint` for hit testing
+        // and native overlay scrollbar interaction.
+        if event.event.point().is_some() || matches!(event.event, InputEvent::MouseLeftViewport(_))
+        {
             if !servo.paint().notify_input_event(self.id(), event) {
                 servo.add_pending_handled_input_event(PendingHandledInputEvent {
                     event_id,
@@ -1188,6 +1235,12 @@ impl WebViewTrait for ServoRendererWebView {
     fn notify_viewport_updated(&self) {
         if let Some(webview) = WebView::from_weak_handle(&self.weak_handle) {
             webview.note_accessibility_viewport_changed();
+        }
+    }
+
+    fn set_scrollbar_cursor_override(&self, active: bool) {
+        if let Some(webview) = WebView::from_weak_handle(&self.weak_handle) {
+            webview.note_scrollbar_cursor_override(active);
         }
     }
 }

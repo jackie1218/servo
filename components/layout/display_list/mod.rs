@@ -34,6 +34,7 @@ use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
 use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::properties::style_structs::Border;
+use style::queries::values::PrefersColorScheme;
 use style::values::computed::basic_shape::ClipPath as ComputedClipPath;
 use style::values::computed::{
     BorderImageSideWidth, BorderImageWidth, BorderStyle, LengthPercentage,
@@ -82,6 +83,7 @@ mod hit_test;
 mod paint_timing_handler;
 mod paint_traversal;
 mod painted_region;
+mod scrollbar;
 mod stacking_context;
 
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
@@ -190,6 +192,9 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// The device pixel ratio used for this `Document`'s display list.
     device_pixel_ratio: Scale<f32, StyloCSSPixel, StyloDevicePixel>,
 
+    /// The active prefers-color-scheme for this `Document`'s device.
+    color_scheme: PrefersColorScheme,
+
     /// Handler for all Paint Timings
     paint_timing_handler: &'a mut PaintTimingHandler,
 
@@ -259,6 +264,7 @@ impl DisplayListBuilder<'_> {
         fragment_tree: &FragmentTree,
         image_resolver: Arc<ImageResolver>,
         device_pixel_ratio: Scale<f32, StyloCSSPixel, StyloDevicePixel>,
+        color_scheme: PrefersColorScheme,
         highlighted_dom_node: Option<OpaqueNode>,
         debug: &DiagnosticsLogging,
         paint_timing_handler: &mut PaintTimingHandler,
@@ -304,6 +310,7 @@ impl DisplayListBuilder<'_> {
             clip_map: Default::default(),
             image_resolver,
             device_pixel_ratio,
+            color_scheme,
             paint_timing_handler,
             reflow_statistics,
             largest_contentful_paint_enabled: pref!(largest_contentful_paint_enabled),
@@ -313,8 +320,9 @@ impl DisplayListBuilder<'_> {
             glyph_buffer: Vec::new(),
         };
 
-        // Clear any caret color from previous display list constructions.
+        // Clear any caret color and scrollbar metadata from previous display list constructions.
         builder.paint_info.caret_property_binding = None;
+        builder.paint_info.scrollbars.clear();
 
         builder.add_all_spatial_nodes();
 
@@ -336,6 +344,7 @@ impl DisplayListBuilder<'_> {
         );
 
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut builder);
+        builder.build_root_scrollbars();
         builder.paint_dom_inspector_highlight();
 
         webrender_display_list_builder.end().1
@@ -1248,6 +1257,10 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             return;
         };
         BuilderForBoxFragment::new(&fragment, state.origin).build_outline(self, state)
+    }
+
+    fn visit_box_for_scrollbars(&mut self, state: &TraversalState, fragment: &Arc<BoxFragment>) {
+        self.build_box_scrollbars(state, fragment);
     }
 
     fn visit_box_for_collapsed_table_borders(

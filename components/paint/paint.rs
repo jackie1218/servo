@@ -870,6 +870,24 @@ impl Paint {
             .notify_input_event(webview_id, event)
     }
 
+    pub fn set_webview_fullscreen(&self, webview_id: WebViewId, fullscreen: bool) {
+        if self.shutdown_state() != ShutdownState::NotShuttingDown {
+            return;
+        }
+        if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+            painter.set_webview_fullscreen(webview_id, fullscreen);
+        }
+    }
+
+    pub fn set_shift_pressed(&self, webview_id: WebViewId, pressed: bool) {
+        if self.shutdown_state() != ShutdownState::NotShuttingDown {
+            return;
+        }
+        if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+            painter.set_shift_pressed(webview_id, pressed);
+        }
+    }
+
     pub fn notify_scroll_event(&self, webview_id: WebViewId, scroll: Scroll, point: WebViewPoint) {
         if self.shutdown_state() != ShutdownState::NotShuttingDown {
             return;

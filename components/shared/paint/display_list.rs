@@ -19,7 +19,9 @@ use servo_base::id::{ContainerTimingID, LCPCandidateID, ScrollTreeNodeId};
 use servo_base::print_tree::PrintTree;
 use servo_geometry::FastLayoutTransform;
 use style::values::specified::Overflow;
-use webrender_api::units::{LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
+use webrender_api::units::{
+    LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D,
+};
 use webrender_api::{
     ColorF, ExternalScrollId, PipelineId, PropertyBindingKey, ReferenceFrameKind, ScrollLocation,
     SpatialId, StickyOffsetBounds, TransformStyle,
@@ -230,7 +232,7 @@ pub struct ScrollableNodeInfo {
 }
 
 impl ScrollableNodeInfo {
-    fn scroll_range(&self) -> (LayoutVector2D, LayoutVector2D) {
+    pub fn scroll_range(&self) -> (LayoutVector2D, LayoutVector2D) {
         scroll_range_for_scrolling_area_and_scrollport(&self.content_rect, &self.clip_rect)
     }
 
@@ -507,6 +509,15 @@ impl ScrollTree {
     /// Get an immutable reference to the node with the given index.
     pub fn get_node(&self, id: ScrollTreeNodeId) -> &ScrollTreeNode {
         &self.nodes[id.index]
+    }
+
+    /// Look up the [`ScrollableNodeInfo`] for `id` if the node exists and is a scroll node.
+    pub fn scrollable_node_info(&self, id: ScrollTreeNodeId) -> Option<&ScrollableNodeInfo> {
+        let node = self.nodes.get(id.index)?;
+        match &node.info {
+            SpatialTreeNodeInfo::Scroll(info) => Some(info),
+            _ => None,
+        }
     }
 
     /// Get the WebRender [`SpatialId`] for the given [`ScrollNodeId`]. This will
@@ -995,8 +1006,48 @@ impl PaintTimingInfo {
     }
 }
 
-/// A data structure which stores `Paint`-side information about
-/// display lists sent to `Paint`.
+/// Which axis an overlay scrollbar controls.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub enum ScrollbarAxis {
+    Vertical,
+    Horizontal,
+}
+
+/// Layout-computed metadata for a single overlay scrollbar axis emitted into a
+/// WebRender display list. The `paint` crate uses this to update thumb transforms
+/// and colors in lockstep with APZ scroll offsets via WebRender dynamic properties
+/// (zero display-list / scene rebuilds) and to drive mouse hover, drag, and track clicks.
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct ScrollbarPaintInfo {
+    pub external_scroll_id: ExternalScrollId,
+    pub scroll_tree_node_id: ScrollTreeNodeId,
+    pub parent_scroll_node_id: ScrollTreeNodeId,
+    pub is_root: bool,
+    pub axis: ScrollbarAxis,
+    /// Interactive hit-test strip rectangle in `parent_scroll_node_id` coordinates (CSS px).
+    pub track_rect: LayoutRect,
+    /// Thumb base rectangle at `scroll_fraction == 0.0` (expanded width) in
+    /// `parent_scroll_node_id` coordinates (CSS px).
+    pub thumb_base_rect: LayoutRect,
+    /// Maximum pixel travel of the thumb along its axis (`usable_track_len - thumb_len`).
+    pub max_thumb_travel: f32,
+    /// WebRender dynamic transform key for thumb translation and hover widening.
+    pub thumb_transform_key: PropertyBindingKey<LayoutTransform>,
+    /// WebRender dynamic color key for the thumb inner fill.
+    pub thumb_color_key: PropertyBindingKey<ColorF>,
+    /// WebRender dynamic color key for the hover track background.
+    pub track_color_key: PropertyBindingKey<ColorF>,
+    /// WebRender dynamic color key for the thumb outer hairline / custom thumb fill.
+    pub thumb_border_color_key: PropertyBindingKey<ColorF>,
+    /// Optional author-specified CSS `scrollbar-color: <thumb> <track>`.
+    pub custom_colors: Option<(ColorF, ColorF)>,
+    /// Whether the page/device prefers a dark color scheme.
+    pub is_dark_scheme: bool,
+    /// Whether the vertical scrollbar is placed on the left (RTL).
+    pub is_rtl: bool,
+}
+
+/// Information about display lists sent to `Paint`.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct PaintDisplayListInfo {
     /// The WebRender [PipelineId] of this display list.
@@ -1052,6 +1103,9 @@ pub struct PaintDisplayListInfo {
     /// If this display list contains a blinking caret, this value will be filled with its animation
     /// key and original color value so that the painter can animate the caret.
     pub caret_property_binding: Option<(PropertyBindingKey<ColorF>, ColorF)>,
+
+    /// Native overlay scrollbars emitted into this display list.
+    pub scrollbars: Vec<ScrollbarPaintInfo>,
 }
 
 impl PaintDisplayListInfo {
@@ -1107,6 +1161,7 @@ impl PaintDisplayListInfo {
             paint_timing_report: PaintTimingReport::default(),
             paint_timing_info: PaintTimingInfo::now(),
             caret_property_binding: Default::default(),
+            scrollbars: Vec::new(),
         }
     }
 

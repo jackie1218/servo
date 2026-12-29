@@ -32,6 +32,81 @@ impl<'a> RecalcStyle<'a> {
     }
 }
 
+fn has_paint_worklet(style: &style::properties::ComputedValues) -> bool {
+    style
+        .get_background()
+        .background_image
+        .0
+        .iter()
+        .any(|image| matches!(image, style::values::generics::image::Image::PaintWorklet(_)))
+}
+
+fn style_visually_unchanged_for_repaint(
+    old: &style::properties::ComputedValues,
+    new: &style::properties::ComputedValues,
+    allow_zero_opacity_elision: bool,
+) -> bool {
+    if std::ptr::eq(old, new) {
+        return true;
+    }
+    // During static `opacity: 0` animation plateaus (e.g. keyframes holding `opacity: 0`
+    // while custom properties or gradients are evaluated), neither the old nor new style
+    // paints visible pixels. Once opacity becomes non-zero, `old != new` produces a real
+    // repaint and repairs fragment styles.
+    if allow_zero_opacity_elision &&
+        old.get_effects().opacity == 0.0 &&
+        new.get_effects().opacity == 0.0
+    {
+        return true;
+    }
+    // Stylo conservatively inserts `RestyleDamage::REPAINT` whenever custom properties
+    // change in case a Paint Worklet reads them. When neither style uses a paint worklet
+    // and all visual style structs are equal, no display list rebuild is needed.
+    !has_paint_worklet(old) &&
+        !has_paint_worklet(new) &&
+        old.get_background() == new.get_background() &&
+        old.get_border() == new.get_border() &&
+        old.get_outline() == new.get_outline() &&
+        old.get_effects() == new.get_effects() &&
+        old.get_inherited_text() == new.get_inherited_text() &&
+        old.get_text() == new.get_text() &&
+        old.get_box() == new.get_box() &&
+        old.get_inherited_box() == new.get_inherited_box() &&
+        old.get_svg() == new.get_svg() &&
+        old.get_inherited_svg() == new.get_inherited_svg() &&
+        old.get_column() == new.get_column() &&
+        old.get_inherited_ui() == new.get_inherited_ui() &&
+        old.get_ui() == new.get_ui()
+}
+
+fn element_styles_visually_unchanged_for_repaint(
+    old: &style::data::ElementStyles,
+    new: &style::data::ElementStyles,
+    allow_zero_opacity_elision: bool,
+) -> bool {
+    let primary_unchanged = match (old.get_primary(), new.get_primary()) {
+        (Some(old_p), Some(new_p)) => {
+            style_visually_unchanged_for_repaint(old_p, new_p, allow_zero_opacity_elision)
+        },
+        (None, None) => true,
+        _ => false,
+    };
+    if !primary_unchanged {
+        return false;
+    }
+    old.pseudos
+        .as_array()
+        .iter()
+        .zip(new.pseudos.as_array().iter())
+        .all(|(old_pseudo, new_pseudo)| match (old_pseudo, new_pseudo) {
+            (Some(old_s), Some(new_s)) => {
+                style_visually_unchanged_for_repaint(old_s, new_s, allow_zero_opacity_elision)
+            },
+            (None, None) => true,
+            _ => false,
+        })
+}
+
 impl<'dom, E> DomTraversal<E> for RecalcStyle<'_>
 where
     E: DangerousStyleElement<'dom> + TElement,
@@ -55,7 +130,27 @@ where
         layout_element.ensure_presentational_hints();
 
         let mut element_data = dangerous_style_element.mutate_data().unwrap();
-        let old_svg_style = if had_style_data && dangerous_style_element.is_svg_element() {
+        let is_svg_element = dangerous_style_element.is_svg_element();
+        let will_restyle = element_data.restyle_kind().is_some();
+        let had_empty_damage = element_data.damage.is_empty();
+
+        // Snapshot prior styles only when this element is actually going to be restyled.
+        let old_animation_styles = if had_style_data &&
+            had_empty_damage &&
+            will_restyle &&
+            !dangerous_style_element.has_snapshot() &&
+            dangerous_style_element.may_have_animations()
+        {
+            Some(element_data.styles.clone())
+        } else {
+            None
+        };
+        let old_svg_style = if old_animation_styles.is_none() &&
+            had_style_data &&
+            is_svg_element &&
+            will_restyle &&
+            !element_data.damage.contains(RestyleDamage::REPAINT)
+        {
             element_data.styles.get_primary().cloned()
         } else {
             None
@@ -72,14 +167,31 @@ where
             note_child,
         );
 
-        if let Some(old_style) = old_svg_style &&
-            let Some(new_style) = element_data.styles.get_primary() &&
-            (old_style.get_inherited_svg() != new_style.get_inherited_svg() ||
-                old_style.get_svg() != new_style.get_svg() ||
-                old_style.get_inherited_box().dominant_baseline !=
-                    new_style.get_inherited_box().dominant_baseline)
+        if is_svg_element && !element_data.damage.contains(RestyleDamage::REPAINT) {
+            let old_primary = old_svg_style
+                .as_ref()
+                .or_else(|| old_animation_styles.as_ref().and_then(|s| s.get_primary()));
+            if let Some(old_style) = old_primary &&
+                let Some(new_style) = element_data.styles.get_primary() &&
+                !std::ptr::eq(&**old_style, &**new_style) &&
+                (old_style.get_inherited_svg() != new_style.get_inherited_svg() ||
+                    old_style.get_svg() != new_style.get_svg() ||
+                    old_style.get_inherited_box().dominant_baseline !=
+                        new_style.get_inherited_box().dominant_baseline)
+            {
+                element_data.damage.insert(RestyleDamage::REPAINT);
+            }
+        }
+
+        if let Some(old_styles) = old_animation_styles &&
+            element_data.damage == RestyleDamage::REPAINT &&
+            element_styles_visually_unchanged_for_repaint(
+                &old_styles,
+                &element_data.styles,
+                !is_svg_element,
+            )
         {
-            element_data.damage.insert(RestyleDamage::REPAINT);
+            element_data.damage.remove(RestyleDamage::REPAINT);
         }
     }
 

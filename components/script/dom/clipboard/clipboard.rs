@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::str::FromStr;
 
 use bytes::Bytes;
@@ -14,12 +16,15 @@ use js::rust::HandleValue as SafeHandleValue;
 use script_bindings::reflector::reflect_dom_object;
 use servo_constellation_traits::BlobImpl;
 
-use super::clipboarditem::Representation;
+use super::clipboarditem::{ClipboardItem, Representation};
 use crate::dom::bindings::codegen::Bindings::ClipboardBinding::{
     ClipboardMethods, PresentationStyle,
 };
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
     PermissionName, PermissionState,
+};
+use crate::dom::bindings::conversions::{
+    ConversionResult, FromJSValConvertible, StringificationBehavior,
 };
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::TrustedPromise;
@@ -35,6 +40,156 @@ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::window::Window;
 use crate::realms::enter_auto_realm;
 use crate::routed_promise::{RoutedPromiseListener, callback_promise};
+
+/// Supported MIME essence priority for `Clipboard::Write` text extraction.
+/// Returns a lower rank for preferred formats (`text/plain` > `application/json` > `text/csv`).
+fn supported_write_mime_priority(mime: &Mime) -> Option<u8> {
+    if mime.type_.eq_ignore_ascii_case("text") && mime.subtype.eq_ignore_ascii_case("plain") {
+        Some(0)
+    } else if mime.type_.eq_ignore_ascii_case("application") &&
+        mime.subtype.eq_ignore_ascii_case("json")
+    {
+        Some(1)
+    } else if mime.type_.eq_ignore_ascii_case("text") && mime.subtype.eq_ignore_ascii_case("csv") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+struct ClipboardWriteState {
+    remaining: usize,
+    settled: bool,
+    presentation_style: PresentationStyle,
+    resolved_payloads: Vec<Option<(Bytes, String)>>,
+}
+
+#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct ClipboardWriteFulfillmentHandler {
+    promise: TracedPromise,
+    index: usize,
+    mime_type: String,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Rc"]
+    state: Rc<RefCell<ClipboardWriteState>>,
+}
+
+impl js::gc::Rootable for ClipboardWriteFulfillmentHandler {}
+
+impl Callback for ClipboardWriteFulfillmentHandler {
+    fn callback(&self, cx: &mut CurrentRealm, v: SafeHandleValue) {
+        if self.state.borrow().settled {
+            return;
+        }
+
+        let bytes = if v.get().is_string() {
+            match DOMString::from_jsval(cx, v, StringificationBehavior::Default) {
+                Ok(ConversionResult::Success(s)) => {
+                    Bytes::from_owner(s.as_bytes(cx.no_gc()).to_owned())
+                },
+                _ => {
+                    self.state.borrow_mut().settled = true;
+                    self.promise.reject_error(
+                        cx,
+                        Error::Type(c"Failed to convert ClipboardItem string data".to_owned()),
+                    );
+                    return;
+                },
+            }
+        } else if let Ok(ConversionResult::Success(blob)) = DomRoot::<Blob>::from_jsval(cx, v, ()) {
+            match blob.get_bytes() {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    self.state.borrow_mut().settled = true;
+                    self.promise.reject_error(cx, Error::Data(None));
+                    return;
+                },
+            }
+        } else {
+            self.state.borrow_mut().settled = true;
+            self.promise.reject_error(
+                cx,
+                Error::Type(c"ClipboardItem data must resolve to a DOMString or Blob".to_owned()),
+            );
+            return;
+        };
+
+        let ready_to_write = {
+            let mut state = self.state.borrow_mut();
+            if state.settled {
+                return;
+            }
+            state.resolved_payloads[self.index] = Some((bytes, self.mime_type.clone()));
+            state.remaining = state.remaining.saturating_sub(1);
+            if state.remaining == 0 {
+                state.settled = true;
+                let payloads: Vec<(Bytes, String)> = state
+                    .resolved_payloads
+                    .iter_mut()
+                    .filter_map(Option::take)
+                    .collect();
+                Some((payloads, state.presentation_style))
+            } else {
+                None
+            }
+        };
+
+        if let Some((payloads, presentation_style)) = ready_to_write {
+            let promise = self.promise.root(cx);
+            let global = promise.global();
+            let trusted_promise = TrustedPromise::from(&promise);
+            global.task_manager().clipboard_task_source().queue(
+                task!(write_clipboard_items_to_system_clipboard: move |cx| {
+                    let promise = trusted_promise.root(cx);
+                    let global = promise.global();
+                    let blobs: Vec<DomRoot<Blob>> = payloads
+                        .into_iter()
+                        .map(|(bytes, mime_type)| {
+                            Blob::new(
+                                cx,
+                                &global,
+                                BlobImpl::new_from_bytes(bytes, mime_type),
+                            )
+                        })
+                        .collect();
+                    write_blobs_and_option_to_the_clipboard(
+                        global.as_window(),
+                        blobs,
+                        presentation_style,
+                    );
+                    promise.resolve_native(cx, &());
+                }),
+            );
+        }
+    }
+}
+
+#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct ClipboardWriteRejectionHandler {
+    promise: TracedPromise,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Rc"]
+    state: Rc<RefCell<ClipboardWriteState>>,
+}
+
+impl js::gc::Rootable for ClipboardWriteRejectionHandler {}
+
+impl Callback for ClipboardWriteRejectionHandler {
+    fn callback(&self, cx: &mut CurrentRealm, _v: SafeHandleValue) {
+        let mut state = self.state.borrow_mut();
+        if state.settled {
+            return;
+        }
+        state.settled = true;
+        drop(state);
+        self.promise.reject_error(
+            cx,
+            Error::NotAllowed(Some("ClipboardItem representation promise rejected".into())),
+        );
+    }
+}
 
 /// The fulfillment handler for the reacting to representationDataPromise part of
 /// <https://w3c.github.io/clipboard-apis/#dom-clipboard-readtext>.
@@ -134,6 +289,90 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
         // Step 3.4 Queue a global task on the clipboard task source,
         // given realm’s global object, to perform the below steps:
         // NOTE: We queue the task inside route_promise and perform the steps inside handle_response
+
+        p
+    }
+
+    /// <https://w3c.github.io/clipboard-apis/#dom-clipboard-write>
+    fn Write(&self, realm: &mut CurrentRealm, data: Vec<DomRoot<ClipboardItem>>) -> RootedPromise {
+        // Step 1 Let realm be this's relevant realm.
+        let global = self.global();
+
+        // Step 2 Let p be a new promise in realm.
+        let p = Promise::new_in_realm(realm);
+
+        // Step 3 Check clipboard write permission state.
+        if descriptor_permission_state(PermissionName::Clipboard_write, Some(&global)) ==
+            PermissionState::Denied
+        {
+            p.reject_error(
+                realm,
+                Error::NotAllowed(Some("Clipboard write permission denied".into())),
+            );
+            return p;
+        }
+
+        if data.is_empty() {
+            p.resolve_native(realm, &());
+            return p;
+        }
+
+        // Select the best supported text representation (`text/plain`, `application/json`,
+        // or `text/csv`) for each `ClipboardItem`.
+        let mut selected: Vec<(RootedPromise, String)> = Vec::with_capacity(data.len());
+        let mut presentation_style = PresentationStyle::Unspecified;
+        for item in &data {
+            presentation_style = item.presentation_style();
+            let representations = item.representations();
+            let best = representations
+                .iter()
+                .filter(|rep| !rep.is_custom)
+                .filter_map(|rep| {
+                    supported_write_mime_priority(&rep.mime_type).map(|prio| (prio, rep))
+                })
+                .min_by_key(|(prio, _)| *prio);
+            let Some((_, rep)) = best else {
+                p.reject_error(
+                    realm,
+                    Error::NotAllowed(Some(
+                        "Unsupported MIME type in ClipboardItem".into(),
+                    )),
+                );
+                return p;
+            };
+            selected.push((rep.data.root(realm), rep.mime_type.to_string()));
+        }
+
+        let state = Rc::new(RefCell::new(ClipboardWriteState {
+            remaining: selected.len(),
+            settled: false,
+            presentation_style,
+            resolved_payloads: vec![None; selected.len()],
+        }));
+
+        for (index, (rep_promise, mime_type)) in selected.into_iter().enumerate() {
+            rooted!(&in(realm) let mut fulfillment_handler = Some(ClipboardWriteFulfillmentHandler {
+                promise: p.to_traced(),
+                index,
+                mime_type,
+                state: state.clone(),
+            }));
+            rooted!(&in(realm) let mut rejection_handler = Some(ClipboardWriteRejectionHandler {
+                promise: p.to_traced(),
+                state: state.clone(),
+            }));
+            let handler = PromiseNativeHandler::new(
+                realm,
+                &global,
+                fulfillment_handler
+                    .take()
+                    .map(|handler| Box::new(handler) as Box<dyn Callback>),
+                rejection_handler
+                    .take()
+                    .map(|handler| Box::new(handler) as Box<dyn Callback>),
+            );
+            rep_promise.append_native_handler(realm, &handler);
+        }
 
         p
     }
@@ -287,15 +526,11 @@ fn write_blobs_and_option_to_the_clipboard(
         // Step 2.3 Let payload be the result of UTF-8 decoding item’s underlying byte sequence.
         // Step 2.4 Insert payload and presentationStyle into the system clipboard
         // using formatString as the native clipboard format.
-        window.send_to_embedder(EmbedderMsg::SetClipboardText(
-            window.webview_id(),
-            String::from_utf8(
-                item.get_bytes()
-                    .expect("No bytes found for Blob created by caller")
-                    .to_vec(),
-            )
-            .expect("DOMString contained invalid bytes"),
-        ));
+        let Ok(bytes) = item.get_bytes() else {
+            continue;
+        };
+        let payload = String::from_utf8_lossy(&bytes).into_owned();
+        window.send_to_embedder(EmbedderMsg::SetClipboardText(window.webview_id(), payload));
     }
 
     // TODO Step 3 Write web custom formats given webCustomFormats.

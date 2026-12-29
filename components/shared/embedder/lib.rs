@@ -495,6 +495,47 @@ pub struct PipelineRect {
     pub pipeline_id: PipelineId,
 }
 
+/// Unique identifier for a file download initiated by a WebView.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct DownloadId(pub Uuid);
+
+impl DownloadId {
+    /// Allocate a new globally unique download identifier (safe across script processes).
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for DownloadId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Metadata associated with the start of a file download.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DownloadInfo {
+    /// The resolved URL being downloaded.
+    pub url: Url,
+    /// Optional suggested filename from `<a download>`, `Content-Disposition`, or URL path.
+    pub suggested_filename: Option<String>,
+    /// Optional MIME type reported by the response or blob.
+    pub mime_type: Option<String>,
+    /// Optional `Content-Length` in bytes, when known.
+    pub content_length: Option<u64>,
+}
+
+/// Streaming lifecycle events for a WebView download.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub enum DownloadEvent {
+    /// The download has started with the given metadata.
+    Started(DownloadInfo),
+    /// A chunk of raw response bytes (capped per IPC message).
+    Data(Vec<u8>),
+    /// The download completed (`Ok(())`) or failed (`Err(reason)`).
+    Finished(Result<(), String>),
+}
+
 /// Messages towards the embedder.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum EmbedderMsg {
@@ -595,6 +636,9 @@ pub enum EmbedderMsg {
     InputEventsHandled(WebViewId, Vec<InputEventOutcome>),
     /// Send the embedder an accessibility tree update.
     AccessibilityTreeUpdate(WebViewId, TreeUpdate, Epoch),
+    /// Streaming file download event for a WebView (`<a download>`, `Content-Disposition: attachment`,
+    /// or non-renderable MIME types).
+    DownloadEvent(WebViewId, DownloadId, DownloadEvent),
 }
 
 impl Debug for EmbedderMsg {
@@ -1026,13 +1070,30 @@ impl TouchAction {
 
     /// Decode the second component of a webrender hit test tag into `TouchAction`.
     pub fn decode(value: u16) -> Self {
-        match value {
+        match value & 0x0003 {
             1 => Self::PanX,
             2 => Self::PanY,
             3 => Self::None,
             // Unknown values decode to `Auto`, with no `touch-action` restriction.
             _ => Self::Auto,
         }
+    }
+}
+
+/// Hit-test tag high-bit flag marking a vertical overlay scrollbar strip.
+pub const SCROLLBAR_HIT_VERTICAL: u16 = 1 << 8;
+/// Hit-test tag high-bit flag marking a horizontal overlay scrollbar strip.
+pub const SCROLLBAR_HIT_HORIZONTAL: u16 = 1 << 9;
+
+/// Decode whether a WebRender hit-test tag `tag.1` represents a scrollbar strip.
+/// Returns `Some(true)` for vertical, `Some(false)` for horizontal, or `None` for normal content.
+pub fn decode_scrollbar_hit_is_vertical(tag_hi: u16) -> Option<bool> {
+    if (tag_hi & SCROLLBAR_HIT_VERTICAL) != 0 {
+        Some(true)
+    } else if (tag_hi & SCROLLBAR_HIT_HORIZONTAL) != 0 {
+        Some(false)
+    } else {
+        None
     }
 }
 

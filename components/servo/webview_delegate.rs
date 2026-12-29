@@ -8,11 +8,12 @@ use std::rc::Rc;
 use embedder_traits::{
     AlertResponse, AllowOrDeny, AuthenticationResponse, BluetoothDeviceDescription,
     ConfirmResponse, ConsoleLogLevel, ContextMenuAction, ContextMenuElementInformation,
-    ContextMenuItem, EmbedderControlId, EmbedderControlResponse, FilePickerRequest, FilterPattern,
-    InputEventId, InputEventResult, InputMethodType, LoadStatus, MediaSessionEvent,
-    NewWebViewDetails, Notification, PermissionFeature, PromptResponse, RgbColor, ScreenGeometry,
-    SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
-    WebResourceRequest, WebResourceResponse, WebResourceResponseMsg,
+    ContextMenuItem, DownloadEvent, DownloadId, EmbedderControlId, EmbedderControlResponse,
+    FilePickerRequest, FilterPattern, InputEventId, InputEventResult, InputMethodType, LoadStatus,
+    MediaSessionEvent, NewWebViewDetails, Notification, PermissionFeature, PromptResponse,
+    RgbColor, ScreenGeometry, SelectElementOptionOrOptgroup, SelectElementRequest,
+    SimpleDialogRequest, TraversalId, WebResourceRequest, WebResourceResponse,
+    WebResourceResponseMsg,
 };
 use net_traits::TlsSecurityInfo;
 use paint_api::rendering_context::RenderingContext;
@@ -1107,6 +1108,9 @@ pub trait WebViewDelegate {
     /// Notifies the embedder of TLS connection and certificate details captured for a
     /// top-level document load in this [`WebView`].
     fn notify_tls_security_info(&self, _webview: WebView, _url: Url, _info: TlsSecurityInfo) {}
+
+    /// Notifies the embedder of a streaming file download lifecycle event for this [`WebView`].
+    fn notify_download_event(&self, _webview: WebView, _id: DownloadId, _event: DownloadEvent) {}
 }
 
 pub(crate) struct DefaultWebViewDelegate;

@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use embedder_traits::EventLoopWaker;
@@ -35,6 +35,7 @@ pub(crate) struct WebContentAnimator {
     caret_visible: Cell<bool>,
     timer_scheduled: Cell<bool>,
     need_update: Arc<AtomicBool>,
+    blink_generation: Arc<AtomicU64>,
 }
 
 impl WebContentAnimator {
@@ -48,6 +49,7 @@ impl WebContentAnimator {
             caret_visible: Cell::new(true),
             timer_scheduled: Default::default(),
             need_update: Default::default(),
+            blink_generation: Default::default(),
         }
     }
 
@@ -62,20 +64,34 @@ impl WebContentAnimator {
 
         let event_loop_waker = self.event_loop_waker.clone();
         let need_update = self.need_update.clone();
+        let blink_generation = self.blink_generation.clone();
+        let expected_generation = self.blink_generation.load(Ordering::Acquire);
         self.timer_refresh_driver.queue_timer(
             caret_blink_time,
             Box::new(move || {
-                need_update.store(true, Ordering::Relaxed);
-                event_loop_waker.wake();
+                if blink_generation.load(Ordering::Acquire) == expected_generation {
+                    need_update.store(true, Ordering::Release);
+                    event_loop_waker.wake();
+                }
             }),
         );
         self.timer_scheduled.set(true);
     }
 
+    /// Reset caret visibility and blink phase on focus/typing/display-list update so the
+    /// caret immediately starts visible and stale timer callbacks from an earlier phase are ignored.
+    pub(crate) fn reset_caret_blink(&self) {
+        self.blink_generation.fetch_add(1, Ordering::AcqRel);
+        self.caret_visible.set(true);
+        self.need_update.store(false, Ordering::Release);
+        self.timer_scheduled.set(false);
+        self.schedule_timer_if_necessary();
+    }
+
     /// Trigger a potential update to this [`WebContentAnimator`], returning `true` if
     /// anything was updated and `false` otherwise.
     pub(crate) fn update(&self, webview_renderers: &FxHashMap<WebViewId, WebViewRenderer>) -> bool {
-        if !self.need_update.load(Ordering::Relaxed) {
+        if !self.need_update.load(Ordering::Acquire) {
             return false;
         }
 
@@ -87,7 +103,7 @@ impl WebContentAnimator {
         }
 
         self.timer_scheduled.set(false);
-        self.need_update.store(false, Ordering::Relaxed);
+        self.need_update.store(false, Ordering::Release);
 
         if !anything_updated {
             // All animations have stopped. When a new blinking caret is activated we want
@@ -157,7 +173,7 @@ impl PipelineAnimations {
 
         *self.caret.borrow_mut() = match caret_property_binding {
             Some((caret_property_key, original_caret_color)) => {
-                web_content_animator.schedule_timer_if_necessary();
+                web_content_animator.reset_caret_blink();
                 Some(CaretAnimation {
                     caret_property_key,
                     original_caret_color,
@@ -198,5 +214,61 @@ impl CaretAnimation {
             key: self.caret_property_key,
             value,
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic, clippy::unwrap_used)]
+mod tests {
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use embedder_traits::EventLoopWaker;
+    use webrender_api::{ColorF, PropertyBindingKey};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct CountingWaker(Arc<AtomicUsize>);
+
+    impl EventLoopWaker for CountingWaker {
+        fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+            Box::new(self.clone())
+        }
+
+        fn wake(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn test_reset_caret_blink_restores_visibility_and_bumps_generation() {
+        let waker = CountingWaker::default();
+        let driver = Rc::new(TimerRefreshDriver::default());
+        let animator = WebContentAnimator::new(Box::new(waker), driver);
+
+        // Simulate caret having blinked off and a pending timer update flag.
+        animator.caret_visible.set(false);
+        animator.need_update.store(true, Ordering::Release);
+        let gen_before = animator.blink_generation.load(Ordering::Acquire);
+
+        let pipeline_animations = PipelineAnimations::default();
+        let white = ColorF::new(1.0, 1.0, 1.0, 1.0);
+        let key = PropertyBindingKey::new(42);
+        pipeline_animations.handle_new_display_list(Some((key, white)), &animator);
+
+        assert!(animator.caret_visible.get());
+        assert!(!animator.need_update.load(Ordering::Acquire));
+        assert_eq!(
+            animator.blink_generation.load(Ordering::Acquire),
+            gen_before + 1
+        );
+
+        let prop = pipeline_animations
+            .values(animator.caret_visible.get())
+            .expect("caret animation should be active");
+        assert_eq!(prop.key, key);
+        assert_eq!(prop.value, white);
     }
 }

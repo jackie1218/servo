@@ -797,6 +797,9 @@ pub trait WebViewTrait {
     /// or pinch zoom, or HiDPI scale — so it can refresh geometry, such as the accessibility root
     /// node, that the embedder derives from the viewport rather than from a pipeline update.
     fn notify_viewport_updated(&self);
+    /// Notify the embedding layer whether pointer interaction with a native overlay scrollbar
+    /// should temporarily override the page cursor to the default arrow cursor.
+    fn set_scrollbar_cursor_override(&self, active: bool);
 }
 
 /// What entity is reporting that a `Pipeline` has exited. Only when all have

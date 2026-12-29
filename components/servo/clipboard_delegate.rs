@@ -138,21 +138,41 @@ mod clipboard {
     }
 
     pub(super) fn clear() {
-        if with_shared_clipboard(|clipboard| clipboard.clear()).is_err() {
+        if let Err(error) = with_shared_clipboard(|clipboard| clipboard.clear()) {
+            log::warn!(
+                "System clipboard clear failed ({error}); using in-memory fallback_clipboard"
+            );
             fallback_clipboard::clear();
         }
     }
 
     pub(super) fn get_text(request: StringRequest) {
-        if let Ok(text) = with_shared_clipboard(|clipboard| clipboard.get_text()) {
-            request.success(text);
-            return;
-        };
+        match with_shared_clipboard(|clipboard| clipboard.get_text()) {
+            Ok(text) => {
+                request.success(text);
+                return;
+            },
+            Err(error) => {
+                log::warn!(
+                    "System clipboard get_text failed ({error}); using in-memory fallback_clipboard"
+                );
+            },
+        }
         fallback_clipboard::get_text(request);
     }
 
     pub(super) fn set_text(new_contents: String) {
-        if with_shared_clipboard(|clipboard| clipboard.set_text(&new_contents)).is_err() {
+        let result = match with_shared_clipboard(|clipboard| clipboard.set_text(&new_contents)) {
+            Err(arboard::Error::ClipboardOccupied) => {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                with_shared_clipboard(|clipboard| clipboard.set_text(&new_contents))
+            },
+            other => other,
+        };
+        if let Err(error) = result {
+            log::warn!(
+                "System clipboard set_text failed ({error}); using in-memory fallback_clipboard"
+            );
             fallback_clipboard::set_text(new_contents);
         }
     }
