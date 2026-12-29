@@ -64,10 +64,18 @@ impl<T: Serialize, U> GenericBufferedSender<T, U> {
     ///
     /// If the buffer reaches `max_buffer` items an automatic flush is triggered.
     pub fn send(&self, msg: U) -> SendResult {
-        if self.buffer.borrow().len() + 1 >= self.max_buffer {
-            self.send_immediate(msg)
+        let mut buffer = self.buffer.borrow_mut();
+        if buffer.len() + 1 >= self.max_buffer {
+            buffer.push(msg);
+            let msgs = mem::replace(&mut *buffer, Vec::with_capacity(self.max_buffer));
+            drop(buffer);
+            let packed = (self.buffering)(msgs);
+            self.sender.send(packed)
         } else {
-            self.buffer.borrow_mut().push(msg);
+            if buffer.is_empty() && self.max_buffer > 1 {
+                buffer.reserve(self.max_buffer);
+            }
+            buffer.push(msg);
             Ok(())
         }
     }
@@ -89,8 +97,14 @@ impl<T: Serialize, U> GenericBufferedSender<T, U> {
     /// buffered messages into a single packed `T`.
     pub fn send_immediate(&self, msg: U) -> SendResult {
         let mut buffer = self.buffer.borrow_mut();
+        let had_buffered = !buffer.is_empty();
         buffer.push(msg);
-        let msgs = mem::take(&mut *buffer);
+        let next_buffer = if had_buffered {
+            Vec::with_capacity(self.max_buffer)
+        } else {
+            Vec::new()
+        };
+        let msgs = mem::replace(&mut *buffer, next_buffer);
         drop(buffer);
         let packed = (self.buffering)(msgs);
         self.sender.send(packed)
@@ -118,7 +132,7 @@ impl<T: Serialize, U> GenericBufferedSender<T, U> {
         if buffer.is_empty() {
             return Ok(());
         }
-        let msgs = mem::take(&mut *buffer);
+        let msgs = mem::replace(&mut *buffer, Vec::with_capacity(self.max_buffer));
         drop(buffer);
         let packed = (self.buffering)(msgs);
         self.sender.send(packed)
@@ -149,5 +163,44 @@ impl<T: Serialize, U> Drop for GenericBufferedSender<T, U> {
             let packed = (self.buffering)(msgs);
             let _ = self.sender.send(packed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GenericBufferedSender;
+    use crate::generic_channel;
+
+    #[test]
+    fn buffered_sender_batches_preallocates_and_flushes() {
+        let (tx, rx) = generic_channel::channel::<Vec<u32>>().unwrap();
+        let buffered = GenericBufferedSender::new(tx, Box::new(|v| v), 4);
+
+        // Lazy: no allocation before first send.
+        assert_eq!(buffered.buffer.borrow().capacity(), 0);
+
+        buffered.send(1).unwrap();
+        assert!(buffered.buffer.borrow().capacity() >= 4);
+        buffered.send(2).unwrap();
+        buffered.send(3).unwrap();
+        assert_eq!(buffered.len(), 3);
+
+        // 4th send triggers automatic batch flush and preallocates next buffer.
+        buffered.send(4).unwrap();
+        assert_eq!(rx.recv().unwrap(), vec![1, 2, 3, 4]);
+        assert!(buffered.is_empty());
+        assert!(buffered.buffer.borrow().capacity() >= 4);
+
+        // send_immediate combines buffered items with immediate item.
+        buffered.send(5).unwrap();
+        buffered.send_immediate(6).unwrap();
+        assert_eq!(rx.recv().unwrap(), vec![5, 6]);
+        assert!(buffered.buffer.borrow().capacity() >= 4);
+
+        // flush drains remaining items.
+        buffered.send(7).unwrap();
+        buffered.flush().unwrap();
+        assert_eq!(rx.recv().unwrap(), vec![7]);
+        assert!(buffered.buffer.borrow().capacity() >= 4);
     }
 }

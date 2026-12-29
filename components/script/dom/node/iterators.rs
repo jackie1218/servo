@@ -331,30 +331,56 @@ struct TreeIteratorInner {
 }
 
 impl TreeIteratorInner {
+    #[inline]
     fn next_skipping_children<'a>(
         &mut self,
         no_gc: &'a NoGC,
         current: &Node,
     ) -> Option<UnrootedDom<'a, Node>> {
-        for ancestor in current.inclusive_ancestors_unrooted(no_gc, self.shadow_including) {
+        if self.depth == 0 {
+            return None;
+        }
+        if let Some(next_sibling) = current.get_next_sibling_unrooted(no_gc) {
+            return Some(next_sibling);
+        }
+        if self.shadow_including == ShadowIncluding::No {
+            self.depth -= 1;
+            let mut ancestor = current.get_parent_node_unrooted(no_gc);
+            while let Some(node) = ancestor {
+                if self.depth == 0 {
+                    break;
+                }
+                if let Some(next_sibling) = node.get_next_sibling_unrooted(no_gc) {
+                    return Some(next_sibling);
+                }
+                self.depth -= 1;
+                ancestor = node.get_parent_node_unrooted(no_gc);
+            }
+            debug_assert_eq!(self.depth, 0);
+            return None;
+        }
+
+        let mut ancestor = Some(UnrootedDom::from_ref(current, no_gc));
+        while let Some(node) = ancestor {
             if self.depth == 0 {
                 break;
             }
-            if let Some(next_sibling) = ancestor.get_next_sibling_unrooted(no_gc) {
+            if let Some(next_sibling) = node.get_next_sibling_unrooted(no_gc) {
                 return Some(next_sibling);
             }
-            // Shadow roots don't have sibling, so after we're done traversing one we jump to the
+            // Shadow roots don't have siblings, so after we're done traversing one we jump to the
             // first child of the containing shadow host.
-            if let Some(shadow_root) = ancestor.downcast::<ShadowRoot>() &&
-                let Some(child) = shadow_root
-                    .host_unrooted(no_gc)
-                    .upcast::<Node>()
-                    .get_first_child_unrooted(no_gc)
-            {
-                return Some(child);
+            if let Some(shadow_root) = node.downcast::<ShadowRoot>() {
+                let host = shadow_root.host_unrooted(no_gc);
+                if let Some(child) = host.upcast::<Node>().get_first_child_unrooted(no_gc) {
+                    return Some(child);
+                }
+                self.depth -= 1;
+                ancestor = Some(UnrootedDom::upcast(host));
+                continue;
             }
-
             self.depth -= 1;
+            ancestor = node.get_parent_node_unrooted(no_gc);
         }
         debug_assert_eq!(self.depth, 0);
         None
@@ -362,6 +388,7 @@ impl TreeIteratorInner {
 
     /// <https://dom.spec.whatwg.org/#concept-tree-order>
     /// <https://dom.spec.whatwg.org/#concept-shadow-including-tree-order>
+    #[inline]
     fn next<'a>(&mut self, no_gc: &'a NoGC, current: &Node) -> Option<UnrootedDom<'a, Node>> {
         // Handle a potential shadow root on the element
         if self.shadow_including == ShadowIncluding::Yes &&
@@ -462,6 +489,7 @@ impl<'b> UnrootedTreeIterator<'b> {
         }
     }
 
+    #[inline]
     pub(crate) fn next_skipping_children(&mut self) -> Option<UnrootedDom<'b, Node>> {
         let current = self.current.take()?;
         self.current = self.inner.next_skipping_children(self.no_gc, &current);
@@ -475,6 +503,7 @@ impl<'b> UnrootedTreeIterator<'b> {
 
 impl<'b> Iterator for UnrootedTreeIterator<'b> {
     type Item = UnrootedDom<'b, Node>;
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let current = self.current.take()?;
         self.current = self.inner.next(self.no_gc, &current);

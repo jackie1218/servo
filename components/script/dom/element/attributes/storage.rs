@@ -3,8 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Ref;
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::Deref;
+use std::ptr::NonNull;
 
 use html5ever::{LocalName, Namespace, Prefix, ns};
 use itertools::Either;
@@ -13,7 +15,7 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use script_bindings::cell::DomRefCell;
 use script_bindings::root::{Dom, DomRoot};
 use script_bindings::str::DOMString;
-use servo_arc::{Arc, HeaderSlice, UniqueArc};
+use servo_arc::Arc;
 use style::attr::{AttrIdentifier, AttrValue};
 use style::properties::PropertyDeclarationBlock;
 use style::shared_lock::Locked;
@@ -328,10 +330,13 @@ impl AttributeEntry {
     }
 }
 
-#[derive(Default)]
+const MIN_INITIAL_CAPACITY: usize = 4;
+
+#[repr(C)]
 struct AttributeStorageHeader {
-    /// The number of stored attributes in the [`AttributeStorage`]. This is different
-    /// than the [`HeaderSlice::len`], which represents the capacity.
+    /// The allocated capacity (number of `MaybeUninit<AttributeEntry>` slots following the header).
+    capacity: usize,
+    /// The number of stored attributes in the [`AttributeStorage`].
     length: usize,
     /// Presentational hints, that is, CSS declarations that are automatically implied
     /// by the attributes of the element.
@@ -350,14 +355,195 @@ impl MallocSizeOf for AttributeStorageHeader {
     }
 }
 
-type AttributeStorageInner =
-    Option<UniqueArc<HeaderSlice<AttributeStorageHeader, MaybeUninit<AttributeEntry>>>>;
+const ENTRIES_OFFSET: usize = {
+    let header_size = std::mem::size_of::<AttributeStorageHeader>();
+    let entry_align = std::mem::align_of::<MaybeUninit<AttributeEntry>>();
+    (header_size + entry_align - 1) & !(entry_align - 1)
+};
+
+#[inline]
+fn storage_layout(capacity: usize) -> (std::alloc::Layout, usize) {
+    let header_layout = std::alloc::Layout::new::<AttributeStorageHeader>();
+    let array_layout = std::alloc::Layout::array::<MaybeUninit<AttributeEntry>>(capacity)
+        .expect("AttributeStorage capacity overflow");
+    let (layout, entries_offset) = header_layout
+        .extend(array_layout)
+        .expect("AttributeStorage layout overflow");
+    (layout.pad_to_align(), entries_offset)
+}
+
+/// Thin-pointer heap allocation holding an [`AttributeStorageHeader`] followed by
+/// `capacity` trailing [`MaybeUninit<AttributeEntry>`] slots (of which `0..length`
+/// are initialized). Keeps `Option<AttributeStorageBuf>` at 8 bytes while avoiding
+/// atomic refcounts, iterator-based uninit loops, and `swap_with_slice` overhead.
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct AttributeStorageBuf {
+    ptr: NonNull<AttributeStorageHeader>,
+    _marker: PhantomData<AttributeEntry>,
+}
+
+impl AttributeStorageBuf {
+    #[expect(unsafe_code)]
+    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
+    fn alloc_uninit(capacity: usize) -> Self {
+        const {
+            assert!(std::mem::size_of::<AttributeEntry>() > 0);
+        }
+        if capacity > isize::MAX as usize {
+            panic!("Capacity overflow");
+        }
+        let (layout, entries_offset) = storage_layout(capacity);
+        debug_assert_eq!(entries_offset, ENTRIES_OFFSET);
+        unsafe {
+            let raw = std::alloc::alloc(layout);
+            let Some(raw) = NonNull::new(raw) else {
+                std::alloc::handle_alloc_error(layout);
+            };
+            let header = raw.cast::<AttributeStorageHeader>();
+            header.as_ptr().write(AttributeStorageHeader {
+                capacity,
+                length: 0,
+                presentational_hints: None,
+            });
+            Self {
+                ptr: header,
+                _marker: PhantomData,
+            }
+        }
+    }
+
+    #[inline]
+    #[expect(unsafe_code)]
+    fn header(&self) -> &AttributeStorageHeader {
+        unsafe { self.ptr.as_ref() }
+    }
+
+    #[inline]
+    #[expect(unsafe_code)]
+    fn header_mut(&mut self) -> &mut AttributeStorageHeader {
+        unsafe { self.ptr.as_mut() }
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.header().capacity
+    }
+
+    #[inline]
+    fn length(&self) -> usize {
+        self.header().length
+    }
+
+    #[inline]
+    #[expect(unsafe_code)]
+    fn entries_ptr(&self) -> *const MaybeUninit<AttributeEntry> {
+        unsafe {
+            self.ptr
+                .as_ptr()
+                .cast::<u8>()
+                .add(ENTRIES_OFFSET)
+                .cast::<MaybeUninit<AttributeEntry>>()
+        }
+    }
+
+    #[inline]
+    #[expect(unsafe_code)]
+    fn entries_mut_ptr(&mut self) -> *mut MaybeUninit<AttributeEntry> {
+        unsafe {
+            self.ptr
+                .as_ptr()
+                .cast::<u8>()
+                .add(ENTRIES_OFFSET)
+                .cast::<MaybeUninit<AttributeEntry>>()
+        }
+    }
+
+    #[inline]
+    #[expect(unsafe_code)]
+    fn slice(&self) -> &[MaybeUninit<AttributeEntry>] {
+        unsafe { std::slice::from_raw_parts(self.entries_ptr(), self.capacity()) }
+    }
+
+    #[inline]
+    #[expect(unsafe_code)]
+    fn slice_mut(&mut self) -> &mut [MaybeUninit<AttributeEntry>] {
+        let capacity = self.capacity();
+        unsafe { std::slice::from_raw_parts_mut(self.entries_mut_ptr(), capacity) }
+    }
+
+    #[expect(unsafe_code)]
+    fn grow_to(&mut self, new_capacity: usize) {
+        let old_capacity = self.capacity();
+        debug_assert!(new_capacity > old_capacity);
+        if new_capacity > isize::MAX as usize {
+            panic!("Capacity overflow");
+        }
+        let length = self.length();
+        let (new_layout, new_offset) = storage_layout(new_capacity);
+        debug_assert_eq!(new_offset, ENTRIES_OFFSET);
+        let (old_layout, _) = storage_layout(old_capacity);
+        unsafe {
+            let new_raw = std::alloc::alloc(new_layout);
+            let Some(new_raw) = NonNull::new(new_raw) else {
+                std::alloc::handle_alloc_error(new_layout);
+            };
+            let new_header = new_raw.as_ptr().cast::<AttributeStorageHeader>();
+            let old_header = self.ptr.as_ptr();
+            let presentational_hints =
+                std::ptr::read(std::ptr::addr_of!((*old_header).presentational_hints));
+            std::ptr::write(
+                new_header,
+                AttributeStorageHeader {
+                    capacity: new_capacity,
+                    length,
+                    presentational_hints,
+                },
+            );
+            if length > 0 {
+                let src = old_header
+                    .cast::<u8>()
+                    .add(ENTRIES_OFFSET)
+                    .cast::<MaybeUninit<AttributeEntry>>();
+                let dst = new_raw
+                    .as_ptr()
+                    .add(ENTRIES_OFFSET)
+                    .cast::<MaybeUninit<AttributeEntry>>();
+                std::ptr::copy_nonoverlapping(src, dst, length);
+            }
+            self.ptr = NonNull::new_unchecked(new_header);
+            std::alloc::dealloc(old_header.cast::<u8>(), old_layout);
+        }
+    }
+}
+
+impl Drop for AttributeStorageBuf {
+    #[expect(unsafe_code)]
+    fn drop(&mut self) {
+        unsafe {
+            let header = self.ptr.as_ptr();
+            let capacity = (*header).capacity;
+            let length = (*header).length;
+            let entries = header
+                .cast::<u8>()
+                .add(ENTRIES_OFFSET)
+                .cast::<MaybeUninit<AttributeEntry>>();
+            for i in 0..length {
+                (*entries.add(i)).assume_init_drop();
+            }
+            std::ptr::drop_in_place(std::ptr::addr_of_mut!((*header).presentational_hints));
+            let (layout, _) = storage_layout(capacity);
+            std::alloc::dealloc(header.cast::<u8>(), layout);
+        }
+    }
+}
+
+type AttributeStorageInner = Option<AttributeStorageBuf>;
 
 /// Storage for an element's attributes. Contains an internal `DomRefCell` so that
 /// `ensure_dom` can split its borrow around `Attr::new()` allocation, preventing
 /// GC-during-allocation panics from double-borrowing.
-/// The attributes are stored in a `HeaderSlice` so that we can also store the
-/// presentational hints derived from the attributes in the header.
+/// The attributes are stored in a thin-pointer header+slice buffer so that we can
+/// also store the presentational hints derived from the attributes in the header.
 /// This is a compromise in order to avoid increasing the size of `Element`,
 /// while having a minimal impact on performance.
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -371,10 +557,9 @@ impl MallocSizeOf for AttributeStorage {
         let Some(attributes) = &*attributes else {
             return 0;
         };
-        let capacity = attributes.len();
-        let mut n = std::mem::size_of::<AttributeStorageHeader>() + attributes.header.size_of(ops);
-        n += capacity * std::mem::size_of::<MaybeUninit<AttributeEntry>>();
-        for entry in &attributes.slice()[..attributes.header.length] {
+        let capacity = attributes.capacity();
+        let mut n = storage_layout(capacity).0.size() + attributes.header().size_of(ops);
+        for entry in &attributes.slice()[..attributes.length()] {
             unsafe {
                 n += entry.assume_init_ref().size_of(ops);
             }
@@ -393,7 +578,7 @@ impl<'a> AttributesBorrow<'a> {
     #[expect(unsafe_code)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = AttrRef<'_>> + '_ {
         if let Some(attributes) = &*self.0 {
-            let iterator = attributes.slice()[..self.len()]
+            let iterator = attributes.slice()[..attributes.length()]
                 .iter()
                 .map(|entry| unsafe { entry.assume_init_ref() }.as_ref());
             Either::Left(iterator)
@@ -407,7 +592,7 @@ impl<'a> AttributesBorrow<'a> {
         let Some(attributes) = &*self.0 else {
             return 0;
         };
-        attributes.header.length
+        attributes.length()
     }
 
     #[inline]
@@ -423,15 +608,13 @@ impl<'a> AttributesBorrow<'a> {
     #[inline]
     #[expect(unsafe_code)]
     pub(crate) fn get(&self, index: usize) -> Option<AttrRef<'_>> {
-        if index >= self.len() {
+        let Some(attributes) = &*self.0 else {
+            return None;
+        };
+        if index >= attributes.length() {
             return None;
         }
-        self.0
-            .as_ref()
-            .unwrap()
-            .slice()
-            .get(index)
-            .map(|entry| unsafe { entry.assume_init_ref() }.as_ref())
+        Some(unsafe { attributes.slice()[index].assume_init_ref() }.as_ref())
     }
 }
 
@@ -446,7 +629,7 @@ impl<'a> AttributesRef<'a> {
         let Some(attributes) = self.0 else {
             return std::slice::Iter::default();
         };
-        let slice = &attributes.slice()[..self.len()];
+        let slice = &attributes.slice()[..attributes.length()];
         // TODO: Once MSRV is raised to 1.93, use `slice.assume_init_ref()`.
         unsafe { &*(slice as *const [MaybeUninit<AttributeEntry>] as *const [AttributeEntry]) }
             .iter()
@@ -457,12 +640,12 @@ impl<'a> AttributesRef<'a> {
         let Some(attributes) = self.0 else {
             return 0;
         };
-        attributes.header.length
+        attributes.length()
     }
 
     #[inline]
     pub(crate) fn presentational_hints(&self) -> Option<&'a Arc<Locked<PropertyDeclarationBlock>>> {
-        self.0.as_ref()?.header.presentational_hints.as_ref()
+        self.0.as_ref()?.header().presentational_hints.as_ref()
     }
 }
 
@@ -488,63 +671,40 @@ impl AttributeStorage {
     /// Reserve room for at least `additional` more attributes. Unlike `reserve()`, this
     /// will not deliberately over-allocate to speculatively avoid frequent allocations.
     #[inline]
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn reserve_exact(&self, additional: usize) {
+        if additional == 0 {
+            return;
+        }
         let mut attributes = self.0.borrow_mut();
-        let Some(attributes) = &mut *attributes else {
-            *attributes = Some(UniqueArc::from_header_and_iter_with_size(
-                AttributeStorageHeader::default(),
-                std::iter::repeat_with(MaybeUninit::uninit).take(additional),
-                additional,
-            ));
+        let Some(attributes_buf) = &mut *attributes else {
+            *attributes = Some(AttributeStorageBuf::alloc_uninit(additional));
             return;
         };
-        let current_length = attributes.header.length;
-        let current_capacity = attributes.len();
+        let current_length = attributes_buf.length();
+        let current_capacity = attributes_buf.capacity();
         let needed_capacity = current_length.saturating_add(additional);
-        if needed_capacity > isize::MAX as usize {
-            panic!("Capacity overflow");
-        }
-
-        // Fast path if we already have enough capacity.
         if needed_capacity <= current_capacity {
             return;
         }
-
-        // Replace the UniqueArc with a new one with more capacity, filled with
-        // the data taken from the old one.
-        let mut new_attributes = UniqueArc::from_header_and_iter_with_size(
-            AttributeStorageHeader {
-                presentational_hints: attributes.header.presentational_hints.take(),
-                length: 0,
-            },
-            std::iter::repeat_with(MaybeUninit::uninit).take(needed_capacity),
-            needed_capacity,
-        );
-        new_attributes.slice_mut()[0..current_length]
-            .swap_with_slice(&mut attributes.slice_mut()[0..current_length]);
-        std::mem::swap(
-            &mut new_attributes.header.length,
-            &mut attributes.header.length,
-        );
-        *attributes = new_attributes;
+        attributes_buf.grow_to(needed_capacity);
     }
 
     /// Reserve room for at least `additional` more attributes. The collection may reserve
     /// more space to speculatively avoid frequent reallocations.
+    #[allow(dead_code)]
     pub(crate) fn reserve(&self, additional: usize) {
+        if additional == 0 {
+            return;
+        }
         let mut borrow = self.0.borrow_mut();
         let Some(attributes) = &mut *borrow else {
-            *borrow = Some(UniqueArc::from_header_and_iter_with_size(
-                AttributeStorageHeader::default(),
-                std::iter::repeat_with(MaybeUninit::uninit).take(additional),
-                additional,
+            *borrow = Some(AttributeStorageBuf::alloc_uninit(
+                additional.max(MIN_INITIAL_CAPACITY),
             ));
             return;
         };
-        let current_length = attributes.header.length;
-        let current_capacity = attributes.len();
-        std::mem::drop(borrow);
+        let current_length = attributes.length();
+        let current_capacity = attributes.capacity();
         let needed_capacity = current_length.saturating_add(additional);
 
         // Fast path if we already have enough capacity.
@@ -555,18 +715,30 @@ impl AttributeStorage {
         // Doubling the capacity provides exponential growth, so that `push()` can have
         // an amortized cost of O(1). The doubling cannot overflow `usize` because the
         // capacity doesn't exceed `isize::MAX`.
-        let new_capacity = needed_capacity.max(current_capacity * 2);
-        self.reserve_exact(new_capacity - current_length);
+        let new_capacity = needed_capacity
+            .max(current_capacity * 2)
+            .max(MIN_INITIAL_CAPACITY);
+        attributes.grow_to(new_capacity);
     }
 
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn push(&self, entry: AttributeEntry) {
-        self.reserve(1);
         let mut attributes = self.0.borrow_mut();
-        let attributes = attributes.as_mut().unwrap();
-        let current_length = attributes.header.length;
-        attributes.slice_mut()[current_length].write(entry);
-        attributes.header.length = current_length + 1;
+        let attributes_buf = match &mut *attributes {
+            Some(buf) => {
+                let current_length = buf.length();
+                let current_capacity = buf.capacity();
+                if current_length == current_capacity {
+                    let new_capacity = (current_capacity * 2).max(MIN_INITIAL_CAPACITY);
+                    buf.grow_to(new_capacity);
+                }
+                buf
+            },
+            None => attributes.insert(AttributeStorageBuf::alloc_uninit(MIN_INITIAL_CAPACITY)),
+        };
+        let current_length = attributes_buf.length();
+        attributes_buf.slice_mut()[current_length].write(entry);
+        attributes_buf.header_mut().length = current_length + 1;
     }
 
     /// Push raw attribute data.
@@ -588,7 +760,7 @@ impl AttributeStorage {
             assert_valid_index(index, 0);
             unreachable!("The above should panic with the right message");
         };
-        let current_length = attributes.header.length;
+        let current_length = attributes.length();
         assert_valid_index(index, current_length);
         let slice = attributes.slice_mut();
         let slice_ptr = slice.as_mut_ptr();
@@ -601,7 +773,7 @@ impl AttributeStorage {
                 current_length - index - 1,
             );
         }
-        attributes.header.length -= 1;
+        attributes.header_mut().length -= 1;
         removed
     }
 
@@ -614,7 +786,7 @@ impl AttributeStorage {
             assert_valid_index(index, 0);
             unreachable!("The above should panic with the right message");
         };
-        assert_valid_index(index, attributes.header.length);
+        assert_valid_index(index, attributes.length());
         let slot = &mut attributes.slice_mut()[index];
         unsafe {
             slot.assume_init_drop();
@@ -641,7 +813,7 @@ impl AttributeStorage {
                 assert_valid_index(index, 0);
                 unreachable!("The above should panic with the right message");
             };
-            assert_valid_index(index, attributes.header.length);
+            assert_valid_index(index, attributes.length());
 
             // Fast path: already materialized.
             if let AttributeEntry::Dom(attr) =
@@ -690,34 +862,18 @@ impl AttributeStorage {
     }
 
     #[expect(unsafe_code)]
+    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
     pub(crate) fn set_presentational_hints(
         &self,
         presentational_hints: Option<Arc<Locked<PropertyDeclarationBlock>>>,
     ) {
-        unsafe { self.0.borrow_mut_for_layout() }
-            .get_or_insert_with(|| {
-                UniqueArc::from_header_and_iter(
-                    AttributeStorageHeader::default(),
-                    std::iter::empty::<MaybeUninit<AttributeEntry>>(),
-                )
-            })
-            .header
-            .presentational_hints = presentational_hints;
-    }
-}
-
-impl Drop for AttributeStorage {
-    #[expect(unsafe_code)]
-    fn drop(&mut self) {
-        let mut attributes = self.0.borrow_mut();
-        let Some(attributes) = &mut *attributes else {
-            return;
-        };
-        let length = attributes.header.length;
-        for entry in &mut attributes.slice_mut()[..length] {
-            unsafe {
-                entry.assume_init_drop();
-            }
+        let slot = unsafe { self.0.borrow_mut_for_layout() };
+        if let Some(attributes) = slot {
+            attributes.header_mut().presentational_hints = presentational_hints;
+        } else if presentational_hints.is_some() {
+            let mut buf = AttributeStorageBuf::alloc_uninit(0);
+            buf.header_mut().presentational_hints = presentational_hints;
+            *slot = Some(buf);
         }
     }
 }
@@ -731,7 +887,7 @@ unsafe impl crate::dom::bindings::trace::JSTraceable for AttributeStorage {
         let Some(attributes) = &*attributes else {
             return;
         };
-        for entry in attributes.slice()[..attributes.header.length].iter() {
+        for entry in attributes.slice()[..attributes.length()].iter() {
             if let AttributeEntry::Dom(attr) = unsafe { entry.assume_init_ref() } {
                 unsafe { js::rust::Trace::trace(attr, trc) };
             }

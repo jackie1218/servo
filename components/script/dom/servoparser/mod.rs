@@ -263,6 +263,18 @@ impl ServoParser {
         fast_fragment::try_replace_all_html_fragment_fast(cx, context, input, target)
     }
 
+    /// Attempt single-pass zero-copy fast-path HTML document parsing for inactive `DOMParser`
+    /// documents when `input` contains only well-formed body content without document-structure
+    /// or head tags. Returns `false` with zero side effects on `document` if full `html5ever`
+    /// parsing is needed.
+    pub(crate) fn try_parse_html_document_fast(
+        cx: &mut JSContext,
+        document: &Document,
+        input: &DOMString,
+    ) -> bool {
+        fast_fragment::try_parse_html_document_fast(cx, document, input)
+    }
+
     /// Parse an HTML fragment directly into a detached synthetic `<html>` root whose nodes
     /// already belong to `context`'s target owner document (or `<template>`'s contents owner
     /// document), avoiding allocating a throwaway `Document`, `DocumentLoader`, `ServoParser`,
@@ -822,16 +834,28 @@ impl ServoParser {
         // TODO
         // Step 2. Set the insertion point to undefined.
         self.tokenizer.end(cx);
-        // Step 3. Update the current document readiness to "interactive".
-        self.document
-            .update_the_current_document_readiness(cx, DocumentReadyState::Interactive);
-        // Step 4. Pop all the nodes off the stack of open elements.
-        self.document
-            .set_current_parser(None, SetParserReason::FinishingParser);
-        // Step 5. While the list of scripts that will execute when the document has finished parsing is not empty:
-        self.document.start_the_end_loading_phase();
-        let url = self.tokenizer.url().clone();
-        self.document.finish_load(LoadType::PageSource(url), cx);
+        if !self.document.has_browsing_context() {
+            // Inactive documents without a browsing context (such as `DOMParser.parseFromString`
+            // and `Document.parseHTML*`) have no `PageSource` blocking load or browsing-context
+            // load lifecycle; skip `finish_load` to avoid `unknown completed load` stderr warnings
+            // and queued load-blocker tasks pinning throwaway documents.
+            self.document
+                .set_current_parser(None, SetParserReason::FinishingParser);
+            self.document.mark_ready_for_post_load_tasks();
+            self.document
+                .update_the_current_document_readiness(cx, DocumentReadyState::Complete);
+        } else {
+            // Step 3. Update the current document readiness to "interactive".
+            self.document
+                .update_the_current_document_readiness(cx, DocumentReadyState::Interactive);
+            // Step 4. Pop all the nodes off the stack of open elements.
+            self.document
+                .set_current_parser(None, SetParserReason::FinishingParser);
+            // Step 5. While the list of scripts that will execute when the document has finished parsing is not empty:
+            self.document.start_the_end_loading_phase();
+            let url = self.tokenizer.url().clone();
+            self.document.finish_load(LoadType::PageSource(url), cx);
+        }
 
         // Send the source contents to devtools, if needed.
         #[cfg(feature = "devtools")]

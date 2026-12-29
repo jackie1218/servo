@@ -184,7 +184,7 @@ impl RangeInputType {
 }
 
 impl SpecificInputType for RangeInputType {
-    fn text_input_widget(&self) -> Option<&DomRefCell<TextInputWidget>> {
+    fn text_input_widget(&self) -> Option<&TextInputWidget> {
         None
     }
 

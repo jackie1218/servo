@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, OnceCell};
-use std::cmp::min;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
@@ -42,9 +41,8 @@ use uuid::Uuid;
 use webrender_api::ImageKey as WebRenderImageKey;
 use webrender_api::units::DeviceIntSize;
 
-use crate::image_cache::KeyCacheState::PipelineClosed;
-
 const MAX_SVG_DEPTH: u32 = 500;
+const KEY_CACHE_LOW_WATER_MARK: usize = 4;
 
 thread_local! {
     pub static SUPPRESS_ABORT_IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
@@ -303,6 +301,10 @@ impl AllPendingLoads {
         }
     }
 
+    fn next_id(&mut self) -> LoadKey {
+        self.keygen.next()
+    }
+
     // get a PendingLoad from its LoadKey.
     fn get_by_key_mut(&mut self, key: &LoadKey) -> Option<&mut PendingLoad> {
         self.loads.get_mut(key)
@@ -550,38 +552,17 @@ enum PendingKey {
     Svg((LoadKey, RasterImage, DeviceIntSize)),
 }
 
-/// The state of the `WebRenderImageKey`` cache
-#[derive(Debug, Default, MallocSizeOf)]
-enum KeyCacheState {
-    /// We already requested a batch of keys.
-    PendingBatch,
-    /// We have some keys in the cache.
-    Ready(Vec<WebRenderImageKey>),
-    /// Currently filling images from the KeyCache. No new keys will be requested.
-    Processing,
-    /// We will not process any images anymore because the pipeline is shut down.
-    #[default]
-    PipelineClosed,
-}
-
-impl KeyCacheState {
-    fn size(&self) -> usize {
-        match self {
-            KeyCacheState::PendingBatch |
-            KeyCacheState::Processing |
-            KeyCacheState::PipelineClosed => 0,
-            KeyCacheState::Ready(items) => items.len(),
-        }
-    }
-}
-
 /// As getting new keys takes a round trip over the constellation, we keep a small cache of them.
 /// Additionally, this cache will store image resources that do not have a key yet because those
 /// are needed to complete the load.
-#[derive(Default, MallocSizeOf)]
+#[derive(MallocSizeOf)]
 struct KeyCache {
-    /// A cache of `WebRenderImageKey`.
-    cache: KeyCacheState,
+    /// Available `WebRenderImageKey`s ready for immediate use.
+    keys: Vec<WebRenderImageKey>,
+    /// Whether an async key-batch request is currently in flight or being applied.
+    batch_in_flight: bool,
+    /// We will not process any images anymore because the pipeline is shut down.
+    pipeline_closed: bool,
     /// These images are loaded but have no key assigned to yet.
     images_pending_keys: VecDeque<PendingKey>,
     /// A set of `LoadKey` and image size pairs which have been evicted
@@ -589,10 +570,24 @@ struct KeyCache {
     evicted_images: HashSet<(LoadKey, DeviceIntSize)>,
 }
 
+impl Default for KeyCache {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            batch_in_flight: false,
+            pipeline_closed: true,
+            images_pending_keys: VecDeque::new(),
+            evicted_images: HashSet::new(),
+        }
+    }
+}
+
 impl KeyCache {
     fn new() -> Self {
-        KeyCache {
-            cache: KeyCacheState::Ready(Vec::new()),
+        Self {
+            keys: Vec::new(),
+            batch_in_flight: false,
+            pipeline_closed: false,
             images_pending_keys: VecDeque::new(),
             evicted_images: HashSet::new(),
         }
@@ -698,7 +693,7 @@ impl ImageCacheStore {
         }
     }
 
-    /// If a key is available the image will be immediately loaded, otherwise it will load then the next batch of
+    /// If a key is available the image will be immediately loaded, otherwise it will load when the next batch of
     /// keys is received. Only call this if the image does not have a `LoadKey` yet.
     fn load_image_with_keycache(&mut self, pending_image: PendingKey) {
         if let PendingKey::Svg((pending_id, ref _raster_image, requested_size)) = pending_image &&
@@ -710,20 +705,17 @@ impl ImageCacheStore {
                 .remove_being_rasterized(pending_id, requested_size);
             return;
         }
-        match self.key_cache.cache {
-            KeyCacheState::PendingBatch | KeyCacheState::Processing => {
-                self.key_cache.images_pending_keys.push_back(pending_image);
-            },
-            KeyCacheState::Ready(ref mut cache) => match cache.pop() {
-                Some(image_key) => {
-                    self.set_key_and_finish_load(pending_image, image_key);
-                },
-                None => {
-                    self.key_cache.images_pending_keys.push_back(pending_image);
-                    self.fetch_more_image_keys();
-                },
-            },
-            KeyCacheState::PipelineClosed => {},
+        if self.key_cache.pipeline_closed {
+            return;
+        }
+        if let Some(image_key) = self.key_cache.keys.pop() {
+            if self.key_cache.keys.len() <= KEY_CACHE_LOW_WATER_MARK {
+                self.fetch_more_image_keys();
+            }
+            self.set_key_and_finish_load(pending_image, image_key);
+        } else {
+            self.key_cache.images_pending_keys.push_back(pending_image);
+            self.fetch_more_image_keys();
         }
     }
 
@@ -738,40 +730,32 @@ impl ImageCacheStore {
     }
 
     fn fetch_more_image_keys(&mut self) {
-        self.key_cache.cache = KeyCacheState::PendingBatch;
+        if self.key_cache.pipeline_closed || self.key_cache.batch_in_flight {
+            return;
+        }
+        self.key_cache.batch_in_flight = true;
         self.paint_api
             .generate_image_key_async(self.webview_id, self.pipeline_id);
     }
 
     /// Insert received keys into the cache and complete the loading of images.
     fn insert_keys_and_load_images(&mut self, image_keys: Vec<WebRenderImageKey>) {
-        match &mut self.key_cache.cache {
-            KeyCacheState::Processing => {
-                // We can set this now to ready as we have the exclusive write access.
-                self.key_cache.cache = KeyCacheState::Ready(image_keys);
-                let len = min(
-                    self.key_cache.cache.size(),
-                    self.key_cache.images_pending_keys.len(),
-                );
-                let images = self
-                    .key_cache
-                    .images_pending_keys
-                    .drain(0..len)
-                    .collect::<Vec<PendingKey>>();
-                for key in images {
-                    self.load_image_with_keycache(key);
-                }
-                // It is important to fetch new image keys as we might have missed previous returns.
-                if !self.key_cache.images_pending_keys.is_empty() {
-                    self.paint_api
-                        .generate_image_key_async(self.webview_id, self.pipeline_id);
-                    self.key_cache.cache = KeyCacheState::PendingBatch
-                }
-            },
-            KeyCacheState::PendingBatch | KeyCacheState::Ready(_) => {
-                unreachable!("A batch was received while we didn't request one")
-            },
-            PipelineClosed => {},
+        if self.key_cache.pipeline_closed {
+            return;
+        }
+        self.key_cache.batch_in_flight = false;
+        self.key_cache.keys.extend(image_keys);
+        while !self.key_cache.keys.is_empty() {
+            let Some(pending_image) = self.key_cache.images_pending_keys.pop_front() else {
+                break;
+            };
+            self.load_image_with_keycache(pending_image);
+        }
+        // It is important to fetch new image keys if pending images remain or the cache is low.
+        if !self.key_cache.images_pending_keys.is_empty() ||
+            self.key_cache.keys.len() <= KEY_CACHE_LOW_WATER_MARK
+        {
+            self.fetch_more_image_keys();
         }
     }
 
@@ -980,19 +964,24 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
             ..usvg::Options::default()
         };
 
+        let mut store = ImageCacheStore {
+            pending_loads: AllPendingLoads::new(),
+            completed_loads: HashMap::new(),
+            vector_images: FxHashMap::default(),
+            rasterized_vector_images: FxHashMap::default(),
+            broken_image_icon_image: OnceCell::new(),
+            paint_api: paint_api.clone(),
+            pipeline_id,
+            webview_id,
+            key_cache: KeyCache::new(),
+            svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
+        };
+        // Pre-seed the image key cache asynchronously so early `<canvas>` contexts and images
+        // do not block `ScriptThread` on synchronous `generate_image_key_blocking` IPC.
+        store.fetch_more_image_keys();
+
         Arc::new(ImageCacheImpl {
-            store: Arc::new(Mutex::new(ImageCacheStore {
-                pending_loads: AllPendingLoads::new(),
-                completed_loads: HashMap::new(),
-                vector_images: FxHashMap::default(),
-                rasterized_vector_images: FxHashMap::default(),
-                broken_image_icon_image: OnceCell::new(),
-                paint_api: paint_api.clone(),
-                pipeline_id,
-                webview_id,
-                key_cache: KeyCache::new(),
-                svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
-            })),
+            store: Arc::new(Mutex::new(store)),
             svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
             broken_image_icon_data: self.broken_image_icon_data.clone(),
             thread_pool: self.thread_pool.clone(),
@@ -1065,18 +1054,20 @@ impl ImageCache for ImageCacheImpl {
     }
 
     fn get_image_key(&self) -> Option<WebRenderImageKey> {
-        let mut store = self.store.lock();
-        if let KeyCacheState::Ready(ref mut cache) = store.key_cache.cache {
-            if let Some(image_key) = cache.pop() {
+        let (paint_api, webview_id) = {
+            let mut store = self.store.lock();
+            if let Some(image_key) = store.key_cache.keys.pop() {
+                if store.key_cache.keys.len() <= KEY_CACHE_LOW_WATER_MARK {
+                    store.fetch_more_image_keys();
+                }
                 return Some(image_key);
             }
 
             store.fetch_more_image_keys();
-        }
+            (store.paint_api.clone(), store.webview_id)
+        };
 
-        store
-            .paint_api
-            .generate_image_key_blocking(store.webview_id)
+        paint_api.generate_image_key_blocking(webview_id)
     }
 
     fn get_image(
@@ -1401,6 +1392,116 @@ impl ImageCache for ImageCacheImpl {
         }
     }
 
+    fn insert_inline_svg(
+        &self,
+        url: ServoUrl,
+        origin: ImmutableOrigin,
+        svg_id: Uuid,
+        xml_bytes: Vec<u8>,
+    ) -> bool {
+        let Ok(parsed) = parse_svg_document_in_memory(
+            &xml_bytes,
+            self.usvg_options.clone(),
+            self.usvg_font_resolver.clone(),
+        ) else {
+            return false;
+        };
+
+        let vector_image_data = VectorImageData {
+            svg_tree: Arc::new(parsed.svg_tree),
+            natural_width: parsed.natural_width,
+            natural_height: parsed.natural_height,
+            natural_ratio: parsed.natural_ratio,
+            cors_status: CorsStatus::Safe,
+        };
+        let natural_dimensions = vector_image_data.svg_tree.size().to_int_size();
+        let metadata = ImageMetadata {
+            width: natural_dimensions.width(),
+            height: natural_dimensions.height(),
+        };
+
+        let mut evicted_load_listeners = Vec::new();
+        let mut evicted_raster_listeners = Vec::new();
+        {
+            let mut store = self.store.lock();
+            let key = store.pending_loads.next_id();
+
+            let vector_image = VectorImage {
+                id: key,
+                svg_id: Some(svg_id),
+                metadata,
+                natural_width: vector_image_data.natural_width,
+                natural_height: vector_image_data.natural_height,
+                natural_ratio: vector_image_data.natural_ratio,
+                cors_status: vector_image_data.cors_status,
+                load_time: Some(CrossProcessInstant::now()),
+            };
+
+            store.vector_images.insert(key, vector_image_data);
+            let image_response = ImageResponse::Loaded(Image::Vector(vector_image), url.clone());
+            let completed_load = CompletedLoad::new(image_response, key);
+            if let Some(previous_completed) = store
+                .completed_loads
+                .insert((url, origin, None), completed_load)
+            {
+                let old_id = previous_completed.id;
+                if old_id != key {
+                    store.vector_images.remove(&old_id);
+                    let images_to_remove = store
+                        .rasterized_vector_images
+                        .keys()
+                        .filter(|(id, _size)| *id == old_id)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    for (id, requested_size) in images_to_remove {
+                        let listeners = store.remove_rasterized_vector_image(&id, &requested_size);
+                        if !listeners.is_empty() {
+                            evicted_raster_listeners.push((id, requested_size, listeners));
+                        }
+                    }
+                }
+            }
+
+            if let Some(old_mapped_image_id) = self.svg_id_image_id_map.lock().insert(svg_id, key) &&
+                old_mapped_image_id != key
+            {
+                if let Some(pending_load) = store.pending_loads.remove(&old_mapped_image_id) {
+                    evicted_load_listeners = pending_load.listeners;
+                }
+                store.vector_images.remove(&old_mapped_image_id);
+                let images_to_remove = store
+                    .rasterized_vector_images
+                    .keys()
+                    .filter(|(id, _size)| *id == old_mapped_image_id)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for (id, requested_size) in images_to_remove {
+                    let listeners = store.remove_rasterized_vector_image(&id, &requested_size);
+                    if !listeners.is_empty() {
+                        evicted_raster_listeners.push((id, requested_size, listeners));
+                    }
+                }
+            }
+        }
+
+        for listener in evicted_load_listeners {
+            listener.respond(ImageResponse::FailedToLoadOrDecode);
+        }
+        for (image_id, requested_size, listeners) in evicted_raster_listeners {
+            for (pipeline_id, callback) in listeners {
+                callback(ImageCacheResponseMessage::VectorImageRasterizationComplete(
+                    RasterizationCompleteResponse {
+                        pipeline_id,
+                        image_id,
+                        requested_size,
+                    },
+                ));
+            }
+        }
+
+        true
+    }
+
     /// Inform the image cache about a response for a pending request.
     fn notify_pending_response(&self, id: PendingImageId, action: FetchResponseMsg) {
         match (action, id) {
@@ -1513,12 +1614,21 @@ impl ImageCache for ImageCacheImpl {
 
     /// This method does not block
     fn dispatch_fill_key_cache_with_batch_of_keys(&self, image_keys: Vec<WebRenderImageKey>) {
-        // This is safe to do because of the following reason.
-        // The only way this can be in a unwelcome state is the following chain of events
-        // dispatch_fill_key -> get_image_key -> fetch_image_keys -> insert_keys_and_load_images.
-        // However, we ignore all calls for this when the state is set to processing. Returning
-        // the state to anything else enforces that we have the exclusive write access to the KeyCache.
-        self.store.lock().key_cache.cache = KeyCacheState::Processing;
+        {
+            let mut store = self.store.lock();
+            if store.key_cache.pipeline_closed {
+                return;
+            }
+            // Fast path: when no decoded images are queued waiting for keys (e.g. initial
+            // pre-seed or proactive canvas refill), populate the key cache synchronously so
+            // immediately following `get_image_key()` calls on ScriptThread hit the cache
+            // without racing a thread-pool task wakeup.
+            if store.key_cache.images_pending_keys.is_empty() {
+                store.key_cache.keys.extend(image_keys);
+                store.key_cache.batch_in_flight = false;
+                return;
+            }
+        }
 
         let store = self.store.clone();
         self.thread_pool.spawn(move || {

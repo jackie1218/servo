@@ -38,6 +38,9 @@ enum State {
     /// Before next draw we need to put current rendering
     /// in the background by calling [`VelloCPUDrawTarget::ensure_drawing`].
     Rendered,
+    /// Pixmap is already transparent black and `ctx` has no pending commands.
+    /// Avoids both an unnecessary render on readback and a 2MB pixmap clone on first draw.
+    Cleared,
 }
 
 pub(crate) struct VelloCPUDrawTarget {
@@ -82,13 +85,16 @@ impl VelloCPUDrawTarget {
         // push all clip layers back
         for (path, affine) in &self.clips {
             self.ctx.set_transform(*affine);
-            self.ctx.push_clip_layer(&path.0);
+            self.ctx.push_clip_layer(path.as_bez_path());
         }
     }
 
     fn ensure_drawing(&mut self) {
         match self.state {
             State::Drawing => {},
+            State::Cleared => {
+                self.state = State::Drawing;
+            },
             State::Rendered => {
                 self.ignore_clips(|self_| {
                     self_.ctx.set_transform(kurbo::Affine::IDENTITY);
@@ -116,7 +122,10 @@ impl VelloCPUDrawTarget {
             self.ignore_clips(|self_| {
                 self_.ctx.flush();
                 self_.ctx.render(&mut self_.pixmap, &mut self_.resources);
-                self_.ctx.reset_and_shrink();
+                // Use `reset()` instead of `reset_and_shrink()`: in vello_cpu,
+                // `reset_and_shrink()` reconstructs `RenderContext` from scratch,
+                // destroying and respawning its multi-threaded Rayon worker pool.
+                self_.ctx.reset();
                 self_.state = State::Rendered;
             });
         }
@@ -135,7 +144,7 @@ impl VelloCPUDrawTarget {
         }
         let viewport: Rect<f64> = Rect::from_size(self.get_size().cast());
         let Some(clip) = self.clips.iter().try_fold(viewport, |acc, (path, affine)| {
-            let mut bez = path.0.clone();
+            let mut bez = path.as_bez_path().clone();
             bez.apply_affine(*affine);
             acc.intersection(&bez.bounding_box().into())
         }) else {
@@ -175,8 +184,16 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
             resources: vello_cpu::Resources::new(),
             pixmap: vello_cpu::Pixmap::new(size.width, size.height),
             clips: Vec::new(),
-            state: State::Rendered,
+            state: State::Cleared,
         }
+    }
+
+    fn clear_to_transparent_black(&mut self) {
+        self.ctx.reset();
+        self.pixmap.data_as_u8_slice_mut().fill(0);
+        self.pixmap.set_may_have_transparency(true);
+        self.clips.clear();
+        self.state = State::Cleared;
     }
 
     fn canvas_store_sizes(
@@ -191,10 +208,8 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
     }
 
     fn clear_rect(&mut self, rect: &Rect<f32>, transform: Transform2D<f64>) {
-        // vello_cpu RenderContext only ever grows,
-        // so we need to use every opportunity to shrink it
         if self.is_viewport_cleared(rect, transform) {
-            self.ctx.reset_and_shrink();
+            self.ctx.reset();
             self.clips.clear(); // no clips are affecting rendering
             self.state = State::Drawing;
             return;
@@ -233,6 +248,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
             dest.to_u32(),
             self.pixmap.data_as_u8_slice_mut(),
         );
+        self.state = State::Rendered;
     }
 
     fn create_similar_draw_target(&self, size: &Size2D<i32>) -> Self {
@@ -300,7 +316,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
             self_.ctx.set_transform(transform.cast().into());
             self_.ctx.set_fill_rule(fill_rule.convert());
             self_.ctx.set_paint(paint(style, composition_options.alpha));
-            self_.ctx.fill_path(&path.0);
+            self_.ctx.fill_path(path.as_bez_path());
         });
         self.ctx.set_fill_rule(peniko::Fill::NonZero);
     }
@@ -379,7 +395,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         let affine = transform.cast().into();
         self.ctx.set_transform(affine);
         self.ctx.set_fill_rule(fill_rule.convert());
-        self.ctx.push_clip_layer(&path.0);
+        self.ctx.push_clip_layer(path.as_bez_path());
         self.clips.push((path.clone(), affine));
         self.ctx.set_fill_rule(peniko::Fill::NonZero);
     }
@@ -409,7 +425,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
             self_.ctx.set_transform(transform.cast().into());
             self_.ctx.set_paint(paint(style, composition_options.alpha));
             self_.ctx.set_stroke(line_options.convert());
-            self_.ctx.stroke_path(&path.0);
+            self_.ctx.stroke_path(path.as_bez_path());
         })
     }
 
@@ -613,5 +629,84 @@ fn paint(style: FillOrStrokeStyle, alpha: f64) -> vello_cpu::PaintType {
                 vello_cpu::PaintType::Image(image)
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use euclid::default::{Point2D, Rect, Size2D, Transform2D};
+    use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
+    use servo_canvas_traits::canvas::{
+        CompositionOptions, CompositionOrBlending, CompositionStyle, FillOrStrokeStyle,
+    };
+    use style::color::AbsoluteColor;
+
+    use super::{State, VelloCPUDrawTarget};
+    use crate::backend::GenericDrawTarget;
+
+    #[test]
+    fn clear_to_transparent_black_and_copy_surface_preserve_pixel_semantics() {
+        let mut target = VelloCPUDrawTarget::new(Size2D::new(8, 8));
+        assert_eq!(target.state, State::Cleared);
+        assert!(target.pixmap().iter().all(|&b| b == 0));
+
+        // Draw opaque red rect covering entire 8x8 canvas.
+        let red = AbsoluteColor::srgb_legacy(255, 0, 0, 1.0);
+        let comp = CompositionOptions {
+            alpha: 1.0,
+            composition_operation: CompositionOrBlending::Composition(CompositionStyle::SourceOver),
+        };
+        target.fill_rect(
+            &Rect::new(Point2D::new(0.0, 0.0), Size2D::new(8.0, 8.0)),
+            FillOrStrokeStyle::Color(red),
+            comp,
+            Transform2D::identity(),
+        );
+        let pixels = target.pixmap();
+        assert_eq!(&pixels[0..4], &[255, 0, 0, 255]);
+        assert_eq!(target.state, State::Rendered);
+
+        // In-place clear_to_transparent_black resets pixmap and returns to State::Cleared.
+        target.clear_to_transparent_black();
+        assert_eq!(target.state, State::Cleared);
+        assert!(target.pixmap().iter().all(|&b| b == 0));
+
+        // Writing via copy_surface (putImageData) transitions Cleared -> Rendered so subsequent
+        // draws composite over the written pixels instead of discarding them.
+        let green_data = vec![0u8, 255, 0, 255].repeat(64);
+        let snapshot = Snapshot::from_vec(
+            Size2D::new(8, 8),
+            SnapshotPixelFormat::RGBA,
+            SnapshotAlphaMode::Transparent {
+                premultiplied: true,
+            },
+            green_data,
+        );
+        let surface = target.create_source_surface_from_data(snapshot).unwrap();
+        target.copy_surface(
+            surface,
+            Rect::new(Point2D::new(0, 0), Size2D::new(8, 8)),
+            Point2D::new(0, 0),
+        );
+        assert_eq!(target.state, State::Rendered);
+
+        // Draw a 4x4 red rect in the top-left; bottom-right must still be green.
+        target.fill_rect(
+            &Rect::new(Point2D::new(0.0, 0.0), Size2D::new(4.0, 4.0)),
+            FillOrStrokeStyle::Color(red),
+            comp,
+            Transform2D::identity(),
+        );
+        let pixels = target.pixmap();
+        assert_eq!(&pixels[0..4], &[255, 0, 0, 255]);
+        let bottom_right = (7 * 8 + 7) * 4;
+        assert_eq!(&pixels[bottom_right..bottom_right + 4], &[0, 255, 0, 255]);
+
+        // Full-viewport clear_rect clears pixels using ctx.reset().
+        target.clear_rect(
+            &Rect::new(Point2D::new(0.0, 0.0), Size2D::new(8.0, 8.0)),
+            Transform2D::identity(),
+        );
+        assert!(target.pixmap().iter().all(|&b| b == 0));
     }
 }

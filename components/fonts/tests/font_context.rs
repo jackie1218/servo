@@ -391,4 +391,46 @@ mod font_context {
             "we should only have fetched the template data from the cache thread once"
         );
     }
+
+    #[test]
+    fn test_latin1_glyph_bitset_and_primary_latin1_font() {
+        let context = TestContext::new();
+
+        let mut style = style();
+        style.set_font_family(font_family(vec!["CSSTest ASCII", "CSSTest Basic"]));
+
+        let group = context.context.font_group(ServoArc::new(style));
+        let primary = group
+            .primary_latin1_font(&context.context)
+            .expect("CSSTest ASCII should be returned as primary Latin-1 font");
+        assert_eq!(&font_face_name(&primary.identifier()), "csstest-ascii");
+
+        for byte in 0u8..=255 {
+            let ch = char::from(byte);
+            assert_eq!(
+                primary.has_glyph_for(ch),
+                primary.glyph_index(ch).is_some(),
+                "Latin-1 bitset mismatch for U+{:04X}",
+                ch as u32
+            );
+            if primary.has_glyph_for(ch) {
+                let matched = group
+                    .find_by_codepoint(&context.context, ch, None, Language::UNKNOWN)
+                    .unwrap();
+                assert_eq!(
+                    primary, &matched,
+                    "primary_latin1_font disagreed with find_by_codepoint for U+{:04X}",
+                    ch as u32
+                );
+            }
+        }
+
+        // `'á'` is not covered by CSSTest ASCII, so primary_latin1_font reports no glyph and
+        // callers fall back to `find_by_codepoint` which selects CSSTest Basic.
+        assert!(!primary.has_glyph_for('á'));
+        let fallback = group
+            .find_by_codepoint(&context.context, 'á', None, Language::UNKNOWN)
+            .unwrap();
+        assert_eq!(&font_face_name(&fallback.identifier()), "csstest-basic-regular");
+    }
 }

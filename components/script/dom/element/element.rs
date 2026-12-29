@@ -125,7 +125,6 @@ use crate::dom::bindings::inheritance::{
 };
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
-use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout};
 use crate::dom::bindings::str::{BorrowedDOMString, DOMString};
 use crate::dom::bindings::weakref::WeakRef;
@@ -1248,6 +1247,21 @@ impl<'dom> LayoutDom<'dom, Element> {
         }
     }
 
+    /// Iterate over null-namespace attributes `(local_name, value)` in a single pass for layout.
+    #[expect(unsafe_code)]
+    #[inline]
+    pub(crate) fn each_null_ns_attr_for_layout<F>(self, mut callback: F)
+    where
+        F: FnMut(&'dom LocalName, &'dom AttrValue),
+    {
+        let storage = unsafe { self.unsafe_get().attrs.borrow_for_layout() };
+        for entry in storage.iter() {
+            if *entry.namespace_for_layout() == ns!() {
+                callback(entry.local_name_for_layout(), entry.value_for_layout());
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn has_class_or_part_for_layout(
         self,
@@ -2337,7 +2351,10 @@ impl Element {
         if *local_name != local_name!("class") && !local_name.starts_with("data-") {
             return false;
         }
-        if self.is_custom() || self.node.global().as_window().get_exists_mut_observer() {
+        if self.is_custom() ||
+            self.owner_window_unrooted(cx.no_gc())
+                .has_attribute_mutation_observers()
+        {
             return false;
         }
         #[cfg(feature = "devtools")]
@@ -2347,7 +2364,6 @@ impl Element {
         {
             return false;
         }
-        let _ = cx;
         true
     }
 
@@ -2383,7 +2399,9 @@ impl Element {
         self.will_mutate_attr(cx, attr_ref);
         if !is_relevant_attribute(data.identifier.namespace(), data.identifier.local_name()) &&
             !self.is_custom() &&
-            !self.node.global().as_window().get_exists_mut_observer()
+            !self
+                .owner_window_unrooted(cx.no_gc())
+                .has_attribute_mutation_observers()
         {
             self.attrs.push_raw(data);
             return;
@@ -2394,6 +2412,12 @@ impl Element {
             data.identifier.local_name(),
         ) {
             let local_name = data.identifier.local_name().clone();
+            if self.upcast::<Node>().is_in_a_document_tree() {
+                let doc = self.owner_document_unrooted(cx.no_gc());
+                if doc.has_indexed_attrs() {
+                    doc.update_indexed_attr(self, &local_name, None, Some(&*data.value));
+                }
+            }
             self.attrs.push_raw(data);
             self.finish_plain_raw_attribute_mutation(cx, &local_name);
             return;
@@ -2415,6 +2439,18 @@ impl Element {
         old_value: Option<&AttrValue>,
         new_value: Option<&AttrValue>,
     ) {
+        if *attr.namespace() == ns!() && self.upcast::<Node>().is_in_a_document_tree() {
+            let doc = self.owner_document_unrooted(cx.no_gc());
+            if doc.has_indexed_attrs() {
+                doc.update_indexed_attr(
+                    self,
+                    attr.local_name(),
+                    old_value.map(|v| &**v),
+                    new_value.map(|v| &**v),
+                );
+            }
+        }
+
         // Step 1. Queue a mutation record of "attributes" for element with attribute’s local name,
         // attribute’s namespace, oldValue, « », « », null, and null.
         let name = attr.local_name().clone();
@@ -2767,7 +2803,9 @@ impl Element {
                             data.identifier.namespace(),
                             data.identifier.local_name(),
                         ) && !self.is_custom() &&
-                            !self.node.global().as_window().get_exists_mut_observer()) ||
+                            !self
+                                .owner_window_unrooted(cx.no_gc())
+                                .has_attribute_mutation_observers()) ||
                             self.is_plain_raw_attribute_without_observers(
                                 cx,
                                 data.identifier.namespace(),
@@ -2792,6 +2830,23 @@ impl Element {
                 // `self.attrs` before we mutate `self.attrs` below.
                 let data = ContentAttributeData { identifier, value };
                 self.will_mutate_attr(cx, AttrRef::Raw(&data));
+                if *data.identifier.namespace() == ns!() &&
+                    self.upcast::<Node>().is_in_a_document_tree()
+                {
+                    let doc = self.owner_document_unrooted(cx.no_gc());
+                    if doc.has_indexed_attrs() {
+                        let attrs = self.attrs.borrow();
+                        if let Some(existing) = attrs.get(idx) {
+                            let old_val = existing.value();
+                            doc.update_indexed_attr(
+                                self,
+                                data.identifier.local_name(),
+                                Some(&**old_val),
+                                Some(&*data.value),
+                            );
+                        }
+                    }
+                }
                 let local_name = is_relevant_attribute(
                     data.identifier.namespace(),
                     data.identifier.local_name(),
@@ -2962,7 +3017,9 @@ impl Element {
                             data.identifier.namespace(),
                             data.identifier.local_name(),
                         ) && !self.is_custom() &&
-                            !self.node.global().as_window().get_exists_mut_observer()
+                            !self
+                                .owner_window_unrooted(cx.no_gc())
+                                .has_attribute_mutation_observers()
                         {
                             return;
                         }
@@ -2971,6 +3028,17 @@ impl Element {
                             data.identifier.namespace(),
                             data.identifier.local_name(),
                         ) {
+                            if self.upcast::<Node>().is_in_a_document_tree() {
+                                let doc = self.owner_document_unrooted(cx.no_gc());
+                                if doc.has_indexed_attrs() {
+                                    doc.update_indexed_attr(
+                                        self,
+                                        data.identifier.local_name(),
+                                        Some(&*data.value),
+                                        None,
+                                    );
+                                }
+                            }
                             self.finish_plain_raw_attribute_mutation(
                                 cx,
                                 data.identifier.local_name(),
@@ -3349,6 +3417,16 @@ impl Element {
             return;
         }
 
+        // Fast path: `(0.0, 0.0)` is always within `[min_scroll_range, max_scroll_range]`,
+        // so scrolling an element to `(0, 0)` when already at `(0, 0)` is a no-op whether
+        // or not the element has a scrolling box.
+        if x == 0.0 && y == 0.0 {
+            let current = window.scroll_offset_query_no_reflow(node);
+            if current.x == 0.0 && current.y == 0.0 {
+                return;
+            }
+        }
+
         // Step 10. If the element does not have any associated box, the element has no
         // associated scrolling box, or the element has no overflow, return a promise
         // resolved with a non-interrupted scroll result and abort the remaining steps.
@@ -3555,13 +3633,10 @@ impl Element {
     /// script callbacks. Normally that's not the case, so this method tries to detect
     /// when it's required so it can be avoided for performance reasons.
     pub(crate) fn needs_preserved_style_attribute_after_change(&self) -> bool {
-        // This is a global check for whether any mutation observers are installed on this
-        // Document at all. If cloning of the property declaration block (look at the
-        // caller of this method), starts showing up in profiles, this check may need to
-        // be a bit smarter. For instance, maybe only returning true if any mutation
-        // observer is installed on an inclusive ancestor and only if it has an observer
-        // with the attribute filter set to include `style`.
-        self.owner_window().get_exists_mut_observer() ||
+        // Only preserve the old style declaration block if at least one active attribute
+        // mutation observer exists on this Window or this element has a custom element
+        // attributeChangedCallback.
+        self.owner_window().has_attribute_mutation_observers() ||
             self.get_custom_element_definition()
                 .is_some_and(|custom_element_definition| {
                     custom_element_definition.has_attribute_changed_callback()
@@ -3569,6 +3644,9 @@ impl Element {
     }
 
     pub(crate) fn register_current_id_and_name_attribute(&self, cx: &mut JSContext) {
+        if self.id_attribute.borrow().is_none() && self.rare_data().is_none() {
+            return;
+        }
         if let Some(shadow_root) = self.containing_shadow_root() {
             if let Some(ref id) = *self.id_attribute.borrow() {
                 shadow_root.register_element_id(self, id);
@@ -3585,6 +3663,9 @@ impl Element {
     }
 
     pub(crate) fn unregister_current_id_and_name_attribute(&self, cx: &mut JSContext) {
+        if self.id_attribute.borrow().is_none() && self.rare_data().is_none() {
+            return;
+        }
         if let Some(shadow_root) = self.containing_shadow_root() {
             // Only unregister the element id if the node was disconnected from it's
             // shadow root (as opposed to the whole shadow tree being disconnected as a
@@ -4181,8 +4262,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scroll>
     fn Scroll(&self, cx: &mut JSContext, options: &ScrollToOptions) {
         // Step 1
-        let left = options.left.unwrap_or(self.ScrollLeft(cx));
-        let top = options.top.unwrap_or(self.ScrollTop(cx));
+        let left = options.left.unwrap_or_else(|| self.ScrollLeft(cx));
+        let top = options.top.unwrap_or_else(|| self.ScrollTop(cx));
         self.scroll(cx, left, top, options.parent.behavior);
     }
 
@@ -4264,6 +4345,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             return window.ScrollY(cx) as f64;
         }
 
+        // Fast path: clamping `0.0` always yields `0.0`, and elements without a layout box
+        // also return `0.0`, so skip the synchronous style/layout reflow.
+        if window.scroll_offset_query_no_reflow(node).y == 0.0 {
+            return 0.0;
+        }
+
         // Step 8. If the element does not have any associated box, return zero and
         // terminate these steps.
         if !self.has_css_layout_box_deprecated(cx) {
@@ -4328,6 +4415,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             return;
         }
 
+        // Fast path: setting scrollTop = 0 when already at (0, 0) is always a no-op.
+        if y == 0.0 {
+            let current = window.scroll_offset_query_no_reflow(node);
+            if current.x == 0.0 && current.y == 0.0 {
+                return;
+            }
+        }
+
         // Step 10. If the element does not have any associated box, the element has no
         // associated scrolling box, or the element has no overflow, terminate these
         // steps.
@@ -4379,6 +4474,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             !self.is_potentially_scrollable_body(cx)
         {
             return window.ScrollX(cx) as f64;
+        }
+
+        // Fast path: clamping `0.0` always yields `0.0`, and elements without a layout box
+        // also return `0.0`, so skip the synchronous style/layout reflow.
+        if window.scroll_offset_query_no_reflow(node).x == 0.0 {
+            return 0.0;
         }
 
         // Step 8. If the element does not have any associated box, return zero and
@@ -4442,6 +4543,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             let window_scroll_y = window.ScrollY(cx) as f32;
             window.scroll(cx, x, window_scroll_y, behavior);
             return;
+        }
+
+        // Fast path: setting scrollLeft = 0 when already at (0, 0) is always a no-op.
+        if x == 0.0 {
+            let current = window.scroll_offset_query_no_reflow(node);
+            if current.x == 0.0 && current.y == 0.0 {
+                return;
+            }
         }
 
         // Step 10. If the element does not have any associated box, the element has no

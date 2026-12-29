@@ -60,7 +60,7 @@ use crate::dom::imagebitmaprenderingcontext::ImageBitmapRenderingContext;
 use crate::dom::mediastream::MediaStream;
 use crate::dom::mediastreamtrack::MediaStreamTrack;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeDamage, NodeTraits};
+use crate::dom::node::{BindContext, Node, NodeDamage, NodeTraits};
 use crate::dom::offscreencanvas::OffscreenCanvas;
 use crate::dom::values::UNSIGNED_LONG_MAX;
 #[cfg(feature = "webgl")]
@@ -92,6 +92,10 @@ pub(crate) struct HTMLCanvasElement {
     /// itself which will take care of cleaning it up.
     #[no_trace]
     image_key: Cell<Option<ImageKey>>,
+
+    /// Whether any drawing has marked this canvas dirty (used to ensure canvases drawn while
+    /// detached lazily acquire an [`ImageKey`] once connected to the DOM).
+    ever_drawn: Cell<bool>,
 }
 
 impl HTMLCanvasElement {
@@ -106,6 +110,7 @@ impl HTMLCanvasElement {
             callback_id: Cell::new(0),
             blob_callbacks: DomRefCell::new(FxHashMap::default()),
             image_key: Default::default(),
+            ever_drawn: Cell::new(false),
         }
     }
 
@@ -147,6 +152,11 @@ impl HTMLCanvasElement {
         if let Some(ref context) = *self.context_mode.borrow() {
             context.mark_as_dirty()
         }
+    }
+
+    #[inline]
+    pub(crate) fn note_drawn(&self) {
+        self.ever_drawn.set(true);
     }
 
     pub(crate) fn set_natural_width(&self, cx: &mut js::context::JSContext, value: u32) {
@@ -196,8 +206,6 @@ impl HTMLCanvasElement {
         no_gc: &NoGC,
         make_rendering_context: impl FnOnce() -> RenderingContext,
     ) {
-        self.upcast::<Node>()
-            .dirty(no_gc, NodeDamage::ContentOrHeritage);
         self.context_mode
             .safe_borrow_mut(no_gc)
             .replace(make_rendering_context());
@@ -206,10 +214,20 @@ impl HTMLCanvasElement {
             return;
         };
 
+        // Defer WebRender ImageKey allocation for 2D contexts until the canvas actually draws
+        // and updates rendering while connected, avoiding blocking IPC for offscreen/hidden
+        // canvases that are never painted.
+        if matches!(rendering_context, RenderingContext::Context2d(..)) {
+            self.image_key.set(None);
+            return;
+        }
+
+        self.upcast::<Node>()
+            .dirty(no_gc, NodeDamage::ContentOrHeritage);
+
         let get_image_key = || self.owner_window().image_cache().get_image_key();
         let image_key = match rendering_context {
-            RenderingContext::Placeholder(..) => None,
-            RenderingContext::Context2d(..) => get_image_key(),
+            RenderingContext::Placeholder(..) | RenderingContext::Context2d(..) => None,
             RenderingContext::BitmapRenderer(..) => get_image_key(),
             #[cfg(feature = "webgl")]
             RenderingContext::WebGL(..) => get_image_key(),
@@ -421,9 +439,32 @@ impl HTMLCanvasElement {
         }
     }
 
-    pub(crate) fn update_rendering(&self, epoch: Epoch) -> Option<(ImageKey, bool)> {
+    pub(crate) fn update_rendering(
+        &self,
+        no_gc: &NoGC,
+        epoch: Epoch,
+    ) -> Option<(ImageKey, bool)> {
         let context = self.context()?;
-        let image_key = self.image_key.get()?;
+        let image_key = match self.image_key.get() {
+            Some(image_key) => image_key,
+            None => match &*context {
+                RenderingContext::Context2d(context_2d) => {
+                    if !self.upcast::<Node>().is_connected() || !self.is_valid() {
+                        // Clear the context's dirty flag while offscreen/empty; `ever_drawn`
+                        // ensures `bind_to_tree` re-queues this canvas if it is connected later.
+                        let _ = context_2d.update_rendering(epoch);
+                        return None;
+                    }
+                    let image_key = self.owner_window().image_cache().get_image_key()?;
+                    self.image_key.set(Some(image_key));
+                    context_2d.set_image_key(image_key);
+                    self.upcast::<Node>()
+                        .dirty(no_gc, NodeDamage::ContentOrHeritage);
+                    image_key
+                },
+                _ => return None,
+            },
+        };
         let (pending, is_webgpu) = match &*context {
             RenderingContext::Placeholder(..) => (false, false),
             RenderingContext::Context2d(context) => (context.update_rendering(epoch), false),
@@ -708,6 +749,15 @@ impl HTMLCanvasElementMethods<crate::DomTypeHolder> for HTMLCanvasElement {
 impl VirtualMethods for HTMLCanvasElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
+    }
+
+    fn bind_to_tree(&self, cx: &mut js::context::JSContext, context: &BindContext) {
+        if let Some(s) = self.super_type() {
+            s.bind_to_tree(cx, context);
+        }
+        if context.tree_connected && self.ever_drawn.get() && self.image_key.get().is_none() {
+            self.owner_document().mark_canvas_ref_as_dirty(self);
+        }
     }
 
     fn attribute_mutated(

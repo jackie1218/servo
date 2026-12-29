@@ -1739,7 +1739,7 @@ impl<'a> TableLayout<'a> {
         }
 
         table_layout.content_block_size = current_block_offset + offset_from_wrapper.block_end;
-        table_layout.fragments = FragmentChildren(table_layout_fragments);
+        table_layout.fragments = FragmentChildren::new(table_layout_fragments);
         table_layout
     }
 
@@ -1899,7 +1899,7 @@ impl<'a> TableLayout<'a> {
         let fragment = BoxFragment::new(
             self.table.grid_base_fragment_info,
             self.table.grid_style.clone(),
-            FragmentChildren(table_fragments),
+            FragmentChildren::new(table_fragments),
             content_size,
             PhysicalBoxSides::from_pbm(&self.pbm, LogicalSides::zero(), table_writing_mode),
             self.specific_layout_info_for_grid(),
@@ -2344,7 +2344,7 @@ impl<'a> RowFragmentLayout<'a> {
         let mut row_fragment = BoxFragment::new_with_writing_mode_override(
             self.row.base.base_fragment_info,
             self.row.base.style.clone(),
-            FragmentChildren(self.fragments),
+            FragmentChildren::new(self.fragments),
             self.rect
                 .size
                 .to_physical_size(containing_block_for_logical_conversion.style.writing_mode),
@@ -2416,7 +2416,7 @@ impl RowGroupFragmentLayout {
         let mut row_group_fragment = BoxFragment::new_with_writing_mode_override(
             row_group.base.base_fragment_info,
             row_group.base.style.clone(),
-            FragmentChildren(self.fragments),
+            FragmentChildren::new(self.fragments),
             self.rect
                 .size
                 .to_physical_size(containing_block_for_logical_conversion.style.writing_mode),
@@ -2938,7 +2938,7 @@ impl TableSlotCell {
         BoxFragment::new(
             base_fragment_info,
             cell_style.clone(),
-            FragmentChildren(vec![FragmentAndLogicalRect::new(
+            FragmentChildren::new(vec![FragmentAndLogicalRect::new(
                 Fragment::Positioning(align_fragment),
                 align_fragment_rect,
             )]),

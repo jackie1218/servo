@@ -16,12 +16,14 @@ use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use style::font_face::FontFaceRule;
 use style::properties::{
-    Importance, LonghandId, PropertyDeclarationBlock, PropertyId, ShorthandId,
-    SourcePropertyDeclaration, parse_one_declaration_into, parse_style_attribute,
+    Importance, LonghandId, PropertyDeclaration, PropertyDeclarationBlock, PropertyDeclarationId,
+    PropertyId, ShorthandId, SourcePropertyDeclaration, parse_one_declaration_into,
+    parse_style_attribute,
 };
 use style::selector_parser::PseudoElement;
 use style::shared_lock::Locked;
 use style::stylesheets::{CssRuleType, CssRuleTypes, Origin, StylesheetInDocument, UrlExtraData};
+use style::values::specified::Display;
 use style_traits::{ParsingMode, ToCss};
 
 use super::cssrule::CSSRule;
@@ -396,7 +398,90 @@ fn with_domstring_str<R>(s: &DOMString, no_gc: &NoGC, f: impl FnOnce(&str) -> R)
     f(&s.str())
 }
 
+#[inline]
+fn parse_common_display_keyword(value: &str) -> Option<Display> {
+    let trimmed = value.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
+    if trimmed.eq_ignore_ascii_case("none") {
+        Some(Display::None)
+    } else if trimmed.eq_ignore_ascii_case("block") {
+        Some(Display::Block)
+    } else if trimmed.eq_ignore_ascii_case("inline") {
+        Some(Display::Inline)
+    } else if trimmed.eq_ignore_ascii_case("inline-block") {
+        Some(Display::InlineBlock)
+    } else if trimmed.eq_ignore_ascii_case("flex") {
+        Some(Display::Flex)
+    } else if trimmed.eq_ignore_ascii_case("inline-flex") {
+        Some(Display::InlineFlex)
+    } else if trimmed.eq_ignore_ascii_case("grid") {
+        Some(Display::Grid)
+    } else if trimmed.eq_ignore_ascii_case("inline-grid") {
+        Some(Display::InlineGrid)
+    } else if trimmed.eq_ignore_ascii_case("table") {
+        Some(Display::Table)
+    } else if trimmed.eq_ignore_ascii_case("contents") {
+        Some(Display::Contents)
+    } else if trimmed.eq_ignore_ascii_case("flow-root") {
+        Some(Display::FlowRoot)
+    } else {
+        None
+    }
+}
+
 impl CSSStyleDeclaration {
+    fn set_display_fast(&self, cx: &mut JSContext, display: Display, importance: Importance) {
+        let unchanged = match self.owner {
+            CSSStyleOwner::Element(ref element) => {
+                if let Some(ref pdb) = *element.style_attribute().borrow() {
+                    let document = element.owner_document_unrooted(cx.no_gc());
+                    let guard = document.style_shared_author_lock().read();
+                    matches!(
+                        pdb.read_with(&guard)
+                            .get(PropertyDeclarationId::Longhand(LonghandId::Display)),
+                        Some((PropertyDeclaration::Display(existing), existing_importance))
+                            if *existing == display && existing_importance == importance
+                    )
+                } else {
+                    false
+                }
+            },
+            CSSStyleOwner::CSSRule(ref rule, ref block) => {
+                if let CSSPropertyDeclarationBlock::PropertyDeclarationBlock(ref pdb) =
+                    *block.borrow()
+                {
+                    let guard = rule.shared_lock().read();
+                    matches!(
+                        pdb.read_with(&guard)
+                            .get(PropertyDeclarationId::Longhand(LonghandId::Display)),
+                        Some((PropertyDeclaration::Display(existing), existing_importance))
+                            if *existing == display && existing_importance == importance
+                    )
+                } else {
+                    false
+                }
+            },
+            CSSStyleOwner::Null => false,
+        };
+        if unchanged {
+            return;
+        }
+
+        let mut declarations =
+            SourcePropertyDeclaration::with_one(PropertyDeclaration::Display(display));
+        self.owner.mutate_associated_block(cx, |pdb, changed| {
+            let mut updates = Default::default();
+            *changed = pdb.prepare_for_update(&declarations, importance, &mut updates);
+
+            if !*changed {
+                return;
+            }
+
+            // Step 7
+            // Step 8
+            pdb.update(declarations.drain(), importance, &mut updates);
+        });
+    }
+
     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-setproperty>
     ///
     /// This function receives a `PotentiallyParsedPropertyId` instead of a `DOMString` in case
@@ -456,6 +541,15 @@ impl CSSStyleDeclaration {
         } else {
             return Ok(());
         };
+
+        if id.longhand_id() == Some(LonghandId::Display) {
+            let fast_display =
+                with_domstring_str(&value, cx.no_gc(), parse_common_display_keyword);
+            if let Some(display) = fast_display {
+                self.set_display_fast(cx, display, importance);
+                return Ok(());
+            }
+        }
 
         // Step 5.
         let window = self.owner.window();
@@ -537,6 +631,14 @@ impl CSSStyleDeclaration {
                 return Ok(());
             }
         };
+
+        if id.longhand_id() == Some(LonghandId::Display) {
+            let fast_display = parse_common_display_keyword(value.as_str(cx.no_gc()));
+            if let Some(display) = fast_display {
+                self.set_display_fast(cx, display, importance);
+                return Ok(());
+            }
+        }
 
         // Step 5.
         let window = self.owner.window();

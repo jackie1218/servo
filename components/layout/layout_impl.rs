@@ -95,11 +95,13 @@ use crate::display_list::{
 };
 use crate::dom::NodeExt;
 use crate::query::{
-    BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
-    process_box_area_request, process_box_areas_request, process_client_rect_request,
-    process_containing_block_descendant_query, process_containing_block_query,
-    process_current_css_zoom_query, process_effective_overflow_query,
-    process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
+    BoxAreaInclusion, can_compute_box_area_without_stacking_context_tree,
+    find_character_offset_in_fragment_descendants, get_the_text_steps, process_box_area_request,
+    process_box_area_request_without_stacking_context_tree, process_box_areas_request,
+    process_client_rect_request, process_containing_block_descendant_query,
+    process_containing_block_query, process_current_css_zoom_query,
+    process_effective_overflow_query, process_node_scroll_area_request,
+    process_offset_parent_query, process_offset_size_query, process_padding_request,
     process_resolved_font_style_query, process_resolved_style_request,
     process_scroll_container_query,
 };
@@ -114,6 +116,31 @@ use crate::{BoxTree, FragmentTree};
 // And: https://gist.github.com/mukilan/ed57eb61b83237a05fbf6360ec5e33b0
 static STYLE_THREAD_POOL: Mutex<&LazyLock<style::global_style_data::StyleThreadPool>> =
     Mutex::new(&style::global_style_data::STYLE_THREAD_POOL);
+
+/// Minimum existing box-tree subtree size to justify waking up the Rayon style/layout thread pool
+/// instead of running inline on the calling thread.
+const PARALLEL_LAYOUT_SUBTREE_SIZE_MINIMUM: usize = 256;
+
+/// Minimum direct element children on a dirty subtree root to justify waking up the Rayon
+/// thread pool even when its cached box-tree subtree size is small or stale.
+const PARALLEL_LAYOUT_DIRECT_ELEMENT_CHILDREN_MINIMUM: usize = 32;
+
+/// Minimum number of pending restyles on a root traversal to justify parallel styling/layout
+/// during an incremental reflow.
+const PARALLEL_INCREMENTAL_RESTYLE_COUNT_MINIMUM: usize = 64;
+
+fn cached_node_subtree_size(node: ServoLayoutNode<'_>) -> usize {
+    node.with_layout_box_base(|base| base.subtree_size())
+        .unwrap_or(0)
+}
+
+fn dirty_subtree_warrants_parallel_layout(node: ServoLayoutNode<'_>) -> bool {
+    cached_node_subtree_size(node) >= PARALLEL_LAYOUT_SUBTREE_SIZE_MINIMUM ||
+        node.flat_tree_children()
+            .filter(|child| child.as_element().is_some())
+            .nth(PARALLEL_LAYOUT_DIRECT_ELEMENT_CHILDREN_MINIMUM - 1)
+            .is_some()
+}
 
 /// A CSS file to style the user agent stylesheet.
 static USER_AGENT_CSS: &[u8] = include_bytes!("./stylesheets/user-agent.css");
@@ -261,6 +288,16 @@ pub struct LayoutThread {
 
     /// A callback to run whenever a web font from a `@font-face` rule finishes loading.
     web_font_finished_loading_callback: StylesheetWebFontLoadFinishedCallback,
+
+    /// Most recent [`ViewportDetails`] received by this [`LayoutThread`], used when lazily
+    /// constructing a [`StackingContextTree`] on query fallback paths.
+    viewport_details: Cell<ViewportDetails>,
+
+    /// Script-driven scroll offset updates that occurred while `need_new_display_list` was set,
+    /// mapping each [`ExternalScrollId`] to the scroll offset previously known to Paint.
+    /// Flushed immediately after the next `send_display_list` so Paint's scroll tree receives
+    /// the script-updated offsets without forcing synchronous display list builds.
+    pending_script_scroll_updates: RefCell<FxHashMap<ExternalScrollId, LayoutVector2D>>,
 }
 
 pub struct LayoutFactoryImpl();
@@ -299,6 +336,7 @@ impl Layout for LayoutThread {
     }
 
     fn set_viewport_details(&mut self, viewport_details: ViewportDetails) -> bool {
+        self.viewport_details.set(viewport_details);
         let device = self.stylist.device_mut();
         let device_pixel_ratio = Scale::new(viewport_details.hidpi_scale_factor.get());
         let device_size = viewport_details.device_size.cast_unit();
@@ -432,19 +470,75 @@ impl Layout for LayoutThread {
         with_layout_state(|| {
             // If we have not built a fragment tree yet, there is no way we have layout information for
             // this query, which can be run without forcing a layout (for IntersectionObserver).
-            if self.fragment_tree.borrow().is_none() {
+            let fragment_tree_ref = self.fragment_tree.borrow();
+            let fragment_tree = fragment_tree_ref.as_ref()?;
+
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            if node.with_fragments(|fragments| fragments.is_empty()) {
                 return None;
             }
 
-            let node = unsafe { ServoLayoutNode::new(&node) };
-            let stacking_context_tree = self.stacking_context_tree.borrow();
-            let stacking_context_tree = stacking_context_tree.as_ref()?;
             let inclusion = if exclude_transform_and_inline {
                 BoxAreaInclusion::empty()
             } else {
                 BoxAreaInclusion::Transforms | BoxAreaInclusion::Inlines
             };
 
+            // Fast path 1: If we already have an up-to-date stacking context tree, use it directly.
+            if !self.need_new_stacking_context_tree.get() {
+                if let Some(stacking_context_tree) = self.stacking_context_tree.borrow().as_ref() {
+                    return process_box_area_request(
+                        self,
+                        stacking_context_tree,
+                        node,
+                        area,
+                        inclusion,
+                    );
+                }
+            }
+
+            // Fast path 2: If transforms are excluded, a stacking context tree is never needed.
+            if !inclusion.contains(BoxAreaInclusion::Transforms) {
+                return process_box_area_request_without_stacking_context_tree(
+                    self,
+                    fragment_tree,
+                    node,
+                    area,
+                    inclusion,
+                );
+            }
+
+            // Fast path 3: When `node` and its ancestors have no transforms, perspective,
+            // sticky/fixed positioning, top-layer, `visibility: collapse`, or non-zero scroll
+            // offsets, compute the rect directly from the fragment tree without building a
+            // `StackingContextTree`.
+            let can_bypass = {
+                let old_stacking_context_tree = self.stacking_context_tree.borrow();
+                let old_scroll_tree = old_stacking_context_tree
+                    .as_ref()
+                    .map(|tree| &tree.paint_info.scroll_tree);
+                can_compute_box_area_without_stacking_context_tree(
+                    node,
+                    old_scroll_tree,
+                    self.id.into(),
+                )
+            };
+            if can_bypass {
+                return process_box_area_request_without_stacking_context_tree(
+                    self,
+                    fragment_tree,
+                    node,
+                    area,
+                    inclusion,
+                );
+            }
+
+            // Slow path: lazily build the stacking context tree for transformed, sticky, fixed,
+            // top-layer, collapsed, or scrolled elements.
+            drop(fragment_tree_ref);
+            self.build_stacking_context_tree(self.viewport_details.get());
+            let stacking_context_tree = self.stacking_context_tree.borrow();
+            let stacking_context_tree = stacking_context_tree.as_ref()?;
             process_box_area_request(self, stacking_context_tree, node, area, inclusion)
         })
     }
@@ -507,6 +601,17 @@ impl Layout for LayoutThread {
             process_offset_parent_query(self, &stacking_context_tree.paint_info.scroll_tree, node)
         })
         .unwrap_or_default()
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel> {
+        with_layout_state(|| {
+            if self.fragment_tree.borrow().is_none() {
+                return Size2D::zero();
+            }
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            process_offset_size_query(node)
+        })
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -749,6 +854,7 @@ impl Layout for LayoutThread {
 
     fn ensure_stacking_context_tree(&self, viewport_details: ViewportDetails) {
         with_layout_state(|| {
+            self.viewport_details.set(viewport_details);
             if self.stacking_context_tree.borrow().is_some() &&
                 !self.need_new_stacking_context_tree.get()
             {
@@ -780,6 +886,13 @@ impl Layout for LayoutThread {
             .paint_info
             .scroll_tree
             .set_all_scroll_offsets(scroll_states);
+
+        if !offsets.is_empty() {
+            let mut pending = self.pending_script_scroll_updates.borrow_mut();
+            for external_scroll_id in offsets.keys() {
+                pending.remove(external_scroll_id);
+            }
+        }
 
         // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
         // makes every one of them stale without any reflow occurring. Requesting an accessibility
@@ -952,6 +1065,8 @@ impl LayoutThread {
             pending_accessibility_actions: RefCell::new(vec![]),
             web_font_finished_loading_callback: Arc::new(web_font_finished_loading_callback)
                 as StylesheetWebFontLoadFinishedCallback,
+            viewport_details: Cell::new(config.viewport_details),
+            pending_script_scroll_updates: Default::default(),
         }
     }
 
@@ -1127,6 +1242,7 @@ impl LayoutThread {
         )
     )]
     fn handle_reflow(&mut self, mut reflow_request: ReflowRequest) -> Option<ReflowResult> {
+        self.viewport_details.set(reflow_request.viewport_details);
         self.maybe_print_reflow_event(&reflow_request);
 
         if self.can_skip_reflow_request_entirely(&reflow_request) {
@@ -1329,8 +1445,11 @@ impl LayoutThread {
         mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
     ) -> (ReflowPhasesRun, IFrameSizes, WebFontSetDifference) {
         let mut snapshot_map = SnapshotMap::new();
-        let _snapshot_setter = match reflow_request.restyle.as_mut() {
-            Some(restyle) => SnapshotSetter::new(restyle, &mut snapshot_map),
+        let (pending_restyle_count, _snapshot_setter) = match reflow_request.restyle.as_mut() {
+            Some(restyle) => (
+                restyle.pending_restyles.len(),
+                SnapshotSetter::new(restyle, &mut snapshot_map),
+            ),
             None => return Default::default(),
         };
 
@@ -1383,7 +1502,9 @@ impl LayoutThread {
                 .clone_from(&reflow_request.new_top_layer);
         }
 
-        let layout_context = LayoutContext {
+        let has_existing_box_tree = self.box_tree.borrow().is_some();
+
+        let mut layout_context = LayoutContext {
             style_context: self.build_shared_style_context(
                 guards,
                 &snapshot_map,
@@ -1396,7 +1517,7 @@ impl LayoutThread {
             ),
             font_context: self.font_context.clone(),
             iframe_sizes: Mutex::default(),
-            allow_parallel_layout: rayon_pool.is_some(),
+            allow_parallel_layout: false,
             image_resolver: image_resolver.clone(),
             painter_id: self.webview_id.into(),
             parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum) as usize,
@@ -1409,19 +1530,24 @@ impl LayoutThread {
             .as_ref()
             .expect("Should not get here if there is not restyle.");
 
-        let recalc_style_traversal;
-        let dirty_root;
-        {
+        let root_node = root_element.as_node();
+        let (original_dirty_root_node, original_dirty_root) = unsafe {
+            let node = ServoLayoutNode::new(&restyle.dirty_root.unwrap());
+            let element = node.as_element().unwrap().dangerous_style_element();
+            (node, element)
+        };
+        let is_original_root_dirty = original_dirty_root == dangerous_root_element;
+        let root_has_subtree_restyle = is_original_root_dirty &&
+            dangerous_root_element.borrow_data().is_none_or(|data| {
+                data.hint.intersects(
+                    RestyleHint::RESTYLE_DESCENDANTS | RestyleHint::RECASCADE_DESCENDANTS,
+                )
+            });
+
+        let dirty_root = {
             let _span = profile_traits::trace_span!("Styling").entered();
 
-            let original_dirty_root = unsafe {
-                ServoLayoutNode::new(&restyle.dirty_root.unwrap())
-                    .as_element()
-                    .unwrap()
-                    .dangerous_style_element()
-            };
-
-            recalc_style_traversal = RecalcStyle::new(&layout_context);
+            let recalc_style_traversal = RecalcStyle::new(&layout_context);
             let token = {
                 let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
                     &recalc_style_traversal,
@@ -1437,35 +1563,125 @@ impl LayoutThread {
                 return Default::default();
             }
 
-            dirty_root = driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
-        }
+            // Inline Stylo traversal on the calling thread for small incremental subtree restyles
+            // and small documents to avoid Rayon `in_place_scope_fifo` futex wakeup round-trips.
+            let use_parallel_style = rayon_pool.is_some() &&
+                (!has_existing_box_tree ||
+                    (is_original_root_dirty &&
+                        (device_has_changed ||
+                            reflow_request.stylesheets_changed() ||
+                            root_has_subtree_restyle ||
+                            pending_restyle_count >=
+                                PARALLEL_INCREMENTAL_RESTYLE_COUNT_MINIMUM) &&
+                        cached_node_subtree_size(root_node) >=
+                            PARALLEL_LAYOUT_SUBTREE_SIZE_MINIMUM) ||
+                    (!is_original_root_dirty &&
+                        pending_restyle_count >= PARALLEL_INCREMENTAL_RESTYLE_COUNT_MINIMUM &&
+                        dirty_subtree_warrants_parallel_layout(original_dirty_root_node)));
 
-        let root_node = root_element.as_node();
+            let style_pool = if use_parallel_style { rayon_pool } else { None };
+            driver::traverse_dom(&recalc_style_traversal, token, style_pool).as_node()
+        };
+
+        let dirty_root_node = dirty_root.layout_node();
         let damage_from_environment = if device_has_changed {
             LayoutDamage::Relayout
         } else {
             LayoutDamage::empty()
         };
 
+        // Run damage propagation, box tree rebuild, and fragment layout inline on the calling
+        // thread for small incremental subtree updates and small trees so we avoid redundant Rayon
+        // `pool.install` futex round-trips and cross-thread spin-waiting on cached subtrees.
+        // Allow parallelism for initial builds, large full-tree updates, and large dirty subtrees
+        // (by cached box subtree size or direct element child count).
+        let is_full_tree_damage = dirty_root_node == root_node;
+        let use_parallel_damage_and_layout = rayon_pool.is_some() &&
+            (!has_existing_box_tree ||
+                if is_full_tree_damage {
+                    (device_has_changed ||
+                        reflow_request.stylesheets_changed() ||
+                        root_has_subtree_restyle ||
+                        pending_restyle_count >= PARALLEL_INCREMENTAL_RESTYLE_COUNT_MINIMUM) &&
+                        cached_node_subtree_size(root_node) >=
+                            PARALLEL_LAYOUT_SUBTREE_SIZE_MINIMUM
+                } else {
+                    dirty_subtree_warrants_parallel_layout(dirty_root_node)
+                });
+        layout_context.allow_parallel_layout = use_parallel_damage_and_layout;
+
+        enum DamageAndLayoutOutcome<'dom> {
+            NoLayoutNeeded,
+            LaidOutRoots(Vec<ServoLayoutNode<'dom>>),
+            LaidOutFullTree {
+                failed_layout_root_nodes: Vec<ServoLayoutNode<'dom>>,
+                fragment_tree: FragmentTree,
+            },
+        }
+
+        let viewport_size = self.stylist.device().au_viewport_size();
         let mut box_tree = self.box_tree.borrow_mut();
-        let mut layout_roots = Vec::new();
-        let damage = {
+        let (damage, outcome) = {
             let box_tree = &mut *box_tree;
-            let mut compute_damage_and_build_box_tree = || {
-                compute_damage_and_rebuild_box_tree(
+            let layout_context = &layout_context;
+            let mut run_damage_and_layout = || {
+                let mut layout_roots = Vec::new();
+                let damage = compute_damage_and_rebuild_box_tree(
                     box_tree,
-                    &layout_context,
-                    dirty_root.layout_node(),
+                    layout_context,
+                    dirty_root_node,
                     root_node,
                     damage_from_environment,
                     &mut layout_roots,
+                );
+
+                let mut failed_layout_root_nodes = Vec::new();
+                if !damage.contains(LayoutDamage::Relayout) {
+                    if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
+                        return (damage, DamageAndLayoutOutcome::NoLayoutNeeded);
+                    }
+
+                    debug_assert!(!layout_roots.is_empty());
+
+                    if layout_roots
+                        .iter()
+                        .all(|layout_root| layout_root.try_layout(layout_context))
+                    {
+                        let laid_out_nodes =
+                            layout_roots.iter().map(|root| root.node()).collect();
+                        return (damage, DamageAndLayoutOutcome::LaidOutRoots(laid_out_nodes));
+                    }
+
+                    // LayoutRoot layout has failed and now the layout root and descendants may
+                    // have been only partially laid out. As the next step is to do a full
+                    // `FragmentTree` layout, we need to ensure that none of the partial layout
+                    // results corrupt the upcoming full layout.
+                    failed_layout_root_nodes =
+                        layout_roots.iter().map(|root| root.node()).collect();
+                    for layout_root in layout_roots {
+                        layout_root.handle_failed_layout_root_layout();
+                    }
+                }
+
+                let fragment_tree = box_tree
+                    .as_ref()
+                    .unwrap()
+                    .layout(layout_context, viewport_size);
+                (
+                    damage,
+                    DamageAndLayoutOutcome::LaidOutFullTree {
+                        failed_layout_root_nodes,
+                        fragment_tree,
+                    },
                 )
             };
 
-            if let Some(pool) = rayon_pool {
-                pool.install(compute_damage_and_build_box_tree)
+            if use_parallel_damage_and_layout {
+                rayon_pool
+                    .expect("Checked rayon_pool.is_some()")
+                    .install(run_damage_and_layout)
             } else {
-                compute_damage_and_build_box_tree()
+                run_damage_and_layout()
             }
         };
 
@@ -1485,18 +1701,20 @@ impl LayoutThread {
             }
         };
 
-        if !damage.contains(LayoutDamage::Relayout) {
-            if damage.contains(LayoutDamage::RecalculateOverflow) {
-                assert!(self.need_new_display_list.get());
-                assert!(self.need_new_stacking_context_tree.get());
-                self.fragment_tree
-                    .borrow()
-                    .as_ref()
-                    .expect("Should always have a FragmentTree when layout unnecessary")
-                    .clear_scrollable_overflow();
-            }
+        if !damage.contains(LayoutDamage::Relayout) &&
+            damage.contains(LayoutDamage::RecalculateOverflow)
+        {
+            assert!(self.need_new_display_list.get());
+            assert!(self.need_new_stacking_context_tree.get());
+            self.fragment_tree
+                .borrow()
+                .as_ref()
+                .expect("Should always have a FragmentTree when layout unnecessary")
+                .clear_scrollable_overflow();
+        }
 
-            if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
+        match outcome {
+            DamageAndLayoutOutcome::NoLayoutNeeded => {
                 let root = layout_context.style_context.stylist.rule_tree().root();
                 unsafe {
                     root.maybe_gc();
@@ -1506,51 +1724,30 @@ impl LayoutThread {
                     IFrameSizes::default(),
                     stylist_update.changed_web_fonts,
                 );
-            }
-
-            debug_assert!(!layout_roots.is_empty());
-
-            for layout_root in &layout_roots {
-                insert_accessibility_damage_if_necessary(layout_root.node());
-            }
-
-            if layout_roots
-                .iter()
-                .all(|layout_root| layout_root.try_layout(&layout_context))
-            {
+            },
+            DamageAndLayoutOutcome::LaidOutRoots(layout_root_nodes) => {
+                for node in layout_root_nodes {
+                    insert_accessibility_damage_if_necessary(node);
+                }
+                self.need_containing_block_calculation.set(true);
                 return (
                     ReflowPhasesRun::RanLayout,
                     std::mem::take(&mut *layout_context.iframe_sizes.lock()),
                     stylist_update.changed_web_fonts,
                 );
-            }
-
-            // LayoutRoot layout has failed and now the layout root and descendants may have
-            // been only partially laid out. As the next step is to do a full `FragmentTree`
-            // layout, we need to ensure that none of the partial layout results corrupt
-            // the upcoming full layout.
-            for layout_root in layout_roots {
-                layout_root.handle_failed_layout_root_layout();
-            }
+            },
+            DamageAndLayoutOutcome::LaidOutFullTree {
+                failed_layout_root_nodes,
+                fragment_tree,
+            } => {
+                for node in failed_layout_root_nodes {
+                    insert_accessibility_damage_if_necessary(node);
+                }
+                insert_accessibility_damage_if_necessary(root_node);
+                *self.fragment_tree.borrow_mut() = Some(Rc::new(fragment_tree));
+                self.need_containing_block_calculation.set(true);
+            },
         }
-
-        insert_accessibility_damage_if_necessary(root_node);
-
-        let box_tree = &*box_tree;
-        let viewport_size = self.stylist.device().au_viewport_size();
-        let run_layout = || {
-            box_tree
-                .as_ref()
-                .unwrap()
-                .layout(recalc_style_traversal.context(), viewport_size)
-        };
-        let fragment_tree = Rc::new(if let Some(pool) = rayon_pool {
-            pool.install(run_layout)
-        } else {
-            run_layout()
-        });
-
-        *self.fragment_tree.borrow_mut() = Some(fragment_tree);
 
         if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
             println!(
@@ -1559,8 +1756,7 @@ impl LayoutThread {
             );
         }
         if self.debug.is_enabled(DiagnosticsLoggingOption::RuleTree) {
-            recalc_style_traversal
-                .context()
+            layout_context
                 .style_context
                 .stylist
                 .rule_tree()
@@ -1735,6 +1931,24 @@ impl LayoutThread {
             built_display_list,
         );
 
+        let pending_script_scroll_updates =
+            std::mem::take(&mut *self.pending_script_scroll_updates.borrow_mut());
+        for (external_scroll_id, previous_offset) in pending_script_scroll_updates {
+            if let Some(offset) = stacking_context_tree
+                .paint_info
+                .scroll_tree
+                .scroll_offset(external_scroll_id) &&
+                offset != previous_offset
+            {
+                self.paint_api.scroll_node_by_delta(
+                    self.webview_id,
+                    self.id.into(),
+                    offset,
+                    external_scroll_id,
+                );
+            }
+        }
+
         let (keys, instance_keys) = self
             .font_context
             .collect_unused_webrender_resources(false /* all */);
@@ -1758,6 +1972,11 @@ impl LayoutThread {
             return false;
         };
 
+        let previous_offset = stacking_context_tree
+            .paint_info
+            .scroll_tree
+            .scroll_offset(external_scroll_id);
+
         if let Some(offset) = stacking_context_tree
             .paint_info
             .scroll_tree
@@ -1767,12 +1986,22 @@ impl LayoutThread {
                 ScrollType::Script,
             )
         {
-            self.paint_api.scroll_node_by_delta(
-                self.webview_id,
-                self.id.into(),
-                offset,
-                external_scroll_id,
-            );
+            if self.need_new_display_list.get() {
+                // Paint does not have the latest display list / scroll tree yet; defer syncing
+                // the scroll offset until `build_display_list` sends the updated display list on
+                // the next rendering update.
+                self.pending_script_scroll_updates
+                    .borrow_mut()
+                    .entry(external_scroll_id)
+                    .or_insert_with(|| previous_offset.unwrap_or_default());
+            } else {
+                self.paint_api.scroll_node_by_delta(
+                    self.webview_id,
+                    self.id.into(),
+                    offset,
+                    external_scroll_id,
+                );
+            }
 
             if self.accessibility_active() &&
                 let Some(accessibility_tree) = self.accessibility_tree.borrow_mut().as_mut()
@@ -1815,8 +2044,10 @@ impl LayoutThread {
         self.box_tree.borrow_mut().take();
         self.fragment_tree.borrow_mut().take();
         self.stacking_context_tree.borrow_mut().take();
+        self.need_containing_block_calculation.set(false);
         self.need_new_stacking_context_tree.set(false);
         self.need_new_display_list.set(false);
+        self.pending_script_scroll_updates.borrow_mut().clear();
 
         // If the last display list was also empty a new one is not necessary.
         if self.last_display_list_was_empty.get() {
@@ -2194,24 +2425,26 @@ impl ReflowPhases {
                     Self::StackingContextTreeConstruction | Self::DisplayListConstruction
                 },
                 QueryMsg::AccessKitNodeQuery |
-                QueryMsg::BoxArea |
                 QueryMsg::BoxAreas |
                 QueryMsg::ElementsFromPoint |
                 QueryMsg::FlushForUpdateTheRenderingQuery |
                 QueryMsg::OffsetParentQuery |
                 QueryMsg::ScrollingAreaOrOffsetQuery |
                 QueryMsg::TextIndexOrSegmentQuery => Self::StackingContextTreeConstruction,
+                QueryMsg::BoxArea |
                 QueryMsg::ClientRectQuery |
                 QueryMsg::CurrentCSSZoomQuery |
                 QueryMsg::EffectiveOverflow |
                 QueryMsg::ElementInnerOuterTextQuery |
                 QueryMsg::InnerWindowDimensionsQuery |
+                QueryMsg::OffsetSizeQuery |
                 QueryMsg::PaddingQuery |
                 QueryMsg::ResolvedFontStyleQuery |
                 QueryMsg::ScrollParentQuery |
                 QueryMsg::StyleQuery => Self::empty(),
             },
-            ReflowGoal::UpdateScrollNode(..) | ReflowGoal::UpdateTheRendering => {
+            ReflowGoal::UpdateScrollNode(..) => Self::StackingContextTreeConstruction,
+            ReflowGoal::UpdateTheRendering => {
                 Self::StackingContextTreeConstruction | Self::DisplayListConstruction
             },
         }

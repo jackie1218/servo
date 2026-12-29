@@ -70,13 +70,16 @@ use crate::dom::html::form_controls::input_type::{
     BindOrMoveOperation, InputActivationType, InputType, ValueChangeEvents,
 };
 use crate::dom::html::form_controls::text_control::TextControlElement;
-use crate::dom::html::form_controls::text_input::{KeyReaction, Lines, TextInput};
+use crate::dom::html::form_controls::text_input::{
+    KeyReaction, Lines, SelectionDirection, TextInput,
+};
 use crate::dom::html::htmldatalistelement::HTMLDataListElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{
     FormControl, FormDatum, FormDatumValue, FormSubmitterElement, HTMLFormElement, SubmittedFrom,
 };
 use crate::dom::input_type::radio_input_type::radio_group_iter_unrooted;
+use crate::dom::input_type::text_input_widget::TextInputWidget;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
@@ -121,8 +124,6 @@ pub(crate) struct HTMLInputElement {
 
     placeholder: DomRefCell<TracedDOMString>,
     size: Cell<u32>,
-    maxlength: Cell<i32>,
-    minlength: Cell<i32>,
     /// <https://html.spec.whatwg.org/multipage/#concept-fe-checked>
     /// The checkedness of an input is independent of its checked state as every input type can be
     /// checked, but only checkboxes and radio buttons are in the checked state when they are checked.
@@ -135,8 +136,11 @@ pub(crate) struct HTMLInputElement {
     /// checkboxes. At the same time, radio boxes are matched by :indeterminate when no button in the
     /// groupo is checked, which is fully independent of the interminateness of the input element.
     indeterminateness: Cell<bool>,
+    /// Lazily allocated interactive text editing state. While `None`, the logical text input
+    /// content mirrors `internal_value` with edit point at `(0, 0)`, no selection or composition,
+    /// `was_last_change_by_set_content == true`, and `selection_for_layout == None`.
     #[no_trace]
-    text_input: AtomicRefCell<TextInput<EmbedderClipboardProvider>>,
+    text_input: AtomicRefCell<Option<Box<TextInput<EmbedderClipboardProvider>>>>,
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
     validity_state: ValidityStateData,
@@ -159,6 +163,8 @@ pub(crate) struct HTMLInputElement {
     parser_creating: Cell<bool>,
     /// Whether constraint validity state & `:valid`/`:invalid` pseudo-classes have been computed.
     validity_up_to_date: Cell<bool>,
+    /// Whether this input has a deferred horizontal caret scroll pending in `Window`.
+    pending_caret_scroll: Cell<bool>,
 }
 
 #[derive(JSTraceable)]
@@ -177,16 +183,12 @@ static DEFAULT_MIN_LENGTH: i32 = -1;
 
 #[expect(non_snake_case)]
 impl HTMLInputElement {
+    #[inline]
     fn new_inherited(
         local_name: LocalName,
         prefix: Option<Prefix>,
         document: &Document,
     ) -> HTMLInputElement {
-        let embedder_sender = document
-            .window()
-            .as_global_scope()
-            .script_to_embedder_chan()
-            .clone();
         HTMLInputElement {
             htmlelement: HTMLElement::new_inherited_with_state(
                 ElementState::ENABLED | ElementState::READWRITE | ElementState::OPTIONAL_,
@@ -200,17 +202,8 @@ impl HTMLInputElement {
             checkedness: Cell::new(false),
             checked_changed: Cell::new(false),
             indeterminateness: Cell::new(false),
-            maxlength: Cell::new(DEFAULT_MAX_LENGTH),
-            minlength: Cell::new(DEFAULT_MIN_LENGTH),
             size: Cell::new(DEFAULT_INPUT_SIZE),
-            text_input: AtomicRefCell::new(TextInput::new(
-                Lines::Single,
-                DOMString::new(),
-                EmbedderClipboardProvider {
-                    embedder_sender,
-                    webview_id: document.webview_id(),
-                },
-            )),
+            text_input: AtomicRefCell::new(None),
             value_dirty: Cell::new(false),
             internal_value: Default::default(),
             user_validity: Cell::new(false),
@@ -223,6 +216,7 @@ impl HTMLInputElement {
             in_pending_ua_shadow_trees: Cell::new(false),
             parser_creating: Cell::new(false),
             validity_up_to_date: Cell::new(false),
+            pending_caret_scroll: Cell::new(false),
         }
     }
 
@@ -876,7 +870,7 @@ impl HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#suffering-from-bad-input>
     fn suffers_from_bad_input(&self, value: &DOMString) -> bool {
-        if self.original_user_input().is_empty() {
+        if self.is_text_input_empty() {
             return false;
         }
 
@@ -890,11 +884,16 @@ impl HTMLInputElement {
     fn suffers_from_length_issues(&self, value: &DOMString) -> ValidationFlags {
         // https://html.spec.whatwg.org/multipage/#limiting-user-input-length%3A-the-maxlength-attribute%3Asuffering-from-being-too-long
         // https://html.spec.whatwg.org/multipage/#setting-minimum-input-length-requirements%3A-the-minlength-attribute%3Asuffering-from-being-too-short
-        let value_dirty = self.value_dirty.get();
-        let text_input = self.text_input.borrow();
-        let edit_by_user = !text_input.was_last_change_by_set_content();
+        if value.is_empty() || !self.value_dirty.get() || !self.does_minmaxlength_apply() {
+            return ValidationFlags::empty();
+        }
 
-        if value.is_empty() || !value_dirty || !edit_by_user || !self.does_minmaxlength_apply() {
+        let text_input_guard = self.text_input.borrow();
+        let Some(text_input) = text_input_guard.as_deref() else {
+            // Uninitialized `TextInput` has `was_last_change_by_set_content == true`.
+            return ValidationFlags::empty();
+        };
+        if text_input.was_last_change_by_set_content() {
             return ValidationFlags::empty();
         }
 
@@ -1073,10 +1072,29 @@ impl HTMLInputElement {
                     // move the text entry cursor position to the end of the text control,
                     // unselecting any selected text and resetting the selection direction to "none".
                     let is_different = old_value != value;
-                    let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
-                    text_input.set_content(value);
-                    if is_different {
+                    if self.text_input.borrow().is_some() {
+                        let mut slot = self.text_input.safe_borrow_mut(cx.no_gc());
+                        let text_input = slot.as_deref_mut().unwrap();
+                        text_input.set_content(value);
+                        if is_different {
+                            text_input.clear_selection_to_end();
+                        }
+                    } else if !value.is_empty() && is_different {
+                        let mut text_input = self.new_empty_text_input();
+                        text_input.set_content(value);
                         text_input.clear_selection_to_end();
+                        *self.text_input.safe_borrow_mut(cx.no_gc()) = Some(Box::new(text_input));
+                    } else if !value.is_empty() {
+                        let has_cr_or_lf = {
+                            let s = value.str();
+                            s.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n')
+                        };
+                        if has_cr_or_lf {
+                            let mut text_input = self.new_empty_text_input();
+                            text_input.set_content(value);
+                            *self.text_input.safe_borrow_mut(cx.no_gc()) =
+                                Some(Box::new(text_input));
+                        }
                     }
                 }
 
@@ -1115,6 +1133,9 @@ impl HTMLInputElement {
     }
 
     pub(crate) fn set_internal_value(&self, value: DOMString) {
+        // Freeze the pre-mutation content into `text_input` before `internal_value` diverges
+        // (e.g., `<input type="email" multiple>` or `<input type="color" alpha>`).
+        self.ensure_text_input();
         *self.internal_value.borrow_mut() = value.traced();
     }
 
@@ -1123,7 +1144,73 @@ impl HTMLInputElement {
     }
 
     pub(crate) fn original_user_input(&self) -> DOMString {
-        self.text_input.borrow().get_content()
+        if let Some(text_input) = self.text_input.borrow().as_deref() {
+            return text_input.get_content();
+        }
+        self.internal_value.borrow().clone().root()
+    }
+
+    #[inline]
+    fn is_text_input_empty(&self) -> bool {
+        match self.text_input.borrow().as_deref() {
+            Some(text_input) => text_input.is_empty(),
+            None => self.internal_value.borrow().is_empty(),
+        }
+    }
+
+    fn new_empty_text_input(&self) -> TextInput<EmbedderClipboardProvider> {
+        let document = self.owner_document();
+        let embedder_sender = document
+            .window()
+            .as_global_scope()
+            .script_to_embedder_chan()
+            .clone();
+        let mut text_input = TextInput::new(
+            Lines::Single,
+            DOMString::new(),
+            EmbedderClipboardProvider {
+                embedder_sender,
+                webview_id: document.webview_id(),
+            },
+        );
+        if self.does_minmaxlength_apply() {
+            text_input.set_min_length(self.MinLength().to_u32().map(Utf16CodeUnits));
+            text_input.set_max_length(self.MaxLength().to_u32().map(Utf16CodeUnits));
+        }
+        text_input
+    }
+
+    fn ensure_text_input(&self) {
+        if self.text_input.borrow().is_none() {
+            let mut text_input = self.new_empty_text_input();
+            let initial = self.internal_value.borrow().clone().root();
+            if !initial.is_empty() {
+                text_input.set_content(initial);
+            }
+            let mut slot = self.text_input.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(Box::new(text_input));
+            }
+        }
+    }
+
+    /// Synchronize `text_input` content with `value` right after `self.sanitize_value(&mut value)`
+    /// has updated `self.internal_value`. Leaves `text_input` unallocated if it is `None` and
+    /// `value` contains no CR/LF characters requiring `Rope` normalization.
+    fn set_text_input_content_synced(&self, no_gc: &NoGC, value: DOMString) {
+        if let Some(ref mut text_input) = *self.text_input.safe_borrow_mut(no_gc) {
+            text_input.set_content(value);
+            return;
+        }
+        let has_cr_or_lf = {
+            let s = value.str();
+            s.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n')
+        };
+        if has_cr_or_lf {
+            let mut text_input = self.new_empty_text_input();
+            text_input.set_content(value);
+            *self.text_input.safe_borrow_mut(no_gc) = Some(Box::new(text_input));
+        }
     }
 }
 
@@ -1155,7 +1242,11 @@ impl<'dom> LayoutDom<'dom, HTMLInputElement> {
             return None;
         }
 
-        let selection = element.text_input.borrow().selection_for_layout;
+        let selection = element
+            .text_input
+            .borrow()
+            .as_deref()
+            .and_then(|text_input| text_input.selection_for_layout);
         selection.map(|selection| {
             let state = self.upcast::<Element>().get_state_for_layout();
             if state.contains(ElementState::PLACEHOLDER_SHOWN) {
@@ -1210,11 +1301,15 @@ impl TextControlElement for HTMLInputElement {
     }
 
     fn text_input(&self) -> AtomicRef<'_, TextInput<EmbedderClipboardProvider>> {
-        self.text_input.borrow()
+        self.ensure_text_input();
+        AtomicRef::map(self.text_input.borrow(), |slot| slot.as_deref().unwrap())
     }
 
     fn text_input_mut(&self) -> AtomicRefMut<'_, TextInput<EmbedderClipboardProvider>> {
-        self.text_input.borrow_mut()
+        self.ensure_text_input();
+        AtomicRefMut::map(self.text_input.borrow_mut(), |slot| {
+            slot.as_deref_mut().unwrap()
+        })
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-input-apply>
@@ -1230,7 +1325,11 @@ impl TextControlElement for HTMLInputElement {
     }
 
     fn has_active_composition(&self) -> bool {
-        self.is_textual_or_password() && self.text_input.borrow().has_active_composition()
+        self.is_textual_or_password() &&
+            self.text_input
+                .borrow()
+                .as_deref()
+                .is_some_and(TextInput::has_active_composition)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-input-apply>
@@ -1241,11 +1340,14 @@ impl TextControlElement for HTMLInputElement {
     // Types omitted which could theoretically be included if they were
     // rendered as a text control: file
     fn has_selectable_text(&self) -> bool {
-        self.is_textual_or_password() && !self.original_user_input().is_empty()
+        self.is_textual_or_password() && !self.is_text_input_empty()
     }
 
     fn has_uncollapsed_selection(&self) -> bool {
-        self.text_input.borrow().has_uncollapsed_selection()
+        self.text_input
+            .borrow()
+            .as_deref()
+            .is_some_and(TextInput::has_uncollapsed_selection)
     }
 
     fn set_dirty_value_flag(&self, value: bool) {
@@ -1253,15 +1355,25 @@ impl TextControlElement for HTMLInputElement {
     }
 
     fn select_all(&self) {
-        self.text_input.borrow_mut().select_all();
+        self.ensure_text_input();
+        self.text_input
+            .borrow_mut()
+            .as_deref_mut()
+            .unwrap()
+            .select_all();
         self.maybe_update_shared_selection();
     }
 
     fn maybe_update_shared_selection(&self) {
+        let enabled = self.is_textual_or_password() && self.upcast::<Element>().focus_state();
+        if !enabled && self.text_input.borrow().is_none() {
+            return;
+        }
+        self.ensure_text_input();
         let selection = {
-            let mut text_input = self.text_input.borrow_mut();
+            let mut slot = self.text_input.borrow_mut();
+            let text_input = slot.as_deref_mut().unwrap();
             let selection_range = text_input.selection_start()..text_input.selection_end();
-            let enabled = self.is_textual_or_password() && self.upcast::<Element>().focus_state();
 
             let range_remained_equal = selection_range == text_input.previous_selection_range;
             if range_remained_equal && enabled == text_input.selection_for_layout.is_some() {
@@ -1287,7 +1399,7 @@ impl TextControlElement for HTMLInputElement {
         // layout is not up-to-date and layout will get the selection value from the DOM
         // when it rebuilds the box tree.
         if let Some(text_input_widget) = self.input_type.borrow().as_specific().text_input_widget() &&
-            text_input_widget.borrow().set_text_run_selection(selection)
+            text_input_widget.set_text_run_selection(selection)
         {
             self.owner_window().layout().set_needs_new_display_list();
         }
@@ -1307,6 +1419,63 @@ impl TextControlElement for HTMLInputElement {
 
     fn is_read_only_or_disabled(&self) -> bool {
         self.is_readonly() || self.is_form_element_disabled()
+    }
+
+    fn masked_selection_content(&self) -> Option<String> {
+        let selection_content = self
+            .text_input
+            .borrow()
+            .as_deref()
+            .and_then(TextInput::selection_content)?;
+        if self.is_password_field() {
+            return Some(TextInputWidget::mask_string_for_password(
+                &selection_content,
+            ));
+        }
+        Some(selection_content)
+    }
+
+    fn end_composition_and_fire_compositionend_event(&self, cx: &mut JSContext) {
+        let event_data = self
+            .text_input
+            .borrow_mut()
+            .as_deref_mut()
+            .and_then(TextInput::end_composition);
+        if let Some(event_data) = event_data {
+            self.fire_composition_event(cx, atom!("compositionend"), event_data);
+        }
+    }
+
+    fn maybe_queue_compositionend_event_for_interrupted_composition(&self) {
+        let composition = self
+            .text_input
+            .borrow_mut()
+            .as_deref_mut()
+            .and_then(TextInput::take_interrupted_composition);
+        if let Some(composition) = composition {
+            self.queue_composition_event(atom!("compositionend"), composition);
+        }
+    }
+
+    fn start(&self) -> Utf16CodeUnits {
+        self.text_input
+            .borrow()
+            .as_deref()
+            .map_or(Utf16CodeUnits(0), TextInput::selection_start_utf16)
+    }
+
+    fn end(&self) -> Utf16CodeUnits {
+        self.text_input
+            .borrow()
+            .as_deref()
+            .map_or(Utf16CodeUnits(0), TextInput::selection_end_utf16)
+    }
+
+    fn direction(&self) -> SelectionDirection {
+        self.text_input
+            .borrow()
+            .as_deref()
+            .map_or(SelectionDirection::None, TextInput::selection_direction)
     }
 
     fn handle_text_content_changed(&self, cx: &mut JSContext) {
@@ -1332,16 +1501,16 @@ impl TextControlElement for HTMLInputElement {
                 self.value_dirty.set(true);
                 self.handle_text_content_changed(cx);
                 self.maybe_update_shared_selection();
-                self.scroll_caret_into_view(cx);
+                self.schedule_caret_scroll_into_view();
             },
             KeyReaction::DispatchCompositionEnd(text) => {
                 self.queue_composition_event(atom!("compositionend"), text);
                 self.maybe_update_shared_selection();
-                self.scroll_caret_into_view(cx);
+                self.schedule_caret_scroll_into_view();
             },
             KeyReaction::RedrawSelection => {
                 self.maybe_update_shared_selection();
-                self.scroll_caret_into_view(cx);
+                self.schedule_caret_scroll_into_view();
             },
             KeyReaction::Nothing => (),
         }
@@ -1349,13 +1518,38 @@ impl TextControlElement for HTMLInputElement {
 }
 
 impl HTMLInputElement {
-    /// Keep the active caret horizontally visible inside overflowing single-line text inputs.
-    fn scroll_caret_into_view(&self, cx: &mut JSContext) {
+    /// Defer horizontal caret scrolling until `Document::update_the_rendering` completes
+    /// so user typing and input events never trigger synchronous mid-JS layout reflows.
+    fn schedule_caret_scroll_into_view(&self) {
         if !self.is_textual_or_password() ||
             !self.upcast::<Node>().is_connected() ||
             !self.upcast::<Element>().focus_state() ||
             !self.owner_document().is_fully_active()
         {
+            return;
+        }
+        if !self.pending_caret_scroll.replace(true) {
+            self.owner_window().schedule_caret_scroll(self);
+        }
+    }
+
+    /// Keep the active caret horizontally visible inside overflowing single-line text inputs.
+    pub(crate) fn scroll_caret_into_view(&self, cx: &mut JSContext) {
+        self.pending_caret_scroll.set(false);
+        if !self.is_textual_or_password() ||
+            !self.upcast::<Node>().is_connected() ||
+            !self.upcast::<Element>().focus_state() ||
+            !self.owner_document().is_fully_active()
+        {
+            return;
+        }
+
+        let (caret_chars, total_chars) = match self.text_input.borrow().as_deref() {
+            Some(text_input) => text_input.edit_point_and_total_char_offsets(),
+            None => (0, self.internal_value.borrow().str().chars().count()),
+        };
+        let node = self.upcast::<Node>();
+        if total_chars == 0 && self.owner_window().scroll_offset_query_no_reflow(node).x == 0.0 {
             return;
         }
 
@@ -1380,7 +1574,6 @@ impl HTMLInputElement {
             return;
         }
 
-        let (caret_chars, total_chars) = self.text_input.borrow().edit_point_and_total_char_offsets();
         let max_scroll = (scroll_width - client_width).max(0.0);
         let caret_x = if total_chars == 0 || caret_chars == 0 {
             0.0
@@ -2384,9 +2577,7 @@ impl HTMLInputElement {
         // We set the value and sanitize all in one go.
         let mut value = self.DefaultValue();
         self.sanitize_value(&mut value);
-        self.text_input
-            .safe_borrow_mut(cx.no_gc())
-            .set_content(value);
+        self.set_text_input_content_synced(cx.no_gc(), value);
         self.update_placeholder_shown_state(cx.no_gc());
 
         let input_type = &*self.input_type();
@@ -2402,6 +2593,71 @@ impl HTMLInputElement {
         }
 
         self.value_changed(cx, false);
+    }
+
+    /// Fast parser finalization for a freshly-created detached `<input>` element parsed by
+    /// `fast_fragment`. Skips redundant `DefaultValue()` / `sanitize_value()` / `Rope::set_content()`
+    /// on checkboxes, radios, and empty inputs, and sets initial `:valid` state directly when no
+    /// constraint attributes are present.
+    pub(crate) fn finish_parser_creation_detached(
+        &self,
+        cx: &mut JSContext,
+        has_value_attr: bool,
+        has_checked_attr: bool,
+        has_constraint_attr: bool,
+    ) {
+        let input_type = &*self.input_type();
+        match input_type {
+            InputType::Checkbox(_) | InputType::Radio(_) => {
+                if has_checked_attr {
+                    self.update_checkedness(cx, true, false);
+                }
+                if matches!(input_type, InputType::Checkbox(_)) && !has_constraint_attr {
+                    self.upcast::<Element>()
+                        .set_state(cx.no_gc(), ElementState::VALID, true);
+                    self.validity_up_to_date.set(true);
+                } else {
+                    self.update_related_validity_states(cx);
+                }
+            },
+            InputType::File(_) => {
+                input_type
+                    .as_specific()
+                    .set_files(&FileList::new(cx, &self.owner_window(), vec![]));
+                self.update_related_validity_states(cx);
+            },
+            _ => {
+                if has_value_attr || matches!(input_type, InputType::Color(_) | InputType::Range(_))
+                {
+                    let mut value = self.DefaultValue();
+                    self.sanitize_value(&mut value);
+                    self.set_text_input_content_synced(cx.no_gc(), value);
+                    self.update_placeholder_shown_state(cx.no_gc());
+                }
+                if !has_constraint_attr {
+                    match input_type {
+                        InputType::Text(_) |
+                        InputType::Search(_) |
+                        InputType::Password(_) |
+                        InputType::Tel(_) => {
+                            self.upcast::<Element>().set_state(
+                                cx.no_gc(),
+                                ElementState::VALID,
+                                true,
+                            );
+                            self.validity_up_to_date.set(true);
+                            return;
+                        },
+                        InputType::Hidden(_) | InputType::Button(_) | InputType::Reset(_) => {
+                            self.validity_up_to_date.set(true);
+                            return;
+                        },
+                        _ => {},
+                    }
+                }
+                self.update_related_validity_states(cx);
+            },
+        }
     }
 
     /// <https://w3c.github.io/webdriver/#ref-for-dfn-clear-algorithm-3>
@@ -2426,8 +2682,7 @@ impl HTMLInputElement {
         {
             let mut value = Default::default();
             self.sanitize_value(&mut value);
-            let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
-            text_input.set_content(value);
+            self.set_text_input_content_synced(cx.no_gc(), value);
         }
 
         self.value_changed(cx, false);
@@ -2439,7 +2694,7 @@ impl HTMLInputElement {
                 .set_placeholder_shown_state(no_gc, false);
         } else {
             let has_placeholder = !self.placeholder.borrow().is_empty();
-            let has_value = !self.text_input.borrow().is_empty();
+            let has_value = !self.is_text_input_empty();
             self.upcast::<Element>()
                 .set_placeholder_shown_state(no_gc, has_placeholder && !has_value);
         }
@@ -2814,8 +3069,10 @@ impl VirtualMethods for HTMLInputElement {
                                 element.set_read_write_state(cx.no_gc(), false);
                             }
 
-                            if self.does_minmaxlength_apply() {
-                                let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
+                            if self.does_minmaxlength_apply() &&
+                                let Some(ref mut text_input) =
+                                    *self.text_input.safe_borrow_mut(cx.no_gc())
+                            {
                                 text_input
                                     .set_min_length(self.MinLength().to_u32().map(Utf16CodeUnits));
                                 text_input
@@ -2875,26 +3132,31 @@ impl VirtualMethods for HTMLInputElement {
                             self.input_type().as_specific().signal_type_change(cx, self);
 
                             // Step 6
-                            let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
-                            let mut value = text_input.get_content();
+                            let mut value = self.original_user_input();
                             self.sanitize_value(&mut value);
-                            text_input.set_content(value);
+                            self.set_text_input_content_synced(cx.no_gc(), value);
                             self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
 
-                            // Set or remove the length restrictions depending on whether they apply
-                            if self.does_minmaxlength_apply() {
-                                text_input
-                                    .set_min_length(self.MinLength().to_u32().map(Utf16CodeUnits));
-                                text_input
-                                    .set_max_length(self.MaxLength().to_u32().map(Utf16CodeUnits));
-                            } else {
-                                text_input.set_min_length(None);
-                                text_input.set_max_length(None);
-                            }
+                            if let Some(ref mut text_input) =
+                                *self.text_input.safe_borrow_mut(cx.no_gc())
+                            {
+                                // Set or remove the length restrictions depending on whether they apply
+                                if self.does_minmaxlength_apply() {
+                                    text_input.set_min_length(
+                                        self.MinLength().to_u32().map(Utf16CodeUnits),
+                                    );
+                                    text_input.set_max_length(
+                                        self.MaxLength().to_u32().map(Utf16CodeUnits),
+                                    );
+                                } else {
+                                    text_input.set_min_length(None);
+                                    text_input.set_max_length(None);
+                                }
 
-                            // Steps 7-9
-                            if !previously_selectable && self.selection_api_applies() {
-                                text_input.clear_selection_to_start();
+                                // Steps 7-9
+                                if !previously_selectable && self.selection_api_applies() {
+                                    text_input.clear_selection_to_start();
+                                }
                             }
                         }
                     },
@@ -2940,9 +3202,7 @@ impl VirtualMethods for HTMLInputElement {
                     let mut value = value.map_or(DOMString::new(), DOMString::from);
 
                     self.sanitize_value(&mut value);
-                    self.text_input
-                        .safe_borrow_mut(cx.no_gc())
-                        .set_content(value);
+                    self.set_text_input_content_synced(cx.no_gc(), value);
                     self.update_placeholder_shown_state(cx.no_gc());
                     self.maybe_queue_compositionend_event_for_interrupted_composition();
                 }
@@ -2951,12 +3211,14 @@ impl VirtualMethods for HTMLInputElement {
             local_name!("maxlength") if self.does_minmaxlength_apply() => {
                 match *attr.value() {
                     AttrValue::Int(_, value) => {
-                        let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
-
-                        if value < 0 {
-                            text_input.set_max_length(None);
-                        } else {
-                            text_input.set_max_length(Some(Utf16CodeUnits(value as u32)))
+                        if let Some(ref mut text_input) =
+                            *self.text_input.safe_borrow_mut(cx.no_gc())
+                        {
+                            if value < 0 {
+                                text_input.set_max_length(None);
+                            } else {
+                                text_input.set_max_length(Some(Utf16CodeUnits(value as u32)))
+                            }
                         }
                     },
                     _ => panic!("Expected an AttrValue::Int"),
@@ -2966,12 +3228,14 @@ impl VirtualMethods for HTMLInputElement {
             local_name!("minlength") if self.does_minmaxlength_apply() => {
                 match *attr.value() {
                     AttrValue::Int(_, value) => {
-                        let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
-
-                        if value < 0 {
-                            text_input.set_min_length(None);
-                        } else {
-                            text_input.set_min_length(Some(Utf16CodeUnits(value as u32)))
+                        if let Some(ref mut text_input) =
+                            *self.text_input.safe_borrow_mut(cx.no_gc())
+                        {
+                            if value < 0 {
+                                text_input.set_min_length(None);
+                            } else {
+                                text_input.set_min_length(Some(Utf16CodeUnits(value as u32)))
+                            }
                         }
                     },
                     _ => panic!("Expected an AttrValue::Int"),
@@ -3045,7 +3309,7 @@ impl VirtualMethods for HTMLInputElement {
         match *name {
             local_name!("accept") => AttrValue::from_comma_separated_tokenlist(value.into()),
             local_name!("size") => AttrValue::from_limited_u32(value.into(), DEFAULT_INPUT_SIZE),
-            local_name!("type") => AttrValue::from_atomic(value.into()),
+            local_name!("type") => AttrValue::Atom(value.into()),
             local_name!("maxlength") => {
                 AttrValue::from_limited_i32(value.into(), DEFAULT_MAX_LENGTH)
             },
@@ -3155,7 +3419,9 @@ impl VirtualMethods for HTMLInputElement {
 
         if event.is::<InputEvent>() && event.type_() == atom!("input") {
             self.value_changed(cx, event.IsTrusted());
-            self.scroll_caret_into_view(cx);
+            if event.IsTrusted() {
+                self.schedule_caret_scroll_into_view();
+            }
         }
 
         self.fire_value_change_events(cx, value_change_events);
@@ -3184,9 +3450,18 @@ impl VirtualMethods for HTMLInputElement {
         // The spec does not mention cloning the indeterminate state, but other browsers
         // do it and there are WPT tests expecting cloned nodes to preserve this attribute.
         elem.SetIndeterminate(cx, self.Indeterminate());
-        elem.text_input
-            .safe_borrow_mut(cx.no_gc())
-            .clone_content_from(&self.text_input.borrow());
+        if let Some(self_text_input) = self.text_input.borrow().as_deref() {
+            elem.ensure_text_input();
+            elem.text_input
+                .safe_borrow_mut(cx.no_gc())
+                .as_deref_mut()
+                .unwrap()
+                .clone_content_from(self_text_input);
+        } else if let Some(ref mut elem_text_input) =
+            *elem.text_input.safe_borrow_mut(cx.no_gc())
+        {
+            elem_text_input.set_content(self.internal_value.borrow().clone().root());
+        }
         elem.value_changed(cx, false);
     }
 
@@ -3300,7 +3575,10 @@ impl Validatable for HTMLInputElement {
                     let check_length = validate_flags
                         .intersects(ValidationFlags::TOO_LONG | ValidationFlags::TOO_SHORT) &&
                         self.value_dirty.get() &&
-                        !self.text_input.borrow().was_last_change_by_set_content() &&
+                        self.text_input
+                            .borrow()
+                            .as_deref()
+                            .is_some_and(|ti| !ti.was_last_change_by_set_content()) &&
                         (self.MinLength() != DEFAULT_MIN_LENGTH ||
                             self.MaxLength() != DEFAULT_MAX_LENGTH);
                     if !has_required && !has_pattern && !check_length {

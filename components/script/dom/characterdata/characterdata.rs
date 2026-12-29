@@ -8,6 +8,7 @@ use std::cell::LazyCell;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use dom_struct::dom_struct;
 use js::context::JSContext;
+use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use script_bindings::codegen::InheritTypes::{CharacterDataTypeId, NodeTypeId, TextTypeId};
 use servo_base::text::{AssumeUnder4GB, RangeAny, Utf16CodeUnits, Utf32CodeUnits};
 
@@ -30,19 +31,210 @@ use crate::dom::node::{ChildrenMutation, Node, NodeDamage};
 use crate::dom::processinginstruction::ProcessingInstruction;
 use crate::dom::text::Text;
 
+const SMALL_CHAR_DATA_INLINE_CAP: usize = 22;
+
+/// 24-byte small-string-optimized storage for [`CharacterData::data`].
+///
+/// - Strings up to 22 UTF-8 bytes are stored inline with zero heap allocation and zero drop work.
+/// - Longer immutable strings use a single-allocation `Box<str>`.
+/// - Strings mutated via append/replace or accessed through [`CharacterData::data`] promote lazily
+///   to `Box<String>` for amortized O(1) growth and `&String` compatibility.
+#[derive(Clone, Debug)]
+enum SmallCharData {
+    Inline {
+        len: u8,
+        buf: [u8; SMALL_CHAR_DATA_INLINE_CAP],
+    },
+    Heap(Box<str>),
+    Mutable(Box<String>),
+}
+
+const _: () = assert!(std::mem::size_of::<SmallCharData>() == 24);
+
+impl SmallCharData {
+    #[inline]
+    fn from_str(s: &str) -> Self {
+        if s.len() <= SMALL_CHAR_DATA_INLINE_CAP {
+            let mut buf = [0u8; SMALL_CHAR_DATA_INLINE_CAP];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            Self::Inline {
+                len: s.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(s.into())
+        }
+    }
+
+    #[inline]
+    fn from_string(s: String) -> Self {
+        if s.len() <= SMALL_CHAR_DATA_INLINE_CAP {
+            Self::from_str(&s)
+        } else {
+            Self::Heap(s.into_boxed_str())
+        }
+    }
+
+    #[inline]
+    fn from_dom_string(data: DOMString) -> Self {
+        if usize::from(data.len_utf8()) <= SMALL_CHAR_DATA_INLINE_CAP {
+            Self::from_str(&data.str())
+        } else {
+            Self::from_string(String::from(data))
+        }
+    }
+
+    #[inline]
+    #[expect(unsafe_code)]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, buf } => {
+                // SAFETY: `Inline` is only constructed and mutated from valid `&str` slices
+                // with `usize::from(*len) <= SMALL_CHAR_DATA_INLINE_CAP`.
+                unsafe { std::str::from_utf8_unchecked(&buf[..usize::from(*len)]) }
+            },
+            Self::Heap(s) => s,
+            Self::Mutable(s) => s.as_str(),
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, extra: &str) {
+        if extra.is_empty() {
+            return;
+        }
+        match self {
+            Self::Inline { len, buf } => {
+                let cur_len = usize::from(*len);
+                if let Some(new_len) = cur_len.checked_add(extra.len()) &&
+                    new_len <= SMALL_CHAR_DATA_INLINE_CAP
+                {
+                    buf[cur_len..new_len].copy_from_slice(extra.as_bytes());
+                    *len = new_len as u8;
+                } else {
+                    let mut owned = String::with_capacity(cur_len + extra.len());
+                    #[expect(unsafe_code)]
+                    let cur_str = unsafe { std::str::from_utf8_unchecked(&buf[..cur_len]) };
+                    owned.push_str(cur_str);
+                    owned.push_str(extra);
+                    *self = Self::Mutable(Box::new(owned));
+                }
+            },
+            Self::Heap(_) => {
+                let old = std::mem::replace(
+                    self,
+                    Self::Inline {
+                        len: 0,
+                        buf: [0; SMALL_CHAR_DATA_INLINE_CAP],
+                    },
+                );
+                let Self::Heap(boxed) = old else {
+                    unreachable!();
+                };
+                let mut owned = String::from(boxed);
+                owned.push_str(extra);
+                *self = Self::Mutable(Box::new(owned));
+            },
+            Self::Mutable(s) => s.push_str(extra),
+        }
+    }
+
+    #[inline]
+    fn set_str(&mut self, data_str: &str) {
+        match self {
+            Self::Mutable(s) => {
+                if s.capacity() > 1024 && data_str.len() < s.capacity() / 4 {
+                    *self = Self::from_str(data_str);
+                } else {
+                    s.clear();
+                    s.push_str(data_str);
+                }
+            },
+            Self::Inline { len, buf } if data_str.len() <= SMALL_CHAR_DATA_INLINE_CAP => {
+                buf[..data_str.len()].copy_from_slice(data_str.as_bytes());
+                *len = data_str.len() as u8;
+            },
+            _ => {
+                if data_str.len() <= SMALL_CHAR_DATA_INLINE_CAP {
+                    *self = Self::from_str(data_str);
+                } else {
+                    *self = Self::Mutable(Box::new(data_str.to_owned()));
+                }
+            },
+        }
+    }
+
+    #[inline]
+    fn is_mutable(&self) -> bool {
+        matches!(self, Self::Mutable(_))
+    }
+
+    fn promote_to_mutable(&mut self) {
+        if matches!(self, Self::Mutable(_)) {
+            return;
+        }
+        let old = std::mem::replace(
+            self,
+            Self::Inline {
+                len: 0,
+                buf: [0; SMALL_CHAR_DATA_INLINE_CAP],
+            },
+        );
+        let owned = match old {
+            Self::Inline { .. } => old.as_str().to_owned(),
+            Self::Heap(boxed) => String::from(boxed),
+            Self::Mutable(_) => unreachable!(),
+        };
+        *self = Self::Mutable(Box::new(owned));
+    }
+
+    #[inline]
+    fn as_string(&self) -> &String {
+        match self {
+            Self::Mutable(s) => s,
+            _ => unreachable!("promote_to_mutable must be called before as_string"),
+        }
+    }
+}
+
+impl MallocSizeOf for SmallCharData {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Heap(s) => s.size_of(ops),
+            Self::Mutable(s) => s.size_of(ops),
+        }
+    }
+}
+
 // https://dom.spec.whatwg.org/#characterdata
 #[dom_struct]
 pub(crate) struct CharacterData {
     node: Node,
     #[no_trace]
-    data: AtomicRefCell<String>,
+    data: AtomicRefCell<SmallCharData>,
 }
 
 impl CharacterData {
     pub(crate) fn new_inherited(data: DOMString, document: &Document) -> CharacterData {
         CharacterData {
             node: Node::new_inherited(document),
-            data: AtomicRefCell::new(String::from(data)),
+            data: AtomicRefCell::new(SmallCharData::from_dom_string(data)),
+        }
+    }
+
+    pub(crate) fn new_inherited_string(data: String, document: &Document) -> CharacterData {
+        CharacterData {
+            node: Node::new_inherited(document),
+            data: AtomicRefCell::new(SmallCharData::from_string(data)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn new_inherited_str(data: &str, document: &Document) -> CharacterData {
+        CharacterData {
+            node: Node::new_inherited(document),
+            data: AtomicRefCell::new(SmallCharData::from_str(data)),
         }
     }
 
@@ -72,7 +264,15 @@ impl CharacterData {
 
     #[inline]
     pub(crate) fn data(&self) -> AtomicRef<'_, String> {
-        self.data.borrow()
+        if !self.data.borrow().is_mutable() {
+            self.data.borrow_mut().promote_to_mutable();
+        }
+        AtomicRef::map(self.data.borrow(), SmallCharData::as_string)
+    }
+
+    #[inline]
+    pub(crate) fn data_str(&self) -> AtomicRef<'_, str> {
+        AtomicRef::map(self.data.borrow(), SmallCharData::as_str)
     }
 
     #[inline]
@@ -107,7 +307,7 @@ impl CharacterData {
     // Queue a MutationObserver record before changing the content.
     fn queue_mutation_record(&self, cx: &mut JSContext) {
         let mutation = LazyCell::new(|| Mutation::CharacterData {
-            old_value: self.data.borrow(),
+            old_value: self.data(),
         });
         MutationObserver::queue_a_mutation_record(cx, self.upcast::<Node>(), mutation);
     }
@@ -143,7 +343,7 @@ impl CharacterData {
         // TODO: ensure that DOMString’s are under 4 GiB?
         let mut lazy_length = move || {
             *utf16_length.get_or_insert_with(|| {
-                Utf16CodeUnits::length_of(AssumeUnder4GB, &self.data.borrow()).0
+                Utf16CodeUnits::length_of(AssumeUnder4GB, self.data.borrow().as_str()).0
             })
         };
 
@@ -159,14 +359,20 @@ impl CharacterData {
 impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
     /// <https://dom.spec.whatwg.org/#dom-characterdata-data>
     fn Data(&self) -> DOMString {
-        DOMString::from(self.data.borrow().clone())
+        let data = self.data.borrow();
+        let s = data.as_str();
+        if s.is_empty() {
+            DOMString::new()
+        } else {
+            DOMString::from(s)
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#dom-characterdata-data>
     fn SetData(&self, cx: &mut JSContext, data: DOMString) {
         self.queue_mutation_record(cx);
         let old_length = self.Length();
-        *self.data.safe_borrow_mut(cx.no_gc()) = data.into();
+        *self.data.safe_borrow_mut(cx.no_gc()) = SmallCharData::from_dom_string(data);
         self.finish_set_data(cx, old_length);
     }
 
@@ -177,13 +383,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
         {
             let no_gc = cx.no_gc();
             let data_str = data.as_str(no_gc);
-            let mut stored = self.data.safe_borrow_mut(no_gc);
-            if stored.capacity() > 1024 && data_str.len() < stored.capacity() / 4 {
-                *stored = data_str.to_owned();
-            } else {
-                stored.clear();
-                stored.push_str(data_str);
-            }
+            self.data.safe_borrow_mut(no_gc).set_str(data_str);
         }
         self.finish_set_data(cx, old_length);
     }
@@ -191,7 +391,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
     /// <https://dom.spec.whatwg.org/#dom-characterdata-length>
     fn Length(&self) -> u32 {
         // TODO: ensure that DOMString’s are under 4 GiB?
-        Utf16CodeUnits::length_of(AssumeUnder4GB, &self.data.borrow()).0
+        Utf16CodeUnits::length_of(AssumeUnder4GB, self.data.borrow().as_str()).0
     }
 
     /// <https://dom.spec.whatwg.org/#dom-characterdata-substringdata>
@@ -199,7 +399,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
         let data = self.data.borrow();
         // Step 1.
         let mut substring = String::new();
-        let remaining = match split_at_utf16_code_unit_offset(&data, offset) {
+        let remaining = match split_at_utf16_code_unit_offset(data.as_str(), offset) {
             Ok((_, astral, s)) => {
                 // As if we had split the UTF-16 surrogate pair in half
                 // and then transcoded that to UTF-8 lossily,
@@ -261,12 +461,11 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
         count: u32,
         arg: DOMString,
     ) -> ErrorResult {
-        let mut new_data;
-        {
+        let new_data = {
             let data = self.data.borrow();
 
             let (prefix, replacement_before, remaining) =
-                match split_at_utf16_code_unit_offset(&data, offset) {
+                match split_at_utf16_code_unit_offset(data.as_str(), offset) {
                     Ok((prefix, astral, remaining)) => {
                         // As if we had split the UTF-16 surrogate pair in half
                         // and then transcoded that to UTF-8 lossily,
@@ -295,23 +494,44 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
                     },
                 };
 
-            // Step 4: Mutation observers.
-            self.queue_mutation_record(cx);
-
             // Step 5 to 7.
-            new_data = String::with_capacity(
-                prefix.len() +
-                    replacement_before.len() +
-                    usize::from(arg.len_utf8()) +
-                    replacement_after.len() +
-                    suffix.len(),
-            );
-            new_data.push_str(prefix);
-            new_data.push_str(replacement_before);
-            new_data.push_str(&arg.str());
-            new_data.push_str(replacement_after);
-            new_data.push_str(suffix);
-        }
+            let arg_str = arg.str();
+            let total_len = prefix.len() +
+                replacement_before.len() +
+                arg_str.len() +
+                replacement_after.len() +
+                suffix.len();
+            if total_len <= SMALL_CHAR_DATA_INLINE_CAP {
+                let mut buf = [0u8; SMALL_CHAR_DATA_INLINE_CAP];
+                let mut cursor = 0;
+                for part in [
+                    prefix,
+                    replacement_before,
+                    &*arg_str,
+                    replacement_after,
+                    suffix,
+                ] {
+                    let end = cursor + part.len();
+                    buf[cursor..end].copy_from_slice(part.as_bytes());
+                    cursor = end;
+                }
+                SmallCharData::Inline {
+                    len: cursor as u8,
+                    buf,
+                }
+            } else {
+                let mut new_data = String::with_capacity(total_len);
+                new_data.push_str(prefix);
+                new_data.push_str(replacement_before);
+                new_data.push_str(&arg_str);
+                new_data.push_str(replacement_after);
+                new_data.push_str(suffix);
+                SmallCharData::Heap(new_data.into_boxed_str())
+            }
+        };
+        // Step 4: Mutation observers (queued after dropping `self.data.borrow()` above so
+        // `queue_mutation_record` can lazily promote `SmallCharData` if an observer is active).
+        self.queue_mutation_record(cx);
         *self.data.safe_borrow_mut(cx.no_gc()) = new_data;
         self.content_changed(cx);
 
@@ -379,7 +599,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
 impl<'dom> LayoutDom<'dom, CharacterData> {
     #[inline]
     pub(crate) fn data_for_layout(self) -> AtomicRef<'dom, str> {
-        AtomicRef::map(self.unsafe_get().data.borrow(), |data| &**data)
+        AtomicRef::map(self.unsafe_get().data.borrow(), SmallCharData::as_str)
     }
 }
 

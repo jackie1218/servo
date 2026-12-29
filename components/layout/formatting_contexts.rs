@@ -156,6 +156,7 @@ impl IndependentFormattingContext {
             contents,
             self.propagated_data,
         );
+        self.base.set_subtree_size(self.contents.subtree_size() + 1);
 
         self.base.clear_fragments_and_dirty_fragment_cache();
         *self.base.cached_inline_content_size.borrow_mut() = None;
@@ -496,7 +497,7 @@ impl IndependentFormattingContext {
                     style: &self.base.style,
                 };
                 if let Some(widget) = widget {
-                    let mut widget_layout = widget.borrow().layout(
+                    let widget_layout = widget.borrow().layout(
                         layout_context,
                         positioning_context,
                         &widget_containing_block,
@@ -507,8 +508,7 @@ impl IndependentFormattingContext {
 
                     replaced_layout
                         .fragments
-                        .0
-                        .append(&mut widget_layout.fragments.0);
+                        .extend_from(widget_layout.fragments);
                 }
                 replaced_layout
             },

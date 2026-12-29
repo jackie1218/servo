@@ -12,6 +12,7 @@ use icu_properties::CodePointMapData;
 use icu_properties::props::BidiClass;
 use layout_api::LayoutNode;
 use servo_base::text::{AssumeUnder4GB, RangeAny, Utf8CodeUnits, Utf32CodeUnits};
+use style::computed_values::_webkit_text_security::T as WebKitTextSecurity;
 use style::computed_values::direction::T as Direction;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::dom::NodeInfo;
@@ -421,6 +422,21 @@ impl InlineFormattingContextBuilder {
         true
     }
 
+    #[inline]
+    fn is_strong_rtl_character(character: char) -> bool {
+        // All strong right-to-left classes (R, AL, RLE, RLO, RLI) reside at U+0590 and above.
+        // Derived from https://www.unicode.org/reports/tr44/#Bidi_Class_Values.
+        (character as u32) >= 0x0590 &&
+            matches!(
+                CodePointMapData::<BidiClass>::new().get(character),
+                BidiClass::RightToLeft |
+                    BidiClass::ArabicLetter |
+                    BidiClass::RightToLeftEmbedding |
+                    BidiClass::RightToLeftIsolate |
+                    BidiClass::RightToLeftOverride
+            )
+    }
+
     pub(crate) fn push_text<'dom>(
         &mut self,
         text: BoxTreeString<'dom>,
@@ -430,46 +446,195 @@ impl InlineFormattingContextBuilder {
         let mut offset_map = self.offset_map.borrow_mut();
         let original_size_before = offset_map.total_original_size();
 
-        let bidi_class_map = CodePointMapData::<BidiClass>::new();
         let white_space_collapse = info.style.get_white_space_collapse();
         let mut character_count = Utf32CodeUnits(0);
-        let mut new_text = String::with_capacity(text.len());
-        for iteration in TextTransformationIterator::new(
-            &text,
-            &info.style,
-            self.last_inline_box_ended_with_collapsible_white_space,
-            self.on_word_boundary,
-        ) {
-            offset_map.push_iteration(&iteration);
-            for &character in iteration.characters() {
-                character_count.0 += 1;
+        let mut new_text = String::new();
 
-                // If this character has a strong right-to-left class the new inline formatting context will
-                // need to be BiDi-aware. This match is derived from the list of strong right-to-left classes
-                // at https://www.unicode.org/reports/tr44/#Bidi_Class_Values.
-                self.has_right_to_left_content = self.has_right_to_left_content ||
-                    matches!(
-                        bidi_class_map.get(character),
-                        BidiClass::RightToLeft |
-                            BidiClass::ArabicLetter |
-                            BidiClass::RightToLeftEmbedding |
-                            BidiClass::RightToLeftIsolate |
-                            BidiClass::RightToLeftOverride
-                    );
+        if info.style.get_text_transform().is_none() &&
+            matches!(
+                info.style.get__webkit_text_security(),
+                WebKitTextSecurity::None
+            )
+        {
+            match white_space_collapse {
+                WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => {
+                    if !text.is_empty() {
+                        self.is_empty = false;
+                        let bytes = text.as_bytes();
+                        new_text.reserve(bytes.len());
+                        let mut chunk_start = 0;
+                        let mut has_non_ascii = false;
+                        for (idx, &byte) in bytes.iter().enumerate() {
+                            if byte == b'\r' {
+                                new_text.push_str(&text[chunk_start..idx]);
+                                new_text.push(' ');
+                                chunk_start = idx + 1;
+                            } else if byte >= 0x80 {
+                                has_non_ascii = true;
+                            }
+                        }
+                        new_text.push_str(&text[chunk_start..]);
+                        character_count = if has_non_ascii {
+                            let mut count = 0u32;
+                            for character in new_text.chars() {
+                                count += 1;
+                                if !self.has_right_to_left_content &&
+                                    Self::is_strong_rtl_character(character)
+                                {
+                                    self.has_right_to_left_content = true;
+                                }
+                            }
+                            Utf32CodeUnits(count)
+                        } else {
+                            Utf32CodeUnits(new_text.len() as u32)
+                        };
+                        offset_map.push_range(character_count, character_count);
+                    }
+                },
+                WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks => {
+                    let mut trimming_leading_white_space =
+                        self.last_inline_box_ended_with_collapsible_white_space;
+                    let mut following_newline = false;
+                    let bytes = text.as_bytes();
+                    let len = bytes.len();
+                    let mut i = 0;
 
-                self.is_empty = self.is_empty &&
-                    match white_space_collapse {
-                        WhiteSpaceCollapse::Collapse => Self::is_document_white_space(character),
-                        WhiteSpaceCollapse::PreserveBreaks => {
-                            Self::is_document_white_space(character) && character != '\n'
-                        },
-                        WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => false,
-                        // preserve-spaces is pref-gated (layout.css.white-space-collapse.preserve-spaces.enabled)
-                        // which Servo does not enable, so it is never parsed.
-                        WhiteSpaceCollapse::PreserveSpaces => unreachable!(),
-                    };
+                    while i < len {
+                        if !bytes[i].is_ascii_whitespace() {
+                            trimming_leading_white_space = false;
+                            following_newline = false;
+                            self.is_empty = false;
 
-                new_text.push(character)
+                            let run_start = i;
+                            let mut has_non_ascii = false;
+                            while i < len {
+                                let byte = bytes[i];
+                                if !byte.is_ascii_whitespace() {
+                                    has_non_ascii |= byte >= 0x80;
+                                    i += 1;
+                                } else if byte == b' ' &&
+                                    (i + 1 == len || !bytes[i + 1].is_ascii_whitespace())
+                                {
+                                    // A single space following non-whitespace and not followed by
+                                    // another document whitespace character is preserved 1:1.
+                                    i += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+
+                            let run = &text[run_start..i];
+                            if new_text.is_empty() {
+                                new_text.reserve(len - run_start);
+                            }
+                            new_text.push_str(run);
+
+                            let run_chars = if has_non_ascii {
+                                let mut count = 0u32;
+                                if !self.has_right_to_left_content {
+                                    for character in run.chars() {
+                                        count += 1;
+                                        if !self.has_right_to_left_content &&
+                                            Self::is_strong_rtl_character(character)
+                                        {
+                                            self.has_right_to_left_content = true;
+                                        }
+                                    }
+                                } else {
+                                    count = run.chars().count() as u32;
+                                }
+                                Utf32CodeUnits(count)
+                            } else {
+                                Utf32CodeUnits(run.len() as u32)
+                            };
+                            character_count += run_chars;
+                            offset_map.push_range(run_chars, run_chars);
+                        } else {
+                            let mut collected_whitespace = 0u32;
+                            while i < len && bytes[i].is_ascii_whitespace() {
+                                let byte = bytes[i];
+                                i += 1;
+                                if byte == b'\n' {
+                                    let consumed = Utf32CodeUnits(collected_whitespace + 1);
+                                    collected_whitespace = 0;
+                                    if *white_space_collapse != WhiteSpaceCollapse::Collapse {
+                                        offset_map.push_range(consumed, Utf32CodeUnits(1));
+                                        if new_text.is_empty() {
+                                            new_text.reserve(len - (i - 1));
+                                        }
+                                        new_text.push('\n');
+                                        character_count.0 += 1;
+                                        self.is_empty = false;
+                                    } else if !following_newline && !trimming_leading_white_space {
+                                        offset_map.push_range(consumed, Utf32CodeUnits(1));
+                                        if new_text.is_empty() {
+                                            new_text.reserve(len - (i - 1));
+                                        }
+                                        new_text.push(' ');
+                                        character_count.0 += 1;
+                                    } else {
+                                        offset_map.push_range(consumed, Utf32CodeUnits(0));
+                                    }
+                                    following_newline = true;
+                                } else {
+                                    collected_whitespace += 1;
+                                }
+                            }
+                            if collected_whitespace != 0 {
+                                let consumed = Utf32CodeUnits(collected_whitespace);
+                                if !following_newline && !trimming_leading_white_space {
+                                    offset_map.push_range(consumed, Utf32CodeUnits(1));
+                                    if new_text.is_empty() {
+                                        new_text.reserve(len - i + 1);
+                                    }
+                                    new_text.push(' ');
+                                    character_count.0 += 1;
+                                } else {
+                                    offset_map.push_range(consumed, Utf32CodeUnits(0));
+                                }
+                            }
+                        }
+                    }
+                },
+                // preserve-spaces is pref-gated (layout.css.white-space-collapse.preserve-spaces.enabled)
+                // which Servo does not enable, so it is never parsed.
+                WhiteSpaceCollapse::PreserveSpaces => unreachable!(),
+            }
+        } else {
+            new_text.reserve(text.len());
+            for iteration in TextTransformationIterator::new(
+                &text,
+                &info.style,
+                self.last_inline_box_ended_with_collapsible_white_space,
+                self.on_word_boundary,
+            ) {
+                offset_map.push_iteration(&iteration);
+                for &character in iteration.characters() {
+                    character_count.0 += 1;
+
+                    // If this character has a strong right-to-left class the new inline formatting context will
+                    // need to be BiDi-aware. This match is derived from the list of strong right-to-left classes
+                    // at https://www.unicode.org/reports/tr44/#Bidi_Class_Values.
+                    if !self.has_right_to_left_content && Self::is_strong_rtl_character(character) {
+                        self.has_right_to_left_content = true;
+                    }
+
+                    self.is_empty = self.is_empty &&
+                        match white_space_collapse {
+                            WhiteSpaceCollapse::Collapse => {
+                                Self::is_document_white_space(character)
+                            },
+                            WhiteSpaceCollapse::PreserveBreaks => {
+                                Self::is_document_white_space(character) && character != '\n'
+                            },
+                            WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => false,
+                            // preserve-spaces is pref-gated (layout.css.white-space-collapse.preserve-spaces.enabled)
+                            // which Servo does not enable, so it is never parsed.
+                            WhiteSpaceCollapse::PreserveSpaces => unreachable!(),
+                        };
+
+                    new_text.push(character)
+                }
             }
         }
 

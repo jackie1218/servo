@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use html5ever::local_name;
 use js::context::{JSContext, NoGC};
-use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElementMethods;
 use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::dom::UnrootedDom;
@@ -36,14 +35,14 @@ use crate::dom::validitystate::ValidationFlags;
 #[derive(Default, JSTraceable, MallocSizeOf, PartialEq)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct RadioInputType {
-    text_value_widget: DomRefCell<TextValueWidget>,
+    text_value_widget: TextValueWidget,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct RadioInputActivation;
 
 impl SpecificInputType for RadioInputType {
-    fn text_input_widget(&self) -> Option<&DomRefCell<TextInputWidget>> {
+    fn text_input_widget(&self) -> Option<&TextInputWidget> {
         None
     }
 
@@ -137,9 +136,7 @@ impl SpecificInputType for RadioInputType {
         {
             return;
         }
-        self.text_value_widget
-            .borrow()
-            .update_shadow_tree(cx, input)
+        self.text_value_widget.update_shadow_tree(cx, input)
     }
 
     fn attribute_mutated(

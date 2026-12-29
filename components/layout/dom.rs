@@ -592,6 +592,14 @@ pub(crate) trait NodeExt<'dom> {
     /// Whether or not the style of this node indicates that it should be absolutely
     /// positioned.
     fn is_absolutely_positioned(&self) -> bool;
+
+    /// Whether this node either had no generated box in the previous box tree or its existing
+    /// box is an out-of-flow absolutely positioned box.
+    fn has_no_box_or_is_out_of_flow_abspos_box(&self) -> bool;
+
+    /// Whether this node's current primary style either generates no box (`display: none`) or
+    /// generates an out-of-flow absolutely positioned box (excluding `display: contents`).
+    fn is_display_none_or_abspos_generating_box(&self) -> bool;
 }
 
 impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
@@ -932,7 +940,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         let compute_contents = || Contents::for_element(info.node, layout_context);
         let display =
             || display.used_value_for_contents(contents.get_or_init(compute_contents), &info);
-        match layout_box {
+        let rebuilt = match layout_box {
             LayoutBox::DisplayContents(..) => false,
             LayoutBox::BlockLevel(block_level) => {
                 let mut block_level = block_level.borrow_mut();
@@ -973,6 +981,67 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                         independent_formatting_context.rebuild(layout_context, &info);
                         true
                     },
+                    BlockLevelBox::SameFormattingContextBlock(same_formatting_context_block) => {
+                        if same_formatting_context_block.contains_floats ||
+                            box_style.position.is_absolutely_positioned() ||
+                            box_style.float.is_floating()
+                        {
+                            return false;
+                        }
+                        let DisplayGeneratingBox::OutsideInside {
+                            outside: DisplayOutside::Block,
+                            inside: display_inside,
+                        } = display()
+                        else {
+                            return false;
+                        };
+                        let Some(parent_box) = same_formatting_context_block.base.parent_box()
+                        else {
+                            return false;
+                        };
+                        // Do not rebuild block-in-inline splits in-place since their enclosing
+                        // inline formatting context caches `contains_floats` and `parent_box` is
+                        // the inline box rather than the enclosing block container.
+                        if matches!(parent_box, LayoutBox::InlineLevel(..)) {
+                            return false;
+                        }
+                        let block_level_creator = parent_box.with_base(|parent_box_base| {
+                            BlockLevelCreator::new_for_inflow_block_level_element(
+                                &info,
+                                display_inside,
+                                contents.into_inner().unwrap_or_else(compute_contents),
+                                same_formatting_context_block.propagated_data,
+                                &parent_box_base.style,
+                            )
+                        });
+                        let Some(BlockLevelCreator::SameFormattingContextBlock(
+                            intermediate_block_container,
+                        )) = block_level_creator
+                        else {
+                            return false;
+                        };
+                        let new_contents =
+                            intermediate_block_container.finish(layout_context, &info);
+                        // Bail out if a float appeared inside this block so the enclosing
+                        // `BlockFormattingContext` updates its `contains_floats` flag.
+                        if new_contents.contains_floats() {
+                            return false;
+                        }
+                        same_formatting_context_block.base.base_fragment_info = (&info).into();
+                        same_formatting_context_block.contents = new_contents;
+                        same_formatting_context_block.base.set_subtree_size(
+                            same_formatting_context_block.contents.subtree_size() + 1,
+                        );
+                        same_formatting_context_block
+                            .base
+                            .clear_fragments_and_dirty_fragment_cache();
+                        *same_formatting_context_block
+                            .base
+                            .cached_inline_content_size
+                            .borrow_mut() = None;
+                        same_formatting_context_block.base.repair_style(&info.style);
+                        true
+                    },
                     BlockLevelBox::OutOfFlowFloatBox(float_box) => {
                         if !info.style.get_float().is_floating() {
                             return false;
@@ -996,7 +1065,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                             .rebuild(layout_context, &info);
                         true
                     },
-                    _ => false,
+                    BlockLevelBox::OutsideMarker(..) => false,
                 }
             },
             LayoutBox::InlineLevel(inline_level) => match inline_level {
@@ -1076,7 +1145,11 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             LayoutBox::TaffyItemBox(..) => false,
             LayoutBox::Text(..) => unreachable!("An element should never be a text node"),
             LayoutBox::Widget(..) => unreachable!("Widgets are always pseudo-elements."),
+        };
+        if rebuilt {
+            layout_box.attached_to_tree(layout_box.downgrade());
         }
+        rebuilt
     }
 
     fn is_absolutely_positioned(&self) -> bool {
@@ -1089,5 +1162,49 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                 .position
                 .is_absolutely_positioned()
         })
+    }
+
+    fn has_no_box_or_is_out_of_flow_abspos_box(&self) -> bool {
+        let Some(inner_layout_data) = self.inner_layout_data() else {
+            return true;
+        };
+        let self_box = inner_layout_data.self_box.borrow();
+        let Some(self_box) = &*self_box else {
+            return inner_layout_data.pseudo_boxes.is_empty();
+        };
+        match self_box {
+            LayoutBox::BlockLevel(block_level) => matches!(
+                &*block_level.borrow(),
+                BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(..)
+            ),
+            LayoutBox::InlineLevel(InlineItem::OutOfFlowAbsolutelyPositionedBox(..)) => true,
+            LayoutBox::FlexLevel(flex_level) => matches!(
+                &*flex_level.borrow(),
+                FlexLevelBox::OutOfFlowAbsolutelyPositionedBox(..)
+            ),
+            LayoutBox::TaffyItemBox(taffy_item) => matches!(
+                taffy_item.borrow().taffy_level_box,
+                TaffyItemBoxInner::OutOfFlowAbsolutelyPositionedBox(..)
+            ),
+            _ => false,
+        }
+    }
+
+    fn is_display_none_or_abspos_generating_box(&self) -> bool {
+        let Some(element) = self.as_element() else {
+            return false;
+        };
+        let Some(style_data) = element.style_data() else {
+            return false;
+        };
+        let element_data = style_data.element_data.borrow();
+        let Some(style) = element_data.styles.get_primary() else {
+            return false;
+        };
+        match Display::from(style.get_box().display) {
+            Display::None => true,
+            Display::Contents => false,
+            Display::GeneratingBox(_) => style.get_box().position.is_absolutely_positioned(),
+        }
     }
 }

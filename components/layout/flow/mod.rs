@@ -129,7 +129,7 @@ pub(crate) enum BlockContainer {
 }
 
 impl BlockContainer {
-    fn contains_floats(&self) -> bool {
+    pub(crate) fn contains_floats(&self) -> bool {
         match self {
             BlockContainer::BlockLevelBoxes(boxes) => boxes
                 .iter()
@@ -681,7 +681,7 @@ impl BlockFormattingContext {
                 false, /* is_line_box */
             );
             flow_layout.baselines = flow_layout.baselines.offset(align_offset);
-            flow_layout.fragments = FragmentChildren(vec![WithLogicalRect::new(
+            flow_layout.fragments = FragmentChildren::new(vec![WithLogicalRect::new(
                 Fragment::Positioning(align_fragment),
                 align_fragment_rect,
             )]);
@@ -1200,7 +1200,7 @@ fn layout_block_level_children_maybe_in_parallel(
             fragment
         })
         .collect();
-    FragmentChildren(fragments)
+    FragmentChildren::new(fragments)
 }
 
 fn layout_block_level_children_sequentially(
@@ -1228,7 +1228,7 @@ fn layout_block_level_children_sequentially(
             )
         })
         .collect();
-    FragmentChildren(fragments)
+    FragmentChildren::new(fragments)
 }
 
 fn layout_block_level_child(

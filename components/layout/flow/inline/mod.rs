@@ -1413,7 +1413,7 @@ impl InlineFormattingContextLayout<'_> {
         let fragment = Fragment::Positioning(PositioningFragment::new_anonymous(
             self.root_nesting_level.style.clone(),
             line_size,
-            FragmentChildren(fragments),
+            FragmentChildren::new(fragments),
             true, /* is_line_box */
         ));
         self.fragments
@@ -2410,7 +2410,7 @@ impl InlineFormattingContext {
             layout.placement_state.finish();
 
         IndependentFormattingContextLayoutResult {
-            fragments: FragmentChildren(layout.fragments),
+            fragments: FragmentChildren::new(layout.fragments),
             content_block_size,
             collapsible_margins_in_children,
             baselines,

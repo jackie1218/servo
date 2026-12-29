@@ -7,7 +7,6 @@ use paint_api::display_list::{
     ScrollType, ScrollbarAxis, ScrollbarPaintInfo, SpatialTreeNodeInfo,
 };
 use servo_base::id::ScrollTreeNodeId;
-use servo_config::pref;
 use style::computed_values::direction::T as Direction;
 use style::properties::ComputedValues;
 use style::properties::longhands::visibility::computed_value::T as Visibility;
@@ -111,7 +110,7 @@ fn initial_resting_colors(
 impl DisplayListBuilder<'_> {
     /// Emit overlay scrollbars for the root viewport (top-level page or `<iframe>` viewport).
     pub(crate) fn build_root_scrollbars(&mut self) {
-        if !pref!(shell_scrollbars_enabled) {
+        if !self.shell_scrollbars_enabled {
             return;
         }
 
@@ -163,7 +162,7 @@ impl DisplayListBuilder<'_> {
         state: &TraversalState,
         box_fragment: &BoxFragment,
     ) {
-        if !pref!(shell_scrollbars_enabled) {
+        if !self.shell_scrollbars_enabled {
             return;
         }
 

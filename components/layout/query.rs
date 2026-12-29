@@ -49,7 +49,8 @@ use style::values::generics::position::AspectRatio;
 use style::values::specified::GenericGridTemplateComponent;
 use style::values::specified::box_::DisplayInside;
 use style_traits::{CSSPixel, ParsingMode, ToCss};
-use webrender_api::units::LayoutPixel;
+use webrender_api::units::{LayoutPixel, LayoutVector2D};
+use webrender_api::{ExternalScrollId, PipelineId as WebRenderPipelineId};
 
 use crate::cell::RefOrAtomicRef;
 use crate::display_list::{ClosestFragmentSearch, StackingContextTree, au_rect_to_length_rect};
@@ -127,6 +128,187 @@ pub(crate) fn process_box_area_request(
         };
 
         transform_au_rectangle(rect_union, transform)
+    })
+}
+
+/// Check whether `node` and its flat-tree ancestor chain are free of CSS transforms,
+/// perspective, `position: sticky`, `position: fixed`, top-layer rendering, `visibility: collapse`,
+/// and non-zero scroll offsets (both viewport and inner scroll containers).
+///
+/// When this returns `true`, the node's cumulative transform to the root viewport in a freshly
+/// built [`StackingContextTree`] is guaranteed to be the identity offset `(0, 0)`, so
+/// `query_box_area` can compute the bounding box directly from the [`FragmentTree`] without
+/// constructing a [`StackingContextTree`].
+#[expect(unsafe_code)]
+pub(crate) fn can_compute_box_area_without_stacking_context_tree(
+    node: ServoLayoutNode<'_>,
+    old_scroll_tree: Option<&ScrollTree>,
+    pipeline_id: WebRenderPipelineId,
+) -> bool {
+    if let Some(scroll_tree) = old_scroll_tree {
+        let root_scroll_id = ExternalScrollId(0, pipeline_id);
+        if scroll_tree
+            .scroll_offset(root_scroll_id)
+            .is_some_and(|offset| offset != LayoutVector2D::zero())
+        {
+            return false;
+        }
+    }
+
+    let mut current = Some(node);
+    let mut is_self = true;
+    while let Some(curr) = current {
+        let can_bypass = curr.with_layout_box_base(|base| {
+            let style = &base.style;
+            if style.has_transform_or_perspective_style() || style.in_top_layer() {
+                return false;
+            }
+            if matches!(
+                style.get_box().position,
+                Position::Sticky | Position::Fixed
+            ) {
+                return false;
+            }
+            if style.get_inherited_box().visibility == Visibility::Collapse {
+                return false;
+            }
+            let fragments = base.fragments();
+            if fragments
+                .iter()
+                .any(|fragment| fragment.base().is_some_and(|b| b.flags.contains(FragmentFlags::IS_COLLAPSED)))
+            {
+                return false;
+            }
+            if !is_self && style.establishes_scroll_container(base.base_fragment_info.flags) {
+                if let Some(scroll_tree) = old_scroll_tree {
+                    if fragments.len() != 1 {
+                        return false;
+                    }
+                    let Some(box_fragment) = fragments[0].retrieve_box_fragment() else {
+                        return false;
+                    };
+                    let Some(tag) = box_fragment.base.tag else {
+                        return false;
+                    };
+                    let external_scroll_id =
+                        ExternalScrollId(tag.to_display_list_fragment_id(), pipeline_id);
+                    if scroll_tree
+                        .scroll_offset(external_scroll_id)
+                        .is_some_and(|offset| offset != LayoutVector2D::zero())
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+
+        match can_bypass {
+            Some(true) => {},
+            Some(false) => return false,
+            None => {
+                // `node` itself must have a layout box if we have non-empty fragments; bail out
+                // conservatively if it does not. Ancestors without boxes (e.g. `display: contents`
+                // or the Document root) do not create spatial nodes and can be skipped.
+                if is_self {
+                    return false;
+                }
+            },
+        }
+
+        is_self = false;
+        current = unsafe { curr.dangerous_flat_tree_parent_considering_pseudos() };
+    }
+
+    true
+}
+
+/// O(1) fast path for computing a single box fragment's cumulative rect when it is either a
+/// top-level root fragment (e.g. `<html>`) or a direct child of the root box fragment (the
+/// common case for `<body>`), avoiding a full [`FragmentTree::find`] traversal.
+fn try_direct_root_or_child_box_area_rect(
+    fragment_tree: &FragmentTree,
+    fragment: &Fragment,
+    area: BoxAreaType,
+) -> Option<PhysicalRect<Au>> {
+    let box_fragment = fragment.retrieve_box_fragment()?;
+    let local_rect = match area {
+        BoxAreaType::Content => box_fragment.content_rect(),
+        BoxAreaType::Padding => box_fragment.padding_rect(),
+        BoxAreaType::Border => box_fragment.border_rect(),
+    };
+    let icb_origin = fragment_tree.initial_containing_block.origin.to_vector();
+
+    if fragment_tree
+        .root_fragments
+        .iter()
+        .any(|root_fragment| root_fragment.is_box_fragment(&box_fragment))
+    {
+        return Some(local_rect.translate(icb_origin));
+    }
+
+    if let Some(root_box) = fragment_tree.root_box_fragment() &&
+        root_box
+            .children
+            .iter()
+            .any(|child| child.is_box_fragment(&box_fragment))
+    {
+        let root_content_origin = root_box.content_rect().origin.to_vector() + icb_origin;
+        return Some(local_rect.translate(root_content_origin));
+    }
+
+    None
+}
+
+pub(crate) fn process_box_area_request_without_stacking_context_tree(
+    layout_thread: &LayoutThread,
+    fragment_tree: &FragmentTree,
+    node: ServoLayoutNode<'_>,
+    area: BoxAreaType,
+    inclusion: BoxAreaInclusion,
+) -> Option<Rect<Au, CSSPixel>> {
+    node.with_fragments(|fragments| {
+        if fragments.len() == 1 {
+            let fragment = &fragments[0];
+            let include_fragment = inclusion.contains(BoxAreaInclusion::Inlines) ||
+                fragment
+                    .retrieve_box_fragment()
+                    .is_none_or(|fragment| !fragment.with_style().is_inline_box());
+            if !include_fragment {
+                return None;
+            }
+            if let Some(rect) = try_direct_root_or_child_box_area_rect(fragment_tree, fragment, area)
+            {
+                return if inclusion.contains(BoxAreaInclusion::Transforms) {
+                    transform_au_rectangle(rect, FastLayoutTransform::Offset(LayoutVector2D::zero()))
+                } else {
+                    Some(rect)
+                };
+            }
+        }
+
+        let mut rects = fragments
+            .iter()
+            .filter(|fragment| {
+                inclusion.contains(BoxAreaInclusion::Inlines) ||
+                    fragment
+                        .retrieve_box_fragment()
+                        .is_none_or(|fragment| !fragment.with_style().is_inline_box())
+            })
+            .filter_map(|fragment| fragment.cumulative_box_area_rect(area, layout_thread.into()))
+            .peekable();
+
+        rects.peek()?;
+        let rect_union = rects.fold(Rect::zero(), |unioned_rect, rect| rect.union(&unioned_rect));
+
+        if !inclusion.contains(BoxAreaInclusion::Transforms) {
+            return Some(rect_union);
+        }
+
+        transform_au_rectangle(
+            rect_union,
+            FastLayoutTransform::Offset(LayoutVector2D::zero()),
+        )
     })
 }
 
@@ -768,6 +950,33 @@ pub fn process_offset_parent_query(
     Some(OffsetParentResponse {
         node_address: parent_fragment.base.tag.map(|tag| tag.node.into()),
         rect: border_box,
+    })
+}
+
+fn fragment_border_size(fragment: &Fragment) -> Option<Size2D<Au, CSSPixel>> {
+    match fragment {
+        Fragment::LayoutRoot(layout_root_fragment) => {
+            fragment_border_size(&layout_root_fragment.inner())
+        },
+        Fragment::Box(fragment) | Fragment::Float(fragment) => Some(fragment.border_rect().size),
+        Fragment::Positioning(fragment) => Some(fragment.base.rect().size),
+        Fragment::Text(_) |
+        Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
+        Fragment::Image(_) |
+        Fragment::IFrame(_) => None,
+    }
+}
+
+/// Compute only the border-box size of `node`'s first fragment for `offsetWidth`/`offsetHeight`,
+/// matching [`process_offset_parent_query`]'s `rect.size` semantics without requiring a
+/// [`StackingContextTree`] or offset-parent traversal.
+#[inline]
+pub(crate) fn process_offset_size_query(node: ServoLayoutNode<'_>) -> Size2D<Au, CSSPixel> {
+    node.with_fragments(|fragments| {
+        fragments
+            .first()
+            .and_then(fragment_border_size)
+            .unwrap_or_default()
     })
 }
 

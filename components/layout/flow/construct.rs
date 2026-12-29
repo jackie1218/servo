@@ -305,10 +305,19 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
         }
 
         let context = self.context;
-        let block_level_boxes = if self
-            .context
-            .should_parallelize(self.block_level_boxes.len())
-        {
+        let should_parallelize = context.allow_parallel_layout &&
+            self.block_level_boxes
+                .iter()
+                .filter(|job| {
+                    !matches!(
+                        &*job.box_slot.slot.borrow(),
+                        Some(LayoutBox::BlockLevel(_))
+                    )
+                })
+                .take(context.parallelism_job_count_minimum)
+                .count() >=
+                context.parallelism_job_count_minimum;
+        let block_level_boxes = if should_parallelize {
             self.block_level_boxes
                 .into_par_iter()
                 .map(|block_level_job| block_level_job.finish(context))
@@ -770,7 +779,12 @@ impl BlockLevelJob<'_> {
                 base.set_subtree_size(contents.subtree_size() + 1);
 
                 ArcRefCell::new(BlockLevelBox::SameFormattingContextBlock(
-                    SameFormattingContextBlock::new(base, contents, contains_floats),
+                    SameFormattingContextBlock::new(
+                        base,
+                        contents,
+                        contains_floats,
+                        self.propagated_data,
+                    ),
                 ))
             },
             BlockLevelCreator::Independent {
@@ -843,7 +857,7 @@ impl BlockLevelJob<'_> {
 }
 
 impl IntermediateBlockContainer {
-    fn finish(self, context: &LayoutContext, info: &NodeAndStyleInfo<'_>) -> BlockContainer {
+    pub(crate) fn finish(self, context: &LayoutContext, info: &NodeAndStyleInfo<'_>) -> BlockContainer {
         match self {
             IntermediateBlockContainer::Deferred {
                 contents,

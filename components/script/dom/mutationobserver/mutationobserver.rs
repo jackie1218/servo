@@ -19,12 +19,11 @@ use crate::dom::bindings::codegen::Bindings::MutationObserverBinding::{
     MutationCallback, MutationObserverInit,
 };
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::mutationrecord::MutationRecord;
-use crate::dom::node::Node;
+use crate::dom::node::{Node, NodeTraits};
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::ScriptThread;
 
@@ -57,16 +56,16 @@ pub(crate) enum Mutation<'a> {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct RegisteredObserver {
     pub(crate) observer: Dom<MutationObserver>,
-    options: ObserverOptions,
+    pub(crate) options: ObserverOptions,
 }
 
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) struct ObserverOptions {
     attribute_old_value: bool,
-    attributes: bool,
-    character_data: bool,
+    pub(crate) attributes: bool,
+    pub(crate) character_data: bool,
     character_data_old_value: bool,
-    child_list: bool,
+    pub(crate) child_list: bool,
     subtree: bool,
     #[no_trace]
     attribute_filter: Vec<LocalName>,
@@ -108,7 +107,10 @@ impl MutationObserver {
     ) where
         F: FnOnce() -> Mutation<'a>,
     {
-        if !target.global().as_window().get_exists_mut_observer() {
+        if !target
+            .owner_window_unrooted(cx.no_gc())
+            .has_any_mutation_observers()
+        {
             return;
         }
         // Step 1 Let interestedObservers be an empty map.
@@ -251,7 +253,6 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         proto: Option<HandleObject>,
         callback: RootedCallback<MutationCallback>,
     ) -> Fallible<DomRoot<MutationObserver>> {
-        global.set_exists_mut_observer();
         let observer = MutationObserver::new_with_proto(cx, global, proto, callback);
         ScriptThread::mutation_observers().add_mutation_observer(&observer);
         Ok(observer)
@@ -313,13 +314,20 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         }
 
         // Step 7
-        let add_new_observer = {
+        let (add_new_observer, child_list_delta, attributes_delta, character_data_delta) = {
             let mut replaced = false;
+            let mut child_list_delta = 0i32;
+            let mut attributes_delta = 0i32;
+            let mut character_data_delta = 0i32;
             for registered in &mut *target.registered_mutation_observers_mut() {
                 if registered.observer != self {
                     continue;
                 }
                 // TODO: remove matching transient registered observers
+                child_list_delta += i32::from(child_list) - i32::from(registered.options.child_list);
+                attributes_delta += i32::from(attributes) - i32::from(registered.options.attributes);
+                character_data_delta +=
+                    i32::from(character_data) - i32::from(registered.options.character_data);
                 registered.options.attribute_old_value = attribute_old_value;
                 registered.options.attributes = attributes;
                 registered.options.character_data = character_data;
@@ -332,8 +340,18 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
                     .clone_from(&attribute_filter);
                 replaced = true;
             }
-            !replaced
+            (!replaced, child_list_delta, attributes_delta, character_data_delta)
         };
+
+        if !add_new_observer &&
+            (child_list_delta != 0 || attributes_delta != 0 || character_data_delta != 0)
+        {
+            target.owner_window().adjust_mutation_observer_counts(
+                child_list_delta,
+                attributes_delta,
+                character_data_delta,
+            );
+        }
 
         // Step 8
         if add_new_observer {

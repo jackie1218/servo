@@ -26,6 +26,7 @@ pub(crate) trait GenericDrawTarget {
 
     fn new(size: Size2D<u32>) -> Self;
     fn create_similar_draw_target(&self, size: &Size2D<i32>) -> Self;
+    fn clear_to_transparent_black(&mut self);
     fn canvas_store_sizes(
         &self,
         ops: &mut malloc_size_of::MallocSizeOfOps,

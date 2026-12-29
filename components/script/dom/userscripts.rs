@@ -11,10 +11,15 @@ use crate::realms::enter_auto_realm;
 
 pub(crate) fn load_script(head: &HTMLHeadElement) {
     let doc = head.owner_document();
-    let userscripts = doc.window().userscripts().to_owned();
+    if !doc.has_browsing_context() || !doc.is_active() || doc.userscripts_loaded() {
+        return;
+    }
+    doc.mark_userscripts_loaded();
+    let userscripts = doc.window().userscripts();
     if userscripts.is_empty() {
         return;
     }
+    let userscripts = userscripts.to_owned();
     let win = DomRoot::from_ref(doc.window());
     doc.add_delayed_task(task!(UserScriptExecute: |cx, win: DomRoot<Window>| {
         let global_scope = win.as_global_scope();

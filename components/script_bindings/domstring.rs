@@ -17,7 +17,8 @@ use js::context::{JSContext, NoGC};
 use js::conversions::{ToJSValConvertible, jsstr_to_string};
 use js::gc::{Handle, HandleValue, MutableHandleValue};
 use js::jsapi::{
-    Heap, JS_DeprecatedStringHasLatin1Chars, JS_GetLatin1StringCharsAndLength, JSString,
+    Heap, JS_DeprecatedStringHasLatin1Chars, JS_GetLatin1StringCharsAndLength, JS_GetStringLength,
+    JS_StringIsLinear, JSString,
 };
 use js::jsval::StringValue;
 use js::rust::{Runtime, Trace};
@@ -465,20 +466,59 @@ impl DOMString {
     ) -> Result<DOMString, DOMStringErrorType> {
         if string_ptr.is_null() {
             debug!("ToString failed");
-            Err(DOMStringErrorType::JSConversionError)
-        } else {
-            let latin1 = unsafe { js::jsapi::JS_DeprecatedStringHasLatin1Chars(string_ptr) };
-            let inner = if latin1 {
-                let h = Heap::boxed(string_ptr);
-                DOMStringType::JSString(h)
-            } else {
-                // We need to convert the string anyway as it is not just latin1
-                DOMStringType::Rust(unsafe {
-                    jsstr_to_string(cx, NonNull::new(string_ptr).unwrap())
-                })
-            };
-            Ok(TracedDOMString(RefCell::new(inner)).root())
+            return Err(DOMStringErrorType::JSConversionError);
         }
+
+        let len = unsafe { JS_GetStringLength(string_ptr) };
+        if len == 0 {
+            return Ok(DOMString::from_static(""));
+        }
+
+        let latin1 = unsafe { JS_DeprecatedStringHasLatin1Chars(string_ptr) };
+        let inner = if latin1 {
+            // Short linear Latin-1 strings (the common case for attributes, tag names,
+            // and short text nodes) are copied directly into an unrooted Rust String,
+            // avoiding 2 heap Box allocations, RootedTraceableSet registration, and
+            // 2 GC write barriers.
+            const SHORT_LATIN1_STRING_LIMIT: usize = 64;
+            if len <= SHORT_LATIN1_STRING_LIMIT && unsafe { JS_StringIsLinear(string_ptr) } {
+                let mut chars_len = 0;
+                // SAFETY: `string_ptr` is non-null, linear, and has Latin-1 chars, so
+                // `JS_GetLatin1StringCharsAndLength` does not allocate or trigger GC.
+                // `cx` is borrowed immutably (`&JSContext`), preventing GC while `bytes` is live.
+                let chars = unsafe {
+                    JS_GetLatin1StringCharsAndLength(
+                        cx.raw_cx_no_gc(),
+                        ptr::null(),
+                        string_ptr,
+                        &mut chars_len,
+                    )
+                };
+                if !chars.is_null() && chars_len <= SHORT_LATIN1_STRING_LIMIT {
+                    let bytes = unsafe { slice::from_raw_parts(chars, chars_len) };
+                    let rust_string = if bytes.is_ascii() {
+                        // SAFETY: All bytes are < 0x80, so they are valid UTF-8.
+                        unsafe { String::from_utf8_unchecked(bytes.to_vec()) }
+                    } else {
+                        let mut buf = [0u8; SHORT_LATIN1_STRING_LIMIT * 2];
+                        let real_size = encoding_rs::mem::convert_latin1_to_utf8(bytes, &mut buf);
+                        // SAFETY: `convert_latin1_to_utf8` writes valid UTF-8 of length `real_size`.
+                        unsafe { str::from_utf8_unchecked(&buf[..real_size]) }.to_owned()
+                    };
+                    return Ok(DOMString(DOMStringStorage::Unrooted(TracedDOMString(
+                        RefCell::new(DOMStringType::Rust(rust_string)),
+                    ))));
+                }
+            }
+            let h = Heap::boxed(string_ptr);
+            DOMStringType::JSString(h)
+        } else {
+            // We need to convert the string anyway as it is not just latin1
+            DOMStringType::Rust(unsafe {
+                jsstr_to_string(cx, NonNull::new(string_ptr).unwrap())
+            })
+        };
+        Ok(TracedDOMString(RefCell::new(inner)).root())
     }
 
     /// Creates a DOMString from a `&'static str` reference. More efficient than allocating the string.
@@ -557,8 +597,8 @@ impl From<String> for TracedDOMString {
 
 impl TracedDOMString {
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    pub fn root(self) -> DOMString {
-        if matches!(*self.0.borrow(), DOMStringType::JSString(..)) {
+    pub fn root(mut self) -> DOMString {
+        if matches!(self.0.get_mut(), DOMStringType::JSString(..)) {
             return DOMString(DOMStringStorage::Rooted(RootedTraceableBox::from_box(
                 Box::new(self),
             )));

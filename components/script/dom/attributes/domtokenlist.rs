@@ -89,7 +89,9 @@ impl DOMTokenList {
     /// not a custom element, and either the attribute is absent (with an empty token set) or its
     /// raw value is already equal to the ordered-set serialization of its tokens.
     fn can_skip_noop_update(&self) -> bool {
-        if self.element.is_custom() || self.element.owner_window().get_exists_mut_observer() {
+        if self.element.is_custom() ||
+            self.element.owner_window().has_attribute_mutation_observers()
+        {
             return false;
         }
         self.element

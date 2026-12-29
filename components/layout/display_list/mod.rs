@@ -207,6 +207,9 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// Whether the `container_timing_enabled` preference is enabled.
     container_timing_enabled: bool,
 
+    /// Whether the `shell_scrollbars_enabled` preference is enabled.
+    pub(crate) shell_scrollbars_enabled: bool,
+
     /// The background color used for the shell.
     shell_background_color: AbsoluteColor,
 
@@ -315,6 +318,7 @@ impl DisplayListBuilder<'_> {
             reflow_statistics,
             largest_contentful_paint_enabled: pref!(largest_contentful_paint_enabled),
             container_timing_enabled: pref!(container_timing_enabled),
+            shell_scrollbars_enabled: pref!(shell_scrollbars_enabled),
             shell_background_color,
             frame_focused,
             glyph_buffer: Vec::new(),

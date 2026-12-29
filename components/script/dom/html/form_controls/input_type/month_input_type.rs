@@ -4,7 +4,6 @@
 use std::cmp::Ordering;
 
 use js::context::JSContext;
-use script_bindings::cell::DomRefCell;
 use time::{Month, OffsetDateTime};
 
 use crate::dom::bindings::str::{DOMString, FromInputValueString, ToInputValueString};
@@ -15,11 +14,11 @@ use crate::dom::html::form_controls::input_type::text_input_widget::TextInputWid
 #[derive(Default, JSTraceable, MallocSizeOf, PartialEq)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct MonthInputType {
-    text_input_widget: DomRefCell<TextInputWidget>,
+    text_input_widget: TextInputWidget,
 }
 
 impl SpecificInputType for MonthInputType {
-    fn text_input_widget(&self) -> Option<&DomRefCell<TextInputWidget>> {
+    fn text_input_widget(&self) -> Option<&TextInputWidget> {
         Some(&self.text_input_widget)
     }
 
@@ -87,14 +86,11 @@ impl SpecificInputType for MonthInputType {
     }
 
     fn update_shadow_tree(&self, cx: &mut JSContext, input: &HTMLInputElement) {
-        self.text_input_widget
-            .borrow()
-            .update_shadow_tree(cx, input)
+        self.text_input_widget.update_shadow_tree(cx, input)
     }
 
     fn update_placeholder_contents(&self, cx: &mut JSContext, input: &HTMLInputElement) {
         self.text_input_widget
-            .borrow()
             .update_placeholder_contents(cx, input)
     }
 }

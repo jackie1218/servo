@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::AtomicBool;
 
 use app_units::Au;
@@ -750,27 +750,77 @@ impl<'a> From<&'a LayoutThread> for CumulativeContentRectCalculation<'a> {
     }
 }
 
+static EMPTY_FRAGMENT_CHILDREN: LazyLock<Arc<Vec<FragmentAndLogicalRect>>> =
+    LazyLock::new(|| Arc::new(Vec::new()));
+
 /// A temporary data structure to contain fragments that are meant to be
 /// children of another fragment.
-#[derive(Clone, MallocSizeOf, Default)]
-pub(crate) struct FragmentChildren(pub(crate) Vec<FragmentAndLogicalRect>);
+#[derive(Clone, MallocSizeOf)]
+pub(crate) struct FragmentChildren(
+    #[conditional_malloc_size_of] pub(crate) Arc<Vec<FragmentAndLogicalRect>>,
+);
+
+impl Default for FragmentChildren {
+    fn default() -> Self {
+        Self(Arc::clone(&EMPTY_FRAGMENT_CHILDREN))
+    }
+}
 
 impl FragmentChildren {
+    pub(crate) fn new(fragments: Vec<FragmentAndLogicalRect>) -> Self {
+        if fragments.is_empty() {
+            Self::default()
+        } else {
+            Self(Arc::new(fragments))
+        }
+    }
+
+    pub(crate) fn extend_from(&mut self, other: Self) {
+        if other.0.is_empty() {
+            return;
+        }
+        if self.0.is_empty() {
+            *self = other;
+            return;
+        }
+        let dest = Arc::make_mut(&mut self.0);
+        match Arc::try_unwrap(other.0) {
+            Ok(mut vec) => dest.append(&mut vec),
+            Err(arc) => dest.extend(arc.iter().cloned()),
+        }
+    }
+
     pub(crate) fn into_physical_fragments(
         self,
         writing_mode: WritingMode,
         container_size: LogicalVec2<Au>,
     ) -> Vec<Fragment> {
-        self.0
-            .into_iter()
-            .map(|fragment_and_logical_rect| {
-                fragment_and_logical_rect.fragment.set_rect(
-                    fragment_and_logical_rect
-                        .logical_rect
-                        .to_physical(writing_mode, container_size),
-                );
-                fragment_and_logical_rect.fragment
-            })
-            .collect()
+        if self.0.is_empty() {
+            return Vec::new();
+        }
+        match Arc::try_unwrap(self.0) {
+            Ok(fragments) => fragments
+                .into_iter()
+                .map(|fragment_and_logical_rect| {
+                    fragment_and_logical_rect.fragment.set_rect(
+                        fragment_and_logical_rect
+                            .logical_rect
+                            .to_physical(writing_mode, container_size),
+                    );
+                    fragment_and_logical_rect.fragment
+                })
+                .collect(),
+            Err(fragments) => fragments
+                .iter()
+                .map(|fragment_and_logical_rect| {
+                    fragment_and_logical_rect.fragment.set_rect(
+                        fragment_and_logical_rect
+                            .logical_rect
+                            .to_physical(writing_mode, container_size),
+                    );
+                    fragment_and_logical_rect.fragment.clone()
+                })
+                .collect(),
+        }
     }
 }

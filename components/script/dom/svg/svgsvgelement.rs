@@ -11,12 +11,13 @@ use atomic_refcell::AtomicRefCell;
 use base64::Engine as _;
 use cssparser::Parser;
 use dom_struct::dom_struct;
-use html5ever::{LocalName, Prefix, local_name, ns};
+use html5ever::{LocalName, Namespace, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use layout_api::SVGElementData;
 use script_bindings::cell::DomRefCell;
 use servo_url::ServoUrl;
+use style::Atom;
 use style::attr::{AttrValue, parse_double};
 use style::color::{AbsoluteColor, ColorSpace};
 use style::parser::ParserContext;
@@ -36,14 +37,12 @@ use style::values::generics::svg::{
 use style::values::specified::LengthPercentage;
 use style_traits::{ParsingMode, ToCss};
 use uuid::Uuid;
-use xml5ever::serialize::TraversalScope;
 
-use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
-use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
-use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::inheritance::{Castable, CharacterDataTypeId, NodeTypeId};
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{DomRoot, LayoutDom};
+use crate::dom::bindings::root::{Dom, DomRoot, DomSlice, LayoutDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::characterdata::CharacterData;
 use crate::dom::console::Console;
 use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
@@ -53,6 +52,7 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
+use crate::dom::processinginstruction::ProcessingInstruction;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 
 const INLINE_COLOR: u32 = 1 << 0;
@@ -252,17 +252,70 @@ fn normalize_translate3d_2d(input: &str) -> Cow<'_, str> {
     }
 }
 
-fn format_svg_color(color: &AbsoluteColor) -> String {
+const ATTR_VIEWBOX: u32 = 1 << 20;
+const ATTR_WIDTH: u32 = 1 << 21;
+const ATTR_HEIGHT: u32 = 1 << 22;
+
+fn write_xml_escaped_attr(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        if i > last {
+            out.push_str(&s[last..i]);
+        }
+        out.push_str(esc);
+        last = i + 1;
+    }
+    if last < bytes.len() {
+        out.push_str(&s[last..]);
+    }
+}
+
+fn write_xml_escaped_text(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        if i > last {
+            out.push_str(&s[last..i]);
+        }
+        out.push_str(esc);
+        last = i + 1;
+    }
+    if last < bytes.len() {
+        out.push_str(&s[last..]);
+    }
+}
+
+fn write_svg_color(out: &mut String, color: &AbsoluteColor) {
     let srgb = color.to_color_space(ColorSpace::Srgb);
     let r = (srgb.components.0.clamp(0.0, 1.0) * 255.0).round() as u8;
     let g = (srgb.components.1.clamp(0.0, 1.0) * 255.0).round() as u8;
     let b = (srgb.components.2.clamp(0.0, 1.0) * 255.0).round() as u8;
     let a = (srgb.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
     if a == 255 {
-        format!("#{r:02x}{g:02x}{b:02x}")
+        let _ = write!(out, "#{r:02x}{g:02x}{b:02x}");
     } else {
-        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+        let _ = write!(out, "#{r:02x}{g:02x}{b:02x}{a:02x}");
     }
+}
+
+fn format_svg_color(color: &AbsoluteColor) -> String {
+    let mut out = String::with_capacity(9);
+    write_svg_color(&mut out, color);
+    out
 }
 
 fn format_svg_paint(paint: &ComputedSVGPaint, current_color: &AbsoluteColor) -> Option<String> {
@@ -282,18 +335,20 @@ fn format_svg_paint(paint: &ComputedSVGPaint, current_color: &AbsoluteColor) -> 
         SVGPaintFallback::Unset => {},
         SVGPaintFallback::None => out.push_str(" none"),
         SVGPaintFallback::Color(color) => {
-            let resolved = format_svg_color(&color.resolve_to_absolute(current_color));
-            let _ = write!(out, " {resolved}");
+            out.push(' ');
+            write_svg_color(&mut out, &color.resolve_to_absolute(current_color));
         },
     }
     Some(out)
 }
 
-fn format_svg_opacity(opacity: &SVGOpacity<f32>) -> String {
+fn write_svg_opacity(out: &mut String, opacity: &SVGOpacity<f32>) {
     match opacity {
-        SVGOpacity::Opacity(value) => format!("{value}"),
-        SVGOpacity::ContextFillOpacity => "context-fill-opacity".to_string(),
-        SVGOpacity::ContextStrokeOpacity => "context-stroke-opacity".to_string(),
+        SVGOpacity::Opacity(value) => {
+            let _ = write!(out, "{value}");
+        },
+        SVGOpacity::ContextFillOpacity => out.push_str("context-fill-opacity"),
+        SVGOpacity::ContextStrokeOpacity => out.push_str("context-stroke-opacity"),
     }
 }
 
@@ -344,19 +399,52 @@ fn format_svg_dominant_baseline(baseline: DominantBaseline) -> &'static str {
     }
 }
 
+fn svg_attr_flag(name: &str) -> u32 {
+    match name {
+        "color" => INLINE_COLOR,
+        "fill" => INLINE_FILL,
+        "fill-opacity" => INLINE_FILL_OPACITY,
+        "fill-rule" => INLINE_FILL_RULE,
+        "clip-rule" => INLINE_CLIP_RULE,
+        "stroke" => INLINE_STROKE,
+        "stroke-opacity" => INLINE_STROKE_OPACITY,
+        "stroke-width" => INLINE_STROKE_WIDTH,
+        "paint-order" => INLINE_PAINT_ORDER,
+        "font-family" => INLINE_FONT_FAMILY,
+        "font-size" => INLINE_FONT_SIZE,
+        "font-weight" => INLINE_FONT_WEIGHT,
+        "font-style" => INLINE_FONT_STYLE,
+        "font-stretch" => INLINE_FONT_STRETCH,
+        "dominant-baseline" => INLINE_DOMINANT_BASELINE,
+        "text-anchor" => INLINE_TEXT_ANCHOR,
+        "letter-spacing" => INLINE_LETTER_SPACING,
+        "word-spacing" => INLINE_WORD_SPACING,
+        "display" => INLINE_DISPLAY,
+        "opacity" => INLINE_OPACITY,
+        "viewBox" => ATTR_VIEWBOX,
+        "width" => ATTR_WIDTH,
+        "height" => ATTR_HEIGHT,
+        _ => 0,
+    }
+}
+
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
     svggraphicselement: SVGGraphicsElement,
     #[no_trace]
     uuid: Uuid,
+    /// Monotonically incremented per distinct serialization to form compact synthetic
+    /// `about:servo-inline-svg/<uuid>/<gen>` URLs for direct `ImageCache` insertion.
+    serialization_generation: Cell<u64>,
     viewbox_ratio: Cell<Option<f32>>,
-    // The XML source of subtree rooted at this SVG element, serialized into
-    // a base64 encoded `data:` url. This is cached to avoid recomputation
-    // on each layout and must be invalidated when the subtree changes.
+    // The serialized source URL for the subtree rooted at this SVG element (either a compact
+    // `about:servo-inline-svg/...` URL pre-populated in `ImageCache` or a fallback `data:` URL).
+    // This is cached to avoid recomputation on each layout and must be invalidated when the
+    // subtree changes.
     #[no_trace]
     cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
-    /// Last serialized raw XML string so unchanged re-serializations skip base64 encoding,
-    /// image eviction, and a second reflow.
+    /// Last serialized raw XML string so unchanged re-serializations skip image eviction
+    /// and a second reflow.
     last_serialized_xml: DomRefCell<Option<String>>,
 }
 
@@ -369,6 +457,7 @@ impl SVGSVGElement {
         SVGSVGElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
             uuid: Uuid::new_v4(),
+            serialization_generation: Cell::new(0),
             viewbox_ratio: Default::default(),
             cached_serialized_data_url: Default::default(),
             last_serialized_xml: Default::default(),
@@ -391,77 +480,180 @@ impl SVGSVGElement {
         )
     }
 
-    fn subtree_contains_text_element(root: &Node) -> bool {
-        root.traverse_preorder(ShadowIncluding::No).any(|node| {
-            node.downcast::<Element>().is_some_and(|el| {
-                el.namespace() == &ns!(svg) &&
-                    matches!(el.local_name().as_ref(), "text" | "tspan" | "textPath")
-            })
-        })
-    }
-
-    fn normalize_cloned_element_transforms(cx: &mut JSContext, cloned_el: &Element) {
-        if cloned_el.has_attribute(&local_name!("transform")) {
-            let transform = cloned_el.get_string_attribute(&local_name!("transform"));
-            let transform_view = transform.str();
-            if let Cow::Owned(normalized) = normalize_translate3d_2d(&transform_view) {
-                cloned_el.set_attribute(cx, &local_name!("transform"), AttrValue::String(normalized));
+    fn resolve_cross_svg_use_target<'a>(
+        &self,
+        no_gc: &'a NoGC,
+        document: &Document,
+        use_element: &Element,
+    ) -> Option<DomRoot<Node>> {
+        let id_atom = {
+            let attrs = use_element.attrs().borrow();
+            let mut href_id: Option<Atom> = None;
+            let mut xlink_href_id: Option<Atom> = None;
+            for attr in attrs.iter() {
+                if attr.local_name() == &local_name!("href") {
+                    if attr.namespace() == &ns!() {
+                        let attr_val = attr.value();
+                        let v: &str = &**attr_val;
+                        if !v.is_empty() {
+                            href_id = v.strip_prefix('#').map(Atom::from);
+                            break;
+                        }
+                    } else if attr.namespace() == &ns!(xlink) {
+                        let attr_val = attr.value();
+                        xlink_href_id = (**attr_val).strip_prefix('#').map(Atom::from);
+                    }
+                }
             }
+            href_id.or(xlink_href_id)?
+        };
+        let referenced_element = document
+            .id_map()
+            .get(no_gc, document.upcast(), &id_atom)?;
+        let referenced_node = referenced_element.upcast::<Node>();
+
+        // Don't use this node if it doesn't have an `<svg>` ancestor.
+        if !referenced_node
+            .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No)
+            .any(|ancestor| ancestor.is::<SVGSVGElement>())
+        {
+            return None;
         }
+
+        // Don't use this node if it already exists within the same `<svg>` element.
+        if referenced_node
+            .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No)
+            .any(|ancestor| *ancestor == self.upcast())
+        {
+            return None;
+        }
+
+        Some(DomRoot::from_ref(referenced_node))
     }
 
-    /// Serialize the SVG subtree into a base64 `data:image/svg+xml` URL and cache it.
+    /// Serialize the live SVG subtree directly into XML in a single pass, register it directly
+    /// with `ImageCache::insert_inline_svg` under a compact synthetic URL (falling back to a
+    /// base64 `data:image/svg+xml` URL only if `insert_inline_svg` returns `false`), and cache
+    /// the resulting URL.
     /// Returns `true` if the cached URL changed and layout needs to be dirtied.
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) -> bool {
-        let document_fragment = self.owner_document().CreateDocumentFragment(cx);
-        let cloned_node = Node::clone(
-            cx,
-            self.upcast(),
-            None,
-            CloneChildrenFlag::CloneChildren,
-            None,
-        );
-        if document_fragment
-            .upcast::<Node>()
-            .AppendChild(cx, &cloned_node)
-            .is_err()
-        {
-            error!("Unable to clone SVG tree");
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            *self.last_serialized_xml.borrow_mut() = None;
-            return false;
+        let no_gc = cx.no_gc();
+        let root_node = self.upcast::<Node>();
+        let root_el = self.upcast::<Element>();
+        let document = root_node.owner_doc_unrooted(no_gc);
+
+        // Single unrooted pre-scan over the live subtree: detect `<text>`/`<tspan>`/`<textPath>`,
+        // detect `xlink:*` attribute usage, count nodes to pre-size the XML buffer, and collect
+        // any cross-SVG `<use href="#id">` targets.
+        let mut has_text = false;
+        let mut uses_xlink = false;
+        let mut node_count = 0usize;
+        let root_has_xlink_ns = root_el.attrs().borrow().iter().any(|attr| {
+            attr.namespace() == &ns!(xmlns) && attr.local_name() == &local_name!("xlink")
+        });
+
+        rooted_vec!(let mut use_targets);
+        let mut use_target_has_text: Vec<bool> = Vec::new();
+
+        for node in root_node.traverse_preorder_unrooted(no_gc, ShadowIncluding::No) {
+            node_count += 1;
+            if let Some(el) = node.downcast::<Element>() {
+                let is_svg = el.namespace() == &ns!(svg);
+                if is_svg && !has_text {
+                    if matches!(el.local_name().as_ref(), "text" | "tspan" | "textPath") {
+                        has_text = true;
+                    }
+                }
+                if !uses_xlink && !root_has_xlink_ns {
+                    if el
+                        .attrs()
+                        .borrow()
+                        .iter()
+                        .any(|attr| attr.namespace() == &ns!(xlink))
+                    {
+                        uses_xlink = true;
+                    }
+                }
+                if el.local_name() == &local_name!("use") &&
+                    let Some(target) = self.resolve_cross_svg_use_target(no_gc, &document, &el)
+                {
+                    let target_ref: &Node = &target;
+                    if !use_targets
+                        .iter()
+                        .any(|existing: &Dom<Node>| &**existing == target_ref)
+                    {
+                        use_targets.push(Dom::from_ref(target_ref));
+                    }
+                }
+            }
         }
 
-        // Pre-scan once to avoid computing and formatting all 9 font/text properties
-        // on every SVG element when the subtree contains no `<text>`/`<tspan>`/`<textPath>`.
-        let has_text = Self::subtree_contains_text_element(self.upcast());
+        // Scan any cross-SVG `<use>` targets (including nested `<use>` references) for text,
+        // `xlink:*` usage, and node count.
+        let mut idx = 0usize;
+        while idx < use_targets.len() {
+            let target_has_text;
+            {
+                let target: &Node = &use_targets[idx];
+                let mut local_has_text = false;
+                let mut nested: Vec<DomRoot<Node>> = Vec::new();
+                for node in target.traverse_preorder_unrooted(no_gc, ShadowIncluding::No) {
+                    node_count += 1;
+                    if let Some(el) = node.downcast::<Element>() {
+                        if el.namespace() == &ns!(svg) &&
+                            !local_has_text &&
+                            matches!(el.local_name().as_ref(), "text" | "tspan" | "textPath")
+                        {
+                            local_has_text = true;
+                        }
+                        if !uses_xlink && !root_has_xlink_ns {
+                            if el
+                                .attrs()
+                                .borrow()
+                                .iter()
+                                .any(|attr| attr.namespace() == &ns!(xlink))
+                            {
+                                uses_xlink = true;
+                            }
+                        }
+                        if el.local_name() == &local_name!("use") &&
+                            let Some(next_target) =
+                                self.resolve_cross_svg_use_target(no_gc, &document, &el)
+                        {
+                            nested.push(next_target);
+                        }
+                    }
+                }
+                for next_target in nested {
+                    let target_ref: &Node = &next_target;
+                    if !use_targets.iter().any(|existing| &**existing == target_ref) {
+                        use_targets.push(Dom::from_ref(target_ref));
+                    }
+                }
+                target_has_text = local_has_text;
+            }
+            use_target_has_text.push(target_has_text);
+            idx += 1;
+        }
 
-        // Propagate Stylo's computed CSS SVG styles (including inherited `fill`, `stroke`,
-        // `color`, custom properties, and stylesheet rules) into the standalone cloned tree
-        // before `<use>` targets are appended.
-        Self::apply_computed_styles_recursive(
-            cx,
-            self.upcast(),
-            &cloned_node,
+        let add_xlink_ns = uses_xlink && !root_has_xlink_ns;
+        let mut xml_source = String::with_capacity(node_count.saturating_mul(64).max(256));
+        let mut decls_buf = String::with_capacity(128);
+
+        Self::write_svg_node_xml(
+            no_gc,
+            root_node,
             true,
             None,
             has_text,
+            &ns!(),
+            add_xlink_ns,
+            use_targets.as_ref_slice(),
+            &use_target_has_text,
+            &mut decls_buf,
+            &mut xml_source,
         );
 
-        self.process_use_elements(cx, &cloned_node);
-
-        // If any descendant uses `xlink:*` attributes (common in HTML5 inline SVGs without
-        // an explicit `xmlns:xlink` declaration), add `xmlns:xlink` on the cloned root so
-        // strict XML parsing in `usvg` succeeds.
-        Self::ensure_xlink_namespace_if_needed(cx, &cloned_node);
-
-        let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            *self.last_serialized_xml.borrow_mut() = None;
-            return false;
-        };
-
-        let xml_source: String = xml_source.into();
         if self
             .cached_serialized_data_url
             .borrow()
@@ -472,174 +664,386 @@ impl SVGSVGElement {
             return false;
         }
 
+        let generation = self.serialization_generation.get().wrapping_add(1);
+        self.serialization_generation.set(generation);
+        let inline_url_str = format!("about:servo-inline-svg/{}/{generation}", self.uuid);
+
+        let owner_window = self.owner_window();
+        let origin = owner_window.origin().immutable().clone();
+
+        // Evict previous cached/rasterized entries before inserting the new inline SVG so
+        // `evict_rasterized_image(&self.uuid)` does not immediately clear the new entry.
+        self.evict_cached_image_entries();
+
+        if let Ok(inline_url) = ServoUrl::parse(&inline_url_str) &&
+            owner_window.image_cache().insert_inline_svg(
+                inline_url.clone(),
+                origin,
+                self.uuid,
+                xml_source.as_bytes().to_vec(),
+            )
+        {
+            *self.cached_serialized_data_url.borrow_mut() = Some(Ok(inline_url));
+            *self.last_serialized_xml.borrow_mut() = Some(xml_source);
+            return true;
+        }
+
+        // Fallback to `data:image/svg+xml;base64,...` if direct `ImageCache::insert_inline_svg`
+        // declined the SVG (e.g., stub cache or unparseable markup).
         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(&xml_source);
         let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
         match ServoUrl::parse(&data_url) {
             Ok(url) => {
-                let is_unchanged = matches!(
-                    &*self.cached_serialized_data_url.borrow(),
-                    Some(Ok(existing)) if *existing == url
-                );
-                if is_unchanged {
-                    *self.last_serialized_xml.borrow_mut() = Some(xml_source);
-                    return false;
-                }
-                self.evict_cached_image_entries();
                 *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url));
                 *self.last_serialized_xml.borrow_mut() = Some(xml_source);
                 true
             },
             Err(error) => {
                 error!("Unable to parse serialized SVG data url: {error}");
+                *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
+                *self.last_serialized_xml.borrow_mut() = None;
                 false
             },
         }
     }
 
-    fn apply_computed_styles_recursive(
-        cx: &mut JSContext,
-        orig_node: &Node,
-        cloned_node: &Node,
+    #[expect(clippy::too_many_arguments)]
+    fn write_svg_node_xml(
+        no_gc: &NoGC,
+        node: &Node,
         is_root_svg: bool,
         parent_style: Option<&ComputedValues>,
         has_text: bool,
+        current_default_ns: &Namespace,
+        add_xlink_ns: bool,
+        use_targets: &[&Node],
+        use_target_has_text: &[bool],
+        decls: &mut String,
+        out: &mut String,
     ) {
-        let mut current_style = None;
-        if let (Some(orig_el), Some(cloned_el)) = (
-            orig_node.downcast::<Element>(),
-            cloned_node.downcast::<Element>(),
-        ) && orig_el.namespace() == &ns!(svg)
-        {
-            Self::normalize_cloned_element_transforms(cx, cloned_el);
-            if let Some(style) = orig_el.style_without_reflow() {
-                Self::apply_computed_style_to_cloned_element(
-                    cx,
-                    orig_el,
-                    cloned_el,
-                    &style,
-                    is_root_svg,
-                    parent_style,
-                    has_text,
-                );
-                current_style = Some(style);
-            } else if cloned_el.has_attribute(&local_name!("style")) {
-                let existing = cloned_el.get_string_attribute(&local_name!("style"));
-                let existing_view = existing.str();
-                if let Cow::Owned(normalized) = normalize_translate3d_2d(&existing_view) {
-                    cloned_el.set_attribute(cx, &local_name!("style"), AttrValue::String(normalized));
-                }
-            }
-        }
+        match node.type_id() {
+            NodeTypeId::Element(_) => {
+                let el = node.downcast::<Element>().unwrap();
+                let is_svg = el.namespace() == &ns!(svg);
+                let current_style = if is_svg {
+                    el.style_without_reflow()
+                } else {
+                    None
+                };
 
-        let next_parent = current_style.as_deref().or(parent_style);
-        for (orig_child, cloned_child) in orig_node.children().zip(cloned_node.children()) {
-            Self::apply_computed_styles_recursive(
-                cx,
-                &orig_child,
-                &cloned_child,
-                false,
-                next_parent,
-                has_text,
-            );
+                // Open tag name
+                out.push('<');
+                let el_prefix = el.prefix();
+                let has_prefix = el_prefix.as_ref().is_some_and(|p| !p.is_empty());
+                if let Some(ref prefix) = *el_prefix &&
+                    !prefix.is_empty()
+                {
+                    out.push_str(prefix);
+                    out.push(':');
+                }
+                out.push_str(el.local_name());
+
+                // Default namespace declaration when changing default namespace
+                let next_default_ns = if !has_prefix {
+                    if el.namespace() != current_default_ns {
+                        out.push_str(" xmlns=\"");
+                        write_xml_escaped_attr(out, el.namespace());
+                        out.push('"');
+                    }
+                    el.namespace()
+                } else {
+                    current_default_ns
+                };
+
+                if is_root_svg && add_xlink_ns {
+                    out.push_str(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+                }
+
+                // Compute style declarations and optional synthetic root width/height in a single
+                // borrow of `el.attrs()`.
+                decls.clear();
+                let mut synthetic_width: Option<f32> = None;
+                let mut synthetic_height: Option<f32> = None;
+                {
+                    let attrs = el.attrs().borrow();
+                    if let Some(ref style) = current_style {
+                        let mut attr_flags = 0u32;
+                        let mut inline_flags = 0u32;
+                        for attr in attrs.iter() {
+                            if attr.namespace() == &ns!() {
+                                let name = attr.local_name().as_ref();
+                                if name == "style" {
+                                    let attr_val = attr.value();
+                                    inline_flags = parse_inline_style_flags(&**attr_val);
+                                } else {
+                                    attr_flags |= svg_attr_flag(name);
+                                }
+                            }
+                        }
+                        let (w, h) = Self::collect_computed_svg_style_decls(
+                            el,
+                            style,
+                            is_root_svg,
+                            parent_style,
+                            has_text,
+                            attr_flags,
+                            inline_flags,
+                            decls,
+                        );
+                        synthetic_width = w;
+                        synthetic_height = h;
+                    }
+
+                    let mut wrote_style_attr = false;
+                    for attr in attrs.iter() {
+                        let prefix = attr.prefix().filter(|p| !p.is_empty());
+                        // Match `HtmlSerialize`: skip unprefixed `xmlns` on namespaced elements
+                        // because default `xmlns="..."` is emitted from `el.namespace()`.
+                        if prefix.is_none() &&
+                            attr.local_name() == &local_name!("xmlns") &&
+                            !el.namespace().is_empty()
+                        {
+                            continue;
+                        }
+
+                        out.push(' ');
+                        let attr_ns = attr.namespace();
+                        let local = attr.local_name();
+                        if *attr_ns == ns!(xmlns) {
+                            if let Some(p) = prefix {
+                                out.push_str(p);
+                                out.push(':');
+                                out.push_str(local);
+                            } else if *local == local_name!("xmlns") {
+                                out.push_str("xmlns");
+                            } else {
+                                out.push_str("xmlns:");
+                                out.push_str(local);
+                            }
+                        } else if *attr_ns == ns!(xlink) {
+                            if let Some(p) = prefix {
+                                out.push_str(p);
+                            } else {
+                                out.push_str("xlink");
+                            }
+                            out.push(':');
+                            out.push_str(local);
+                        } else if *attr_ns == ns!(xml) {
+                            out.push_str("xml:");
+                            out.push_str(local);
+                        } else {
+                            if let Some(p) = prefix {
+                                out.push_str(p);
+                                out.push(':');
+                            }
+                            out.push_str(local);
+                        }
+
+                        out.push_str("=\"");
+                        let attr_val = attr.value();
+                        let raw_val: &str = &**attr_val;
+                        if is_svg && *attr_ns == ns!() && *local == local_name!("style") {
+                            wrote_style_attr = true;
+                            let normalized = normalize_translate3d_2d(raw_val);
+                            let trimmed: &str = normalized.as_ref();
+                            if decls.is_empty() {
+                                write_xml_escaped_attr(out, trimmed);
+                            } else if trimmed.is_empty() {
+                                write_xml_escaped_attr(out, decls);
+                            } else {
+                                write_xml_escaped_attr(out, trimmed);
+                                if !trimmed.trim_end().ends_with(';') {
+                                    out.push(';');
+                                }
+                                write_xml_escaped_attr(out, decls);
+                            }
+                        } else if is_svg && *attr_ns == ns!() && *local == local_name!("transform")
+                        {
+                            let normalized = normalize_translate3d_2d(raw_val);
+                            write_xml_escaped_attr(out, normalized.as_ref());
+                        } else {
+                            write_xml_escaped_attr(out, raw_val);
+                        }
+                        out.push('"');
+                    }
+
+                    if !wrote_style_attr && !decls.is_empty() {
+                        out.push_str(" style=\"");
+                        write_xml_escaped_attr(out, decls);
+                        out.push('"');
+                    }
+                    if let Some(w) = synthetic_width {
+                        let _ = write!(out, " width=\"{w}\"");
+                    }
+                    if let Some(h) = synthetic_height {
+                        let _ = write!(out, " height=\"{h}\"");
+                    }
+                }
+
+                let has_children = node.get_first_child_unrooted(no_gc).is_some() ||
+                    (is_root_svg && !use_targets.is_empty());
+                if !has_children {
+                    out.push_str("/>");
+                    return;
+                }
+
+                out.push('>');
+                let next_parent = current_style.as_deref().or(parent_style);
+                for child in node.children_unrooted(no_gc) {
+                    Self::write_svg_node_xml(
+                        no_gc,
+                        &child,
+                        false,
+                        next_parent,
+                        has_text,
+                        next_default_ns,
+                        false,
+                        &[],
+                        &[],
+                        decls,
+                        out,
+                    );
+                }
+
+                if is_root_svg && !use_targets.is_empty() {
+                    for (target_node, &target_has_text) in
+                        use_targets.iter().zip(use_target_has_text.iter())
+                    {
+                        Self::write_svg_node_xml(
+                            no_gc,
+                            target_node,
+                            false,
+                            None,
+                            target_has_text,
+                            next_default_ns,
+                            false,
+                            &[],
+                            &[],
+                            decls,
+                            out,
+                        );
+                    }
+                }
+
+                out.push_str("</");
+                if let Some(ref prefix) = *el_prefix &&
+                    !prefix.is_empty()
+                {
+                    out.push_str(prefix);
+                    out.push(':');
+                }
+                out.push_str(el.local_name());
+                out.push('>');
+            },
+            NodeTypeId::CharacterData(CharacterDataTypeId::Text(_)) => {
+                let cdata = node.downcast::<CharacterData>().unwrap();
+                write_xml_escaped_text(out, &cdata.data());
+            },
+            NodeTypeId::CharacterData(CharacterDataTypeId::ProcessingInstruction) => {
+                let pi = node.downcast::<ProcessingInstruction>().unwrap();
+                let data = pi.upcast::<CharacterData>().data();
+                out.push_str("<?");
+                out.push_str(&pi.target().str());
+                out.push(' ');
+                out.push_str(&data);
+                out.push_str("?>");
+            },
+            _ => {},
         }
     }
 
-    fn apply_computed_style_to_cloned_element(
-        cx: &mut JSContext,
+    #[expect(clippy::too_many_arguments)]
+    fn collect_computed_svg_style_decls(
         orig_el: &Element,
-        cloned_el: &Element,
         style: &ComputedValues,
         is_root_svg: bool,
         parent_style: Option<&ComputedValues>,
         has_text: bool,
-    ) {
-        let mut decls = String::new();
-        let has_inline_style = orig_el.has_attribute(&local_name!("style"));
-        let inline_style_attr = has_inline_style
-            .then(|| cloned_el.get_string_attribute(&local_name!("style")));
-        let inline_flags = inline_style_attr
-            .as_ref()
-            .map_or(0, |s| parse_inline_style_flags(&s.str()));
+        attr_flags: u32,
+        inline_flags: u32,
+        decls: &mut String,
+    ) -> (Option<f32>, Option<f32>) {
         let current_color = style.slow_clone_color();
         let parent_color = parent_style.map(|p| p.slow_clone_color());
+        let same_color = parent_color.as_ref() == Some(&current_color);
         let inherited = style.get_inherited_svg();
         let parent_inherited = parent_style.map(|p| p.get_inherited_svg());
 
         // `color`
         let has_inline_color = (inline_flags & INLINE_COLOR) != 0;
+        let has_attr_color = (attr_flags & INLINE_COLOR) != 0;
         let is_symbol_without_explicit_color = orig_el.local_name() == &local_name!("symbol") &&
             !has_inline_color &&
-            !orig_el.has_attribute(&local_name!("color"));
+            !has_attr_color;
         let emit_color = !is_symbol_without_explicit_color &&
             match parent_color {
-                Some(ref p) => {
-                    *p != current_color ||
-                        has_inline_color ||
-                        orig_el.has_attribute(&local_name!("color"))
-                },
+                Some(_) => !same_color || has_inline_color || has_attr_color,
                 None => {
-                    current_color != AbsoluteColor::BLACK ||
-                        has_inline_color ||
-                        orig_el.has_attribute(&local_name!("color"))
+                    current_color != AbsoluteColor::BLACK || has_inline_color || has_attr_color
                 },
             };
         if emit_color {
-            let _ = write!(decls, "color:{};", format_svg_color(&current_color));
+            decls.push_str("color:");
+            write_svg_color(decls, &current_color);
+            decls.push(';');
         }
 
         // `fill`
         let has_inline_fill = (inline_flags & INLINE_FILL) != 0;
-        let fill_str = format_svg_paint(&inherited.fill, &current_color);
-        let parent_fill_str = parent_inherited
-            .zip(parent_color.as_ref())
-            .and_then(|(p_inh, p_col)| format_svg_paint(&p_inh.fill, p_col));
-        let emit_fill = match (&fill_str, &parent_fill_str) {
-            (Some(f), Some(pf)) => {
-                f != pf || has_inline_fill || orig_el.has_attribute(&local_name!("fill"))
-            },
-            (Some(f), None) => {
-                f != "#000000" || has_inline_fill || orig_el.has_attribute(&local_name!("fill"))
-            },
-            _ => false,
-        };
-        if emit_fill && let Some(ref f) = fill_str {
-            let _ = write!(decls, "fill:{f};");
+        let has_attr_fill = (attr_flags & INLINE_FILL) != 0;
+        let skip_unchanged_fill = !has_inline_fill &&
+            !has_attr_fill &&
+            same_color &&
+            parent_inherited.is_some_and(|p| p.fill == inherited.fill);
+        if !skip_unchanged_fill {
+            let fill_str = format_svg_paint(&inherited.fill, &current_color);
+            let parent_fill_str = parent_inherited
+                .zip(parent_color.as_ref())
+                .and_then(|(p_inh, p_col)| format_svg_paint(&p_inh.fill, p_col));
+            let emit_fill = match (&fill_str, &parent_fill_str) {
+                (Some(f), Some(pf)) => f != pf || has_inline_fill || has_attr_fill,
+                (Some(f), None) => f != "#000000" || has_inline_fill || has_attr_fill,
+                _ => false,
+            };
+            if emit_fill && let Some(ref f) = fill_str {
+                decls.push_str("fill:");
+                decls.push_str(f);
+                decls.push(';');
+            }
         }
 
         // `fill-opacity`
         let has_inline_fill_opacity = (inline_flags & INLINE_FILL_OPACITY) != 0;
+        let has_attr_fill_opacity = (attr_flags & INLINE_FILL_OPACITY) != 0;
         let emit_fill_opacity = match parent_inherited {
             Some(p) => {
                 p.fill_opacity != inherited.fill_opacity ||
                     has_inline_fill_opacity ||
-                    orig_el.has_attribute(&local_name!("fill-opacity"))
+                    has_attr_fill_opacity
             },
             None => {
                 inherited.fill_opacity != SVGOpacity::Opacity(1.0) ||
                     has_inline_fill_opacity ||
-                    orig_el.has_attribute(&local_name!("fill-opacity"))
+                    has_attr_fill_opacity
             },
         };
         if emit_fill_opacity {
-            let _ = write!(
-                decls,
-                "fill-opacity:{};",
-                format_svg_opacity(&inherited.fill_opacity)
-            );
+            decls.push_str("fill-opacity:");
+            write_svg_opacity(decls, &inherited.fill_opacity);
+            decls.push(';');
         }
 
         // `fill-rule`
         let has_inline_fill_rule = (inline_flags & INLINE_FILL_RULE) != 0;
+        let has_attr_fill_rule = (attr_flags & INLINE_FILL_RULE) != 0;
         let emit_fill_rule = match parent_inherited {
             Some(p) => {
-                p.fill_rule != inherited.fill_rule ||
-                    has_inline_fill_rule ||
-                    orig_el.has_attribute(&local_name!("fill-rule"))
+                p.fill_rule != inherited.fill_rule || has_inline_fill_rule || has_attr_fill_rule
             },
             None => {
                 inherited.fill_rule != Default::default() ||
                     has_inline_fill_rule ||
-                    orig_el.has_attribute(&local_name!("fill-rule"))
+                    has_attr_fill_rule
             },
         };
         if emit_fill_rule {
@@ -648,16 +1052,15 @@ impl SVGSVGElement {
 
         // `clip-rule`
         let has_inline_clip_rule = (inline_flags & INLINE_CLIP_RULE) != 0;
+        let has_attr_clip_rule = (attr_flags & INLINE_CLIP_RULE) != 0;
         let emit_clip_rule = match parent_inherited {
             Some(p) => {
-                p.clip_rule != inherited.clip_rule ||
-                    has_inline_clip_rule ||
-                    orig_el.has_attribute(&local_name!("clip-rule"))
+                p.clip_rule != inherited.clip_rule || has_inline_clip_rule || has_attr_clip_rule
             },
             None => {
                 inherited.clip_rule != Default::default() ||
                     has_inline_clip_rule ||
-                    orig_el.has_attribute(&local_name!("clip-rule"))
+                    has_attr_clip_rule
             },
         };
         if emit_clip_rule {
@@ -666,57 +1069,62 @@ impl SVGSVGElement {
 
         // `stroke`
         let has_inline_stroke = (inline_flags & INLINE_STROKE) != 0;
-        let stroke_str = format_svg_paint(&inherited.stroke, &current_color);
-        let parent_stroke_str = parent_inherited
-            .zip(parent_color.as_ref())
-            .and_then(|(p_inh, p_col)| format_svg_paint(&p_inh.stroke, p_col));
-        let emit_stroke = match (&stroke_str, &parent_stroke_str) {
-            (Some(s), Some(ps)) => {
-                s != ps || has_inline_stroke || orig_el.has_attribute(&local_name!("stroke"))
-            },
-            (Some(s), None) => {
-                s != "none" || has_inline_stroke || orig_el.has_attribute(&local_name!("stroke"))
-            },
-            _ => false,
-        };
-        if emit_stroke && let Some(ref s) = stroke_str {
-            let _ = write!(decls, "stroke:{s};");
+        let has_attr_stroke = (attr_flags & INLINE_STROKE) != 0;
+        let skip_unchanged_stroke = !has_inline_stroke &&
+            !has_attr_stroke &&
+            same_color &&
+            parent_inherited.is_some_and(|p| p.stroke == inherited.stroke);
+        if !skip_unchanged_stroke {
+            let stroke_str = format_svg_paint(&inherited.stroke, &current_color);
+            let parent_stroke_str = parent_inherited
+                .zip(parent_color.as_ref())
+                .and_then(|(p_inh, p_col)| format_svg_paint(&p_inh.stroke, p_col));
+            let emit_stroke = match (&stroke_str, &parent_stroke_str) {
+                (Some(s), Some(ps)) => s != ps || has_inline_stroke || has_attr_stroke,
+                (Some(s), None) => s != "none" || has_inline_stroke || has_attr_stroke,
+                _ => false,
+            };
+            if emit_stroke && let Some(ref s) = stroke_str {
+                decls.push_str("stroke:");
+                decls.push_str(s);
+                decls.push(';');
+            }
         }
 
         // `stroke-opacity`
         let has_inline_stroke_opacity = (inline_flags & INLINE_STROKE_OPACITY) != 0;
+        let has_attr_stroke_opacity = (attr_flags & INLINE_STROKE_OPACITY) != 0;
         let emit_stroke_opacity = match parent_inherited {
             Some(p) => {
                 p.stroke_opacity != inherited.stroke_opacity ||
                     has_inline_stroke_opacity ||
-                    orig_el.has_attribute(&local_name!("stroke-opacity"))
+                    has_attr_stroke_opacity
             },
             None => {
                 inherited.stroke_opacity != SVGOpacity::Opacity(1.0) ||
                     has_inline_stroke_opacity ||
-                    orig_el.has_attribute(&local_name!("stroke-opacity"))
+                    has_attr_stroke_opacity
             },
         };
         if emit_stroke_opacity {
-            let _ = write!(
-                decls,
-                "stroke-opacity:{};",
-                format_svg_opacity(&inherited.stroke_opacity)
-            );
+            decls.push_str("stroke-opacity:");
+            write_svg_opacity(decls, &inherited.stroke_opacity);
+            decls.push(';');
         }
 
         // `stroke-width`
         let has_inline_stroke_width = (inline_flags & INLINE_STROKE_WIDTH) != 0;
+        let has_attr_stroke_width = (attr_flags & INLINE_STROKE_WIDTH) != 0;
         let emit_stroke_width = match parent_inherited {
             Some(p) => {
                 p.stroke_width != inherited.stroke_width ||
                     has_inline_stroke_width ||
-                    orig_el.has_attribute(&local_name!("stroke-width"))
+                    has_attr_stroke_width
             },
             None => {
                 inherited.stroke_width != style::values::computed::SVGWidth::one() ||
                     has_inline_stroke_width ||
-                    orig_el.has_attribute(&local_name!("stroke-width"))
+                    has_attr_stroke_width
             },
         };
         if emit_stroke_width {
@@ -786,16 +1194,17 @@ impl SVGSVGElement {
 
         // `paint-order`
         let has_inline_paint_order = (inline_flags & INLINE_PAINT_ORDER) != 0;
+        let has_attr_paint_order = (attr_flags & INLINE_PAINT_ORDER) != 0;
         let emit_paint_order = match parent_inherited {
             Some(p) => {
                 p.paint_order != inherited.paint_order ||
                     has_inline_paint_order ||
-                    orig_el.has_attribute(&local_name!("paint-order"))
+                    has_attr_paint_order
             },
             None => {
                 inherited.paint_order != SVGPaintOrder::normal() ||
                     has_inline_paint_order ||
-                    orig_el.has_attribute(&local_name!("paint-order"))
+                    has_attr_paint_order
             },
         };
         if emit_paint_order {
@@ -816,7 +1225,7 @@ impl SVGSVGElement {
             // `font-family`
             let emit_font_family = is_root_svg ||
                 (inline_flags & INLINE_FONT_FAMILY) != 0 ||
-                orig_el.has_attribute(&local_name!("font-family")) ||
+                (attr_flags & INLINE_FONT_FAMILY) != 0 ||
                 parent_font.is_some_and(|pf| pf.font_family != font.font_family);
             if emit_font_family {
                 let font_family_css = font.font_family.to_css_string();
@@ -830,7 +1239,7 @@ impl SVGSVGElement {
             let parent_font_size_px = parent_font.map(|pf| pf.font_size.computed_size().px());
             let emit_font_size = is_root_svg ||
                 (inline_flags & INLINE_FONT_SIZE) != 0 ||
-                orig_el.has_attribute(&local_name!("font-size")) ||
+                (attr_flags & INLINE_FONT_SIZE) != 0 ||
                 parent_font_size_px.is_some_and(|ppx| (ppx - font_size_px).abs() > f32::EPSILON);
             if emit_font_size && font_size_px.is_finite() && font_size_px >= 0.0 {
                 let _ = write!(decls, "font-size:{font_size_px}px;");
@@ -838,16 +1247,17 @@ impl SVGSVGElement {
 
             // `font-weight`
             let has_inline_font_weight = (inline_flags & INLINE_FONT_WEIGHT) != 0;
+            let has_attr_font_weight = (attr_flags & INLINE_FONT_WEIGHT) != 0;
             let emit_font_weight = match parent_font {
                 Some(pf) => {
                     pf.font_weight != font.font_weight ||
                         has_inline_font_weight ||
-                        orig_el.has_attribute(&local_name!("font-weight"))
+                        has_attr_font_weight
                 },
                 None => {
                     (is_root_svg && font.font_weight != FontWeight::NORMAL) ||
                         has_inline_font_weight ||
-                        orig_el.has_attribute(&local_name!("font-weight"))
+                        has_attr_font_weight
                 },
             };
             if emit_font_weight {
@@ -856,17 +1266,18 @@ impl SVGSVGElement {
 
             // `font-style`
             let has_inline_font_style = (inline_flags & INLINE_FONT_STYLE) != 0;
+            let has_attr_font_style = (attr_flags & INLINE_FONT_STYLE) != 0;
             let font_style_str = format_svg_font_style(font.font_style);
             let emit_font_style = match parent_font {
                 Some(pf) => {
                     format_svg_font_style(pf.font_style) != font_style_str ||
                         has_inline_font_style ||
-                        orig_el.has_attribute(&local_name!("font-style"))
+                        has_attr_font_style
                 },
                 None => {
                     (is_root_svg && font.font_style != FontStyle::NORMAL) ||
                         has_inline_font_style ||
-                        orig_el.has_attribute(&local_name!("font-style"))
+                        has_attr_font_style
                 },
             };
             if emit_font_style {
@@ -875,17 +1286,18 @@ impl SVGSVGElement {
 
             // `font-stretch` (Stylo `font_width` mapped to usvg keywords)
             let has_inline_font_stretch = (inline_flags & INLINE_FONT_STRETCH) != 0;
+            let has_attr_font_stretch = (attr_flags & INLINE_FONT_STRETCH) != 0;
             let font_stretch_str = format_svg_font_stretch(font.font_width);
             let emit_font_stretch = match parent_font {
                 Some(pf) => {
                     format_svg_font_stretch(pf.font_width) != font_stretch_str ||
                         has_inline_font_stretch ||
-                        orig_el.has_attribute(&local_name!("font-stretch"))
+                        has_attr_font_stretch
                 },
                 None => {
                     (is_root_svg && font_stretch_str != "normal") ||
                         has_inline_font_stretch ||
-                        orig_el.has_attribute(&local_name!("font-stretch"))
+                        has_attr_font_stretch
                 },
             };
             if emit_font_stretch {
@@ -894,6 +1306,7 @@ impl SVGSVGElement {
 
             // `dominant-baseline`
             let has_inline_dominant_baseline = (inline_flags & INLINE_DOMINANT_BASELINE) != 0;
+            let has_attr_dominant_baseline = (attr_flags & INLINE_DOMINANT_BASELINE) != 0;
             let dominant_baseline = style.get_inherited_box().dominant_baseline;
             let parent_dominant_baseline =
                 parent_style.map(|p| p.get_inherited_box().dominant_baseline);
@@ -901,12 +1314,12 @@ impl SVGSVGElement {
                 Some(pb) => {
                     pb != dominant_baseline ||
                         has_inline_dominant_baseline ||
-                        orig_el.has_attribute(&local_name!("dominant-baseline"))
+                        has_attr_dominant_baseline
                 },
                 None => {
                     dominant_baseline != DominantBaseline::Auto ||
                         has_inline_dominant_baseline ||
-                        orig_el.has_attribute(&local_name!("dominant-baseline"))
+                        has_attr_dominant_baseline
                 },
             };
             if emit_dominant_baseline {
@@ -919,16 +1332,17 @@ impl SVGSVGElement {
 
             // `text-anchor`
             let has_inline_text_anchor = (inline_flags & INLINE_TEXT_ANCHOR) != 0;
+            let has_attr_text_anchor = (attr_flags & INLINE_TEXT_ANCHOR) != 0;
             let emit_text_anchor = match parent_inherited {
                 Some(p) => {
                     p.text_anchor != inherited.text_anchor ||
                         has_inline_text_anchor ||
-                        orig_el.has_attribute(&local_name!("text-anchor"))
+                        has_attr_text_anchor
                 },
                 None => {
                     inherited.text_anchor != TextAnchor::Start ||
                         has_inline_text_anchor ||
-                        orig_el.has_attribute(&local_name!("text-anchor"))
+                        has_attr_text_anchor
                 },
             };
             if emit_text_anchor {
@@ -940,6 +1354,7 @@ impl SVGSVGElement {
             let parent_inherited_text = parent_style.map(|p| p.get_inherited_text());
 
             let has_inline_letter_spacing = (inline_flags & INLINE_LETTER_SPACING) != 0;
+            let has_attr_letter_spacing = (attr_flags & INLINE_LETTER_SPACING) != 0;
             let letter_spacing_px = inherited_text
                 .letter_spacing
                 .0
@@ -955,12 +1370,12 @@ impl SVGSVGElement {
                 Some(p) => {
                     (p - letter_spacing_px).abs() > f32::EPSILON ||
                         has_inline_letter_spacing ||
-                        orig_el.has_attribute(&local_name!("letter-spacing"))
+                        has_attr_letter_spacing
                 },
                 None => {
                     (is_root_svg && letter_spacing_px.abs() > f32::EPSILON) ||
                         has_inline_letter_spacing ||
-                        orig_el.has_attribute(&local_name!("letter-spacing"))
+                        has_attr_letter_spacing
                 },
             };
             if emit_letter_spacing && letter_spacing_px.is_finite() {
@@ -968,6 +1383,7 @@ impl SVGSVGElement {
             }
 
             let has_inline_word_spacing = (inline_flags & INLINE_WORD_SPACING) != 0;
+            let has_attr_word_spacing = (attr_flags & INLINE_WORD_SPACING) != 0;
             let word_spacing_px = inherited_text
                 .word_spacing
                 .resolve(font.font_size.computed_size())
@@ -979,12 +1395,12 @@ impl SVGSVGElement {
                 Some(p) => {
                     (p - word_spacing_px).abs() > f32::EPSILON ||
                         has_inline_word_spacing ||
-                        orig_el.has_attribute(&local_name!("word-spacing"))
+                        has_attr_word_spacing
                 },
                 None => {
                     (is_root_svg && word_spacing_px.abs() > f32::EPSILON) ||
                         has_inline_word_spacing ||
-                        orig_el.has_attribute(&local_name!("word-spacing"))
+                        has_attr_word_spacing
                 },
             };
             if emit_word_spacing && word_spacing_px.is_finite() {
@@ -992,60 +1408,48 @@ impl SVGSVGElement {
             }
         }
 
+        let mut synthetic_width = None;
+        let mut synthetic_height = None;
+
         if is_root_svg {
             // If the root `<svg>` has no `viewBox` and gets its size from CSS `width`/`height`
             // (e.g. `<svg class="icon"><use href="#id"/></svg>`), propagate definite computed
-            // pixel dimensions onto the cloned root so `usvg` resolves percentage `<use>`/`<symbol>`
+            // pixel dimensions onto the serialized root so `usvg` resolves percentage `<use>`/`<symbol>`
             // viewports against the CSS box instead of its 100x100 default size.
-            let has_viewbox = orig_el
-                .attrs()
-                .borrow()
-                .iter()
-                .any(|attr| attr.namespace() == &ns!() && attr.local_name() == &local_name!("viewBox"));
-            if !has_viewbox {
+            if (attr_flags & ATTR_VIEWBOX) == 0 {
                 let position = style.get_position();
-                if !orig_el.has_attribute(&local_name!("width")) &&
+                if (attr_flags & ATTR_WIDTH) == 0 &&
                     let GenericSize::LengthPercentage(ref lp) = position.width &&
                     let UnpackedLengthPercentage::Length(len) = lp.0.unpack() &&
                     len.px().is_finite() &&
                     len.px() > 0.0
                 {
-                    cloned_el.set_attribute(
-                        cx,
-                        &local_name!("width"),
-                        AttrValue::String(format!("{}", len.px())),
-                    );
+                    synthetic_width = Some(len.px());
                 }
-                if !orig_el.has_attribute(&local_name!("height")) &&
+                if (attr_flags & ATTR_HEIGHT) == 0 &&
                     let GenericSize::LengthPercentage(ref lp) = position.height &&
                     let UnpackedLengthPercentage::Length(len) = lp.0.unpack() &&
                     len.px().is_finite() &&
                     len.px() > 0.0
                 {
-                    cloned_el.set_attribute(
-                        cx,
-                        &local_name!("height"),
-                        AttrValue::String(format!("{}", len.px())),
-                    );
+                    synthetic_height = Some(len.px());
                 }
             }
             // Servo's outer display list already applies CSS `opacity` on the root `<svg>`
             // fragment; avoid double-applying an inline `opacity` inside `usvg`.
-            if (inline_flags & INLINE_OPACITY) != 0 || orig_el.has_attribute(&local_name!("opacity")) {
+            if (inline_flags & INLINE_OPACITY) != 0 || (attr_flags & INLINE_OPACITY) != 0 {
                 decls.push_str("opacity:1;");
             }
         } else {
             if style.get_box().display.is_none() {
                 decls.push_str("display:none;");
-            } else if (inline_flags & INLINE_DISPLAY) != 0 ||
-                orig_el.has_attribute(&local_name!("display"))
-            {
+            } else if (inline_flags & INLINE_DISPLAY) != 0 || (attr_flags & INLINE_DISPLAY) != 0 {
                 decls.push_str("display:inline;");
             }
             let opacity = style.get_effects().opacity;
             if (opacity - 1.0).abs() > f32::EPSILON ||
                 (inline_flags & INLINE_OPACITY) != 0 ||
-                orig_el.has_attribute(&local_name!("opacity"))
+                (attr_flags & INLINE_OPACITY) != 0
             {
                 let _ = write!(decls, "opacity:{opacity};");
             }
@@ -1056,136 +1460,13 @@ impl SVGSVGElement {
             }
             if orig_el.local_name() == &local_name!("stop") {
                 let svg = style.get_svg();
-                let stop_color = format_svg_color(&svg.stop_color.resolve_to_absolute(&current_color));
-                let _ = write!(
-                    decls,
-                    "stop-color:{stop_color};stop-opacity:{};",
-                    svg.stop_opacity
-                );
+                decls.push_str("stop-color:");
+                write_svg_color(decls, &svg.stop_color.resolve_to_absolute(&current_color));
+                let _ = write!(decls, ";stop-opacity:{};", svg.stop_opacity);
             }
         }
 
-        if let Some(existing) = inline_style_attr {
-            let existing_view = existing.str();
-            let normalized_existing = normalize_translate3d_2d(&existing_view);
-            if !decls.is_empty() {
-                let trimmed: &str = normalized_existing.as_ref();
-                let merged = if trimmed.is_empty() {
-                    decls
-                } else if trimmed.trim_end().ends_with(';') {
-                    format!("{trimmed}{decls}")
-                } else {
-                    format!("{trimmed};{decls}")
-                };
-                cloned_el.set_attribute(cx, &local_name!("style"), AttrValue::String(merged));
-            } else if let Cow::Owned(normalized) = normalized_existing {
-                cloned_el.set_attribute(cx, &local_name!("style"), AttrValue::String(normalized));
-            }
-        } else if !decls.is_empty() {
-            cloned_el.set_attribute(cx, &local_name!("style"), AttrValue::String(decls));
-        }
-    }
-
-    fn ensure_xlink_namespace_if_needed(cx: &mut JSContext, root_node: &Node) {
-        let Some(root_el) = root_node.downcast::<Element>() else {
-            return;
-        };
-        let has_xlink_ns = root_el.attrs().borrow().iter().any(|attr| {
-            attr.namespace() == &ns!(xmlns) && attr.local_name() == &local_name!("xlink")
-        });
-        if has_xlink_ns {
-            return;
-        }
-        let uses_xlink = root_node.traverse_preorder(ShadowIncluding::No).any(|node| {
-            node.downcast::<Element>().is_some_and(|el| {
-                el.attrs()
-                    .borrow()
-                    .iter()
-                    .any(|attr| attr.namespace() == &ns!(xlink))
-            })
-        });
-        if uses_xlink {
-            root_el.set_attribute_with_namespace(
-                cx,
-                local_name!("xlink"),
-                AttrValue::String("http://www.w3.org/1999/xlink".to_string()),
-                LocalName::from("xmlns:xlink"),
-                ns!(xmlns),
-                Some(Prefix::from("xmlns")),
-            );
-        }
-    }
-
-    fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
-        for node in root_node.traverse_preorder(ShadowIncluding::No) {
-            if let Some(element) = node.downcast::<Element>() &&
-                element.local_name() == &local_name!("use")
-            {
-                self.process_single_use_element(cx, element, root_node)
-            }
-        }
-    }
-
-    fn process_single_use_element(
-        &self,
-        cx: &mut JSContext,
-        use_element: &Element,
-        root_node: &Node,
-    ) {
-        let href = {
-            let direct = use_element.get_string_attribute(&local_name!("href"));
-            if !direct.is_empty() {
-                direct
-            } else {
-                use_element
-                    .get_attribute_string_value_with_namespace(&ns!(xlink), &local_name!("href"))
-                    .map(DOMString::from)
-                    .unwrap_or_default()
-            }
-        };
-        let Some(id_string) = href.str().strip_prefix("#").map(DOMString::from) else {
-            return;
-        };
-
-        let document = self.upcast::<Node>().owner_doc();
-        let Some(referenced_element) = document.GetElementById(cx, id_string) else {
-            return;
-        };
-        let referenced_node = referenced_element.upcast::<Node>();
-
-        // Don't use this node if it doesn't have an `<svg>` ancestor.
-        if !referenced_node
-            .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
-            .any(|ancestor| ancestor.is::<SVGSVGElement>())
-        {
-            return;
-        };
-
-        // Don't use this node if it already exists within the same `<svg>` element.
-        if referenced_node
-            .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
-            .any(|ancestor| *ancestor == self.upcast())
-        {
-            return;
-        };
-
-        let cloned_node = Node::clone(
-            cx,
-            referenced_node,
-            None,
-            CloneChildrenFlag::CloneChildren,
-            None,
-        );
-        let has_text = Self::subtree_contains_text_element(referenced_node);
-        Self::apply_computed_styles_recursive(
-            cx,
-            referenced_node,
-            &cloned_node,
-            false,
-            None,
-            has_text,
-        );
-        let _ = root_node.AppendChild(cx, &cloned_node);
+        (synthetic_width, synthetic_height)
     }
 
     fn evict_cached_image_entries(&self) {
@@ -1205,9 +1486,11 @@ impl SVGSVGElement {
     }
 
     fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
-        self.evict_cached_image_entries();
-        *self.cached_serialized_data_url.borrow_mut() = None;
-        *self.last_serialized_xml.borrow_mut() = None;
+        if self.cached_serialized_data_url.borrow().is_some() {
+            self.evict_cached_image_entries();
+            *self.cached_serialized_data_url.borrow_mut() = None;
+            *self.last_serialized_xml.borrow_mut() = None;
+        }
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
 

@@ -45,7 +45,7 @@ pub(crate) struct ImageInputType {
 pub(crate) struct ImageInputActivation;
 
 impl SpecificInputType for ImageInputType {
-    fn text_input_widget(&self) -> Option<&DomRefCell<TextInputWidget>> {
+    fn text_input_widget(&self) -> Option<&TextInputWidget> {
         None
     }
 

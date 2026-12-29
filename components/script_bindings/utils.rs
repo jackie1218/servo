@@ -4,6 +4,7 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
+use std::cell::RefCell;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_void};
 use std::ptr::{self, NonNull};
@@ -19,21 +20,24 @@ use js::jsapi::{
     HandleObject as RawHandleObject, Heap, JS_DeprecatedStringHasLatin1Chars,
     JS_GetLatin1StringCharsAndLength, JS_IsGlobalObject, JS_MayResolveStandardClass,
     JS_NewEnumerateStandardClasses, JS_ResolveStandardClass, JSAtom, JSAtomState, JSJitInfo,
-    JSObject, JSString, JSTracer, MutableHandleIdVector as RawMutableHandleIdVector,
-    MutableHandleValue as RawMutableHandleValue, PropertyKey, StringIsArrayIndex, jsid,
+    JSObject, JSPropertySpec_Name, JSRuntime, JSString, JSTracer,
+    MutableHandleIdVector as RawMutableHandleIdVector, MutableHandleValue as RawMutableHandleValue,
+    PropertyKey, StringIsArrayIndex, jsid,
 };
-use js::jsid::StringId;
+use js::jsid::{StringId, VoidId};
 use js::jsval::{JSVal, UndefinedValue};
 use js::rust::wrappers2::{
     AppendToIdVector, CallJitGetterOp, CallJitMethodOp, CallJitSetterOp, CallOriginalPromiseReject,
     JS_AtomizeStringN, JS_ClearPendingException, JS_ForwardGetPropertyTo, JS_FreezeObject,
-    JS_GetPendingException, JS_HasOwnProperty, JS_HasPropertyById, JS_SetProperty,
+    JS_GetPendingException, JS_GetRuntime, JS_HasOwnProperty, JS_HasPropertyById, JS_SetProperty,
+    PropertySpecNameToPermanentId,
 };
 use js::rust::{
     HandleId, HandleObject, HandleValue, MutableHandleValue, Runtime, get_object_class,
 };
 use js::{JS_CALLEE, rooted};
 use malloc_size_of::MallocSizeOfOps;
+use rustc_hash::FxHashMap;
 
 use crate::DomTypes;
 use crate::codegen::Globals::Globals;
@@ -43,7 +47,7 @@ use crate::conversions::{PrototypeCheck, private_from_proto_check};
 use crate::error::throw_invalid_this;
 use crate::interfaces::DomHelpers;
 use crate::js::{
-    JS_DefineProperty, JS_GetProperty, JS_GetPrototype, JS_IsExceptionPending,
+    JS_DefineProperty, JS_GetPropertyById, JS_GetPrototype, JS_IsExceptionPending,
     JS_SetPendingException, PropertyFlags,
 };
 use crate::proxyhandler::{
@@ -289,6 +293,78 @@ pub(crate) fn find_enum_value<'a, T>(
     unsafe { find_enum_value_in_jsstr(cx, jsstr_ptr, pairs) }
 }
 
+struct DictionaryPropertyKeyCache {
+    runtime: *mut JSRuntime,
+    cx: *mut RawJSContext,
+    keys: FxHashMap<usize, jsid>,
+}
+
+thread_local! {
+    static DICTIONARY_PROPERTY_KEY_CACHE: RefCell<DictionaryPropertyKeyCache> = RefCell::new(
+        DictionaryPropertyKeyCache {
+            runtime: ptr::null_mut(),
+            cx: ptr::null_mut(),
+            keys: FxHashMap::default(),
+        },
+    );
+}
+
+/// Clear the thread-local cache of pinned dictionary `PropertyKey`s.
+/// Must be called when a JS runtime is destroyed so stale `jsid`s cannot outlive
+/// their `JSRuntime` (including if a new `JSRuntime` reuses the same heap address).
+pub fn clear_dictionary_property_key_cache() {
+    let _ = DICTIONARY_PROPERTY_KEY_CACHE.try_with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.runtime = ptr::null_mut();
+        cache.cx = ptr::null_mut();
+        cache.keys.clear();
+    });
+}
+
+#[inline]
+fn get_or_intern_dictionary_property_key(
+    cx: &JSContext,
+    property: &'static CStr,
+) -> Result<jsid, ()> {
+    let runtime = unsafe { JS_GetRuntime(cx) };
+    let raw_cx = unsafe { cx.raw_cx_no_gc() };
+    let key = property.as_ptr() as usize;
+
+    let cached = DICTIONARY_PROPERTY_KEY_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        if cache.runtime == runtime && cache.cx == raw_cx {
+            cache.keys.get(&key).copied()
+        } else {
+            None
+        }
+    });
+    if let Some(id) = cached {
+        return Ok(id);
+    }
+
+    // Cold path: atomize and pin the property name as a permanent `jsid` for this `JSRuntime`.
+    // No `RefCell` borrow is held across this call in case SpiderMonkey triggers GC.
+    let mut id = VoidId();
+    let name = JSPropertySpec_Name {
+        string_: property.as_ptr(),
+    };
+    if !unsafe { PropertySpecNameToPermanentId(cx, name, &mut id) } {
+        return Err(());
+    }
+
+    DICTIONARY_PROPERTY_KEY_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.runtime != runtime || cache.cx != raw_cx {
+            cache.runtime = runtime;
+            cache.cx = raw_cx;
+            cache.keys.clear();
+        }
+        cache.keys.insert(key, id);
+    });
+
+    Ok(id)
+}
+
 /// Get the property with name `property` from `object`.
 /// Returns `Err(())` on JSAPI failure (there is a pending exception), and
 /// `Ok(false)` if `object` is null or the property value is `undefined`.
@@ -296,14 +372,19 @@ pub(crate) fn find_enum_value<'a, T>(
 pub(crate) fn get_dictionary_property(
     cx: &mut JSContext,
     object: HandleObject,
-    property: &CStr,
+    property: &'static CStr,
     mut rval: MutableHandleValue,
 ) -> Result<bool, ()> {
     if object.get().is_null() {
         return Ok(false);
     }
 
-    if !JS_GetProperty(cx, object, property, rval.reborrow()) {
+    let id = get_or_intern_dictionary_property_key(cx, property)?;
+    // SAFETY: `id` was produced by `PropertySpecNameToPermanentId` for the current `JSRuntime`,
+    // so any string atom it references is permanently pinned (never collected or relocated by GC
+    // and valid across all zones in the runtime), and `id` outlives `handle_id`.
+    let handle_id = unsafe { HandleId::from_marked_location(&id) };
+    if !JS_GetPropertyById(cx, object, handle_id, rval.reborrow()) {
         return Err(());
     }
 

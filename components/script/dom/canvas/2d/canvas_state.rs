@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use app_units::Au;
 use cssparser::Parser;
-use cssparser::color::clamp_unit_f32;
+use cssparser::color::{clamp_floor_256_f32, clamp_unit_f32, parse_hash_color};
 use euclid::default::{Point2D, Rect, Size2D, Transform2D};
 use euclid::{Vector2D, vec2};
 use fonts::{FontContext, FontGroup, FontIdentifier, FontRef, ShapingFlags, ShapingOptions};
@@ -198,6 +198,135 @@ impl CanvasContextState {
     }
 }
 
+const COLOR_CACHE_LEN: usize = 4;
+const MAX_CACHED_COLOR_STR_LEN: usize = 128;
+
+/// Small inline 4-entry LRU cache of context-independent parsed CSS colors.
+#[derive(Default)]
+struct ColorCache {
+    entries: [Option<(String, AbsoluteColor)>; COLOR_CACHE_LEN],
+}
+
+impl malloc_size_of::MallocSizeOf for ColorCache {
+    fn size_of(&self, ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
+        self.entries.as_slice().size_of(ops)
+    }
+}
+
+impl ColorCache {
+    fn get(&mut self, key: &str) -> Option<AbsoluteColor> {
+        for i in 0..COLOR_CACHE_LEN {
+            if let Some((ref cached_key, color)) = self.entries[i] &&
+                cached_key == key
+            {
+                if i > 0 {
+                    self.entries[..=i].rotate_right(1);
+                }
+                return Some(color);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: &str, color: AbsoluteColor) {
+        if key.len() > MAX_CACHED_COLOR_STR_LEN {
+            return;
+        }
+        self.entries.rotate_right(1);
+        match &mut self.entries[0] {
+            Some((existing_key, existing_color)) => {
+                existing_key.clear();
+                existing_key.push_str(key);
+                *existing_color = color;
+            },
+            slot @ None => {
+                *slot = Some((key.to_owned(), color));
+            },
+        }
+    }
+}
+
+const FONT_CACHE_LEN: usize = 4;
+const MAX_CACHED_FONT_STR_LEN: usize = 256;
+
+#[derive(MallocSizeOf)]
+struct FontCacheEntry {
+    font_str: String,
+    is_offscreen: bool,
+    is_connected: bool,
+    #[conditional_malloc_size_of]
+    parent_font: Option<ServoArc<Font>>,
+    #[conditional_malloc_size_of]
+    resolved: ServoArc<Font>,
+}
+
+/// Small inline 4-entry LRU cache of resolved absolute CSS `font` shorthand strings.
+#[derive(Default)]
+struct FontCache {
+    entries: [Option<FontCacheEntry>; FONT_CACHE_LEN],
+}
+
+impl malloc_size_of::MallocSizeOf for FontCache {
+    fn size_of(&self, ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
+        self.entries.as_slice().size_of(ops)
+    }
+}
+
+impl FontCache {
+    fn get(
+        &mut self,
+        font_str: &str,
+        is_offscreen: bool,
+        is_connected: bool,
+        parent_font: Option<&ServoArc<Font>>,
+    ) -> Option<ServoArc<Font>> {
+        for i in 0..FONT_CACHE_LEN {
+            let matched = match &self.entries[i] {
+                Some(entry)
+                    if entry.font_str == font_str &&
+                        entry.is_offscreen == is_offscreen &&
+                        entry.is_connected == is_connected =>
+                {
+                    match (&entry.parent_font, parent_font) {
+                        (Some(a), Some(b)) => ServoArc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+                },
+                _ => false,
+            };
+            if matched {
+                if i > 0 {
+                    self.entries[..=i].rotate_right(1);
+                }
+                return Some(self.entries[0].as_ref().unwrap().resolved.clone());
+            }
+        }
+        None
+    }
+
+    fn insert(
+        &mut self,
+        font_str: &str,
+        is_offscreen: bool,
+        is_connected: bool,
+        parent_font: Option<ServoArc<Font>>,
+        resolved: ServoArc<Font>,
+    ) {
+        if font_str.len() > MAX_CACHED_FONT_STR_LEN {
+            return;
+        }
+        self.entries.rotate_right(1);
+        self.entries[0] = Some(FontCacheEntry {
+            font_str: font_str.to_owned(),
+            is_offscreen,
+            is_connected,
+            parent_font,
+            resolved,
+        });
+    }
+}
+
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[derive(JSTraceable, MallocSizeOf)]
 pub(super) struct CanvasState {
@@ -226,6 +355,12 @@ pub(super) struct CanvasState {
     /// Buffered sender for batching canvas commands.
     #[no_trace]
     pub(super) buffered_sender: GenericBufferedSender<CanvasMsg, CanvasCommand>,
+    /// Small inline LRU cache for context-independent parsed CSS colors.
+    #[no_trace]
+    color_cache: DomRefCell<ColorCache>,
+    /// Small inline LRU cache for resolved absolute CSS `font` shorthands.
+    #[no_trace]
+    font_cache: DomRefCell<FontCache>,
 }
 
 /// Part of step 5 of <https://html.spec.whatwg.org/multipage/#dom-context-2d-roundrect>
@@ -314,6 +449,8 @@ impl CanvasState {
                 Box::new(move |cmds| (canvas_id, CanvasCommand::ProcessBatchMessages(cmds))),
                 servo_config::pref!(dom_canvas_msg_buffer_size) as usize,
             ),
+            color_cache: DomRefCell::new(ColorCache::default()),
+            font_cache: DomRefCell::new(FontCache::default()),
         })
     }
 
@@ -398,7 +535,7 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#reset-the-rendering-context-to-its-default-state>
     fn reset_to_initial_state(&self) {
         // Step 2. Empty the list of subpaths in context's current default path.
-        *self.current_default_path.borrow_mut() = Path::new();
+        self.current_default_path.borrow_mut().clear();
 
         // Step 3. Clear the context's drawing state stack.
         self.saved_states.borrow_mut().clear();
@@ -1282,6 +1419,38 @@ impl CanvasState {
         DOMString::from(result)
     }
 
+    fn parse_color_cached(
+        &self,
+        cx: &mut JSContext,
+        canvas: Option<&HTMLCanvasElement>,
+        string: &DOMString,
+    ) -> Result<AbsoluteColor, ()> {
+        {
+            let encoded = string.encoded_bytes(cx.no_gc());
+            let bytes = encoded.bytes();
+            if bytes.is_ascii() &&
+                let Ok(s) = std::str::from_utf8(bytes)
+            {
+                if let Some(color) = self.color_cache.borrow_mut().get(s) {
+                    return Ok(color);
+                }
+                if let Some(color) = fast_parse_ascii_color(s) {
+                    self.color_cache.borrow_mut().insert(s, color);
+                    return Ok(color);
+                }
+            }
+        }
+        let s = string.str();
+        if let Some(color) = self.color_cache.borrow_mut().get(&s) {
+            return Ok(color);
+        }
+        let (color, is_cacheable) = parse_color_with_cssparser(cx, canvas, &s)?;
+        if is_cacheable {
+            self.color_cache.borrow_mut().insert(&s, color);
+        }
+        Ok(color)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-shadowcolor>
     pub(super) fn set_shadow_color(
         &self,
@@ -1289,7 +1458,7 @@ impl CanvasState {
         canvas: Option<&HTMLCanvasElement>,
         value: DOMString,
     ) {
-        if let Ok(rgba) = parse_color(cx, canvas, &value) {
+        if let Ok(rgba) = self.parse_color_cached(cx, canvas, &value) {
             self.state.borrow_mut().shadow_color = rgba;
         }
     }
@@ -1320,7 +1489,7 @@ impl CanvasState {
     ) {
         match value {
             StringOrCanvasGradientOrCanvasPattern::String(string) => {
-                if let Ok(rgba) = parse_color(cx, canvas, &string) {
+                if let Ok(rgba) = self.parse_color_cached(cx, canvas, &string) {
                     self.state.borrow_mut().stroke_style = CanvasFillOrStrokeStyle::Color(rgba);
                 }
             },
@@ -1364,7 +1533,7 @@ impl CanvasState {
     ) {
         match value {
             StringOrCanvasGradientOrCanvasPattern::String(string) => {
-                if let Ok(rgba) = parse_color(cx, canvas, &string) {
+                if let Ok(rgba) = self.parse_color_cached(cx, canvas, &string) {
                     self.state.borrow_mut().fill_style = CanvasFillOrStrokeStyle::Color(rgba);
                 }
             },
@@ -1771,19 +1940,97 @@ impl CanvasState {
         canvas: Option<&HTMLCanvasElement>,
         value: DOMString,
     ) {
+        let is_offscreen = canvas.is_none();
+        let (is_connected, doc_clean, parent_font) = match canvas {
+            Some(canvas) => {
+                let node = canvas.upcast::<Node>();
+                let is_connected = node.is_connected();
+                if is_connected {
+                    let doc_clean = canvas
+                        .owner_document()
+                        .restyle_reason(cx.no_gc())
+                        .is_empty();
+                    let parent_font = if doc_clean {
+                        canvas
+                            .upcast::<Element>()
+                            .style_without_reflow()
+                            .map(|s| s.clone_font())
+                    } else {
+                        None
+                    };
+                    (true, doc_clean, parent_font)
+                } else {
+                    (false, true, None)
+                }
+            },
+            None => (false, true, None),
+        };
+
+        if doc_clean && (!is_connected || parent_font.is_some()) {
+            let encoded = value.encoded_bytes(cx.no_gc());
+            let bytes = encoded.bytes();
+            if bytes.is_ascii() &&
+                let Ok(value_str) = std::str::from_utf8(bytes) &&
+                let Some(cached_font) = self.font_cache.borrow_mut().get(
+                    value_str,
+                    is_offscreen,
+                    is_connected,
+                    parent_font.as_ref(),
+                )
+            {
+                self.state.borrow_mut().font_style = Some(cached_font);
+                return;
+            }
+        }
+
+        let value_view = value.str();
+        let value_str: &str = &value_view;
+        if doc_clean &&
+            (!is_connected || parent_font.is_some()) &&
+            !value_str.is_ascii() &&
+            let Some(cached_font) = self.font_cache.borrow_mut().get(
+                value_str,
+                is_offscreen,
+                is_connected,
+                parent_font.as_ref(),
+            )
+        {
+            self.state.borrow_mut().font_style = Some(cached_font);
+            return;
+        }
+
         let resolved_font_style = match canvas {
             Some(canvas) => {
                 let node = canvas.upcast::<Node>();
                 let window = canvas.owner_window();
 
-                window.resolved_font_style_query(cx, node, String::from(value))
+                window.resolved_font_style_query(cx, node, value_str.to_owned())
             },
-            None => resolve_offscreen_font(global_scope.api_base_url(), &value.str()),
+            None => resolve_offscreen_font(global_scope.api_base_url(), value_str),
         };
 
         let Some(font_style) = resolved_font_style else {
             return;
         };
+
+        if is_absolute_cacheable_font(value_str) {
+            let post_parent_font = match canvas {
+                Some(canvas) if is_connected => canvas
+                    .upcast::<Element>()
+                    .style_without_reflow()
+                    .map(|s| s.clone_font()),
+                _ => None,
+            };
+            if !is_connected || post_parent_font.is_some() {
+                self.font_cache.borrow_mut().insert(
+                    value_str,
+                    is_offscreen,
+                    is_connected,
+                    post_parent_font,
+                    font_style.clone(),
+                );
+            }
+        }
 
         self.state.borrow_mut().font_style = Some(font_style);
     }
@@ -2199,7 +2446,7 @@ impl CanvasState {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-beginpath>
     pub(super) fn begin_path(&self) {
-        *self.current_default_path.borrow_mut() = Path::new();
+        self.current_default_path.borrow_mut().clear();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fill>
@@ -2779,14 +3026,326 @@ impl UnshapedTextRun<'_> {
     }
 }
 
-/// <https://drafts.csswg.org/css-color/#parse-a-css-color-value>
-pub(super) fn parse_color(
+#[inline]
+fn is_css_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
+}
+
+#[inline]
+fn trim_css_whitespace(bytes: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && is_css_whitespace(bytes[start]) {
+        start += 1;
+    }
+    while end > start && is_css_whitespace(bytes[end - 1]) {
+        end -= 1;
+    }
+    &bytes[start..end]
+}
+
+#[inline]
+fn skip_css_whitespace(bytes: &[u8], i: &mut usize) -> usize {
+    let start = *i;
+    while *i < bytes.len() && is_css_whitespace(bytes[*i]) {
+        *i += 1;
+    }
+    *i - start
+}
+
+#[inline]
+fn parse_css_number(bytes: &[u8], i: &mut usize) -> Option<f32> {
+    let len = bytes.len();
+    let start = *i;
+    if start >= len {
+        return None;
+    }
+
+    let mut has_sign = false;
+    if bytes[*i] == b'+' || bytes[*i] == b'-' {
+        has_sign = true;
+        *i += 1;
+        if *i >= len {
+            return None;
+        }
+    }
+
+    let int_start = *i;
+    let mut int_val: u32 = 0;
+    while *i < len && bytes[*i].is_ascii_digit() {
+        if *i - int_start < 9 {
+            int_val = int_val * 10 + (bytes[*i] - b'0') as u32;
+        }
+        *i += 1;
+    }
+    let int_digits = *i - int_start;
+
+    let mut has_dot = false;
+    let mut frac_digits = 0usize;
+    if *i < len && bytes[*i] == b'.' {
+        has_dot = true;
+        *i += 1;
+        let frac_start = *i;
+        while *i < len && bytes[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        frac_digits = *i - frac_start;
+        // In CSS, a decimal point must be followed by at least one digit (`10.` is invalid).
+        if frac_digits == 0 {
+            return None;
+        }
+    }
+
+    if int_digits == 0 && frac_digits == 0 {
+        return None;
+    }
+
+    // Must be cleanly delimited (no `%`, `e`/`E` exponent, unit suffix, second `.`, etc.).
+    if *i < len {
+        let next = bytes[*i];
+        if !is_css_whitespace(next) && next != b',' && next != b'/' {
+            return None;
+        }
+    }
+
+    if !has_sign && !has_dot && int_digits <= 9 {
+        return Some(int_val as f32);
+    }
+
+    let slice = std::str::from_utf8(&bytes[start..*i]).ok()?;
+    let val = slice.parse::<f32>().ok()?;
+    val.is_finite().then_some(val)
+}
+
+/// Fast ASCII parser for `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, and `rgba(...)`
+/// (both legacy comma syntax and modern space/`/` syntax).
+/// Returns `None` for any syntax outside this subset so callers fall back to `cssparser`
+/// for 100% CSS Color 4 compliance.
+fn fast_parse_ascii_color(s: &str) -> Option<AbsoluteColor> {
+    let bytes = trim_css_whitespace(s.as_bytes());
+    if bytes.is_empty() {
+        return None;
+    }
+
+    if bytes[0] == b'#' {
+        let (r, g, b, a) = parse_hash_color(&bytes[1..]).ok()?;
+        return Some(AbsoluteColor::srgb_legacy(r, g, b, a));
+    }
+
+    if bytes.len() < 10 || bytes[bytes.len() - 1] != b')' {
+        return None;
+    }
+
+    let inner = if bytes[..4].eq_ignore_ascii_case(b"rgb(") {
+        &bytes[4..bytes.len() - 1]
+    } else if bytes.len() >= 11 && bytes[..5].eq_ignore_ascii_case(b"rgba(") {
+        &bytes[5..bytes.len() - 1]
+    } else {
+        return None;
+    };
+
+    let mut i = 0;
+    skip_css_whitespace(inner, &mut i);
+    let r = parse_css_number(inner, &mut i)?;
+    let ws_after_r = skip_css_whitespace(inner, &mut i);
+
+    let (g, b, alpha) = if i < inner.len() && inner[i] == b',' {
+        // Legacy comma-separated syntax: `rgb(r, g, b)` or `rgba(r, g, b, a)`.
+        i += 1;
+        skip_css_whitespace(inner, &mut i);
+        let g = parse_css_number(inner, &mut i)?;
+        skip_css_whitespace(inner, &mut i);
+        if inner.get(i) != Some(&b',') {
+            return None;
+        }
+        i += 1;
+        skip_css_whitespace(inner, &mut i);
+        let b = parse_css_number(inner, &mut i)?;
+        skip_css_whitespace(inner, &mut i);
+        let alpha = if i == inner.len() {
+            1.0
+        } else if inner[i] == b',' {
+            i += 1;
+            skip_css_whitespace(inner, &mut i);
+            let a = parse_css_number(inner, &mut i)?;
+            skip_css_whitespace(inner, &mut i);
+            if i != inner.len() {
+                return None;
+            }
+            a.clamp(0.0, 1.0)
+        } else {
+            return None;
+        };
+        (g, b, alpha)
+    } else if ws_after_r > 0 {
+        // Modern space-separated syntax: `rgb(r g b)` or `rgb(r g b / a)`.
+        let g = parse_css_number(inner, &mut i)?;
+        if skip_css_whitespace(inner, &mut i) == 0 {
+            return None;
+        }
+        let b = parse_css_number(inner, &mut i)?;
+        skip_css_whitespace(inner, &mut i);
+        let alpha = if i == inner.len() {
+            1.0
+        } else if inner[i] == b'/' {
+            i += 1;
+            skip_css_whitespace(inner, &mut i);
+            let a = parse_css_number(inner, &mut i)?;
+            skip_css_whitespace(inner, &mut i);
+            if i != inner.len() {
+                return None;
+            }
+            a.clamp(0.0, 1.0)
+        } else {
+            return None;
+        };
+        (g, b, alpha)
+    } else {
+        return None;
+    };
+
+    Some(AbsoluteColor::srgb_legacy(
+        clamp_floor_256_f32(r),
+        clamp_floor_256_f32(g),
+        clamp_floor_256_f32(b),
+        alpha,
+    ))
+}
+
+/// Returns `true` if the CSS `font` shorthand string uses an explicit absolute font size
+/// and cannot depend on relative font sizes, viewport/container units, relative font weights,
+/// system fonts, or CSS-wide keywords.
+fn is_absolute_cacheable_font(s: &str) -> bool {
+    if s.is_empty() || s.len() > MAX_CACHED_FONT_STR_LEN {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut has_absolute_length = false;
+
+    while i < len {
+        let b = bytes[i];
+        // Skip quoted font family names (`'...'` or `"..."`).
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    return false;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\\' || b == b'%' || b == b'(' {
+            // Reject CSS escapes, percentages, and CSS functions like calc()/var()/clamp().
+            return false;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            // Reject CSS comments.
+            return false;
+        }
+        if is_css_whitespace(b) || b == b',' || b == b'/' {
+            i += 1;
+            continue;
+        }
+        let starts_number = b.is_ascii_digit() ||
+            (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()) ||
+            ((b == b'+' || b == b'-') &&
+                i + 1 < len &&
+                (bytes[i + 1].is_ascii_digit() ||
+                    (bytes[i + 1] == b'.' && i + 2 < len && bytes[i + 2].is_ascii_digit())));
+        if starts_number {
+            if b == b'+' || b == b'-' {
+                i += 1;
+            }
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'.' {
+                i += 1;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
+                let next = bytes.get(i + 1).copied();
+                if next.is_some_and(|c| c.is_ascii_digit() || c == b'+' || c == b'-') {
+                    return false;
+                }
+            }
+            let unit_start = i;
+            while i < len && !is_css_whitespace(bytes[i]) && bytes[i] != b',' && bytes[i] != b'/' {
+                i += 1;
+            }
+            let unit = &bytes[unit_start..i];
+            if unit.is_empty() {
+                // Plain numeric weight (e.g. `400`, `700`) or unitless line-height (`/1.2`).
+                continue;
+            }
+            if unit.eq_ignore_ascii_case(b"px") ||
+                unit.eq_ignore_ascii_case(b"pt") ||
+                unit.eq_ignore_ascii_case(b"pc") ||
+                unit.eq_ignore_ascii_case(b"in") ||
+                unit.eq_ignore_ascii_case(b"cm") ||
+                unit.eq_ignore_ascii_case(b"mm") ||
+                unit.eq_ignore_ascii_case(b"q")
+            {
+                has_absolute_length = true;
+                continue;
+            }
+            if unit.eq_ignore_ascii_case(b"deg") ||
+                unit.eq_ignore_ascii_case(b"rad") ||
+                unit.eq_ignore_ascii_case(b"grad") ||
+                unit.eq_ignore_ascii_case(b"turn")
+            {
+                continue;
+            }
+            return false;
+        }
+
+        let word_start = i;
+        while i < len && !is_css_whitespace(bytes[i]) && bytes[i] != b',' && bytes[i] != b'/' {
+            if bytes[i] == b'\\' || bytes[i] == b'(' || bytes[i] == b'%' {
+                return false;
+            }
+            i += 1;
+        }
+        let word = &bytes[word_start..i];
+        if word.eq_ignore_ascii_case(b"inherit") ||
+            word.eq_ignore_ascii_case(b"initial") ||
+            word.eq_ignore_ascii_case(b"unset") ||
+            word.eq_ignore_ascii_case(b"revert") ||
+            word.eq_ignore_ascii_case(b"revert-layer") ||
+            word.eq_ignore_ascii_case(b"bolder") ||
+            word.eq_ignore_ascii_case(b"lighter") ||
+            word.eq_ignore_ascii_case(b"larger") ||
+            word.eq_ignore_ascii_case(b"smaller") ||
+            word.eq_ignore_ascii_case(b"caption") ||
+            word.eq_ignore_ascii_case(b"icon") ||
+            word.eq_ignore_ascii_case(b"menu") ||
+            word.eq_ignore_ascii_case(b"message-box") ||
+            word.eq_ignore_ascii_case(b"small-caption") ||
+            word.eq_ignore_ascii_case(b"status-bar")
+        {
+            return false;
+        }
+    }
+
+    has_absolute_length
+}
+
+fn parse_color_with_cssparser(
     cx: &mut JSContext,
     canvas: Option<&HTMLCanvasElement>,
-    string: &DOMString,
-) -> Result<AbsoluteColor, ()> {
-    let string = string.str();
-    let mut parser = Parser::new(&string);
+    string: &str,
+) -> Result<(AbsoluteColor, bool), ()> {
+    let mut parser = Parser::new(string);
     let context = parser_context_for_anonymous_content(
         CssRuleType::Style,
         ParsingMode::DEFAULT,
@@ -2801,9 +3360,10 @@ pub(super) fn parse_color(
         // resolution (such as resolving a currentcolor or system color), use element if it was
         // passed, or the initial values of the properties if not.
         //
-        // Fast path: if the parsed color is already absolute we can return immediately.
+        // Fast path: if the parsed color is already absolute we can return immediately
+        // and mark it safe to cache across calls.
         if let ComputedColor::Absolute(color) = color {
-            return color;
+            return (color, true);
         }
 
         // TODO: https://github.com/whatwg/html/issues/1099
@@ -2827,8 +3387,28 @@ pub(super) fn parse_color(
             },
         };
 
-        color.resolve_to_absolute(&current_color)
+        (color.resolve_to_absolute(&current_color), false)
     })
+}
+
+/// <https://drafts.csswg.org/css-color/#parse-a-css-color-value>
+pub(super) fn parse_color(
+    cx: &mut JSContext,
+    canvas: Option<&HTMLCanvasElement>,
+    string: &DOMString,
+) -> Result<AbsoluteColor, ()> {
+    {
+        let encoded = string.encoded_bytes(cx.no_gc());
+        let bytes = encoded.bytes();
+        if bytes.is_ascii() &&
+            let Ok(s) = std::str::from_utf8(bytes) &&
+            let Some(color) = fast_parse_ascii_color(s)
+        {
+            return Ok(color);
+        }
+    }
+    let string = string.str();
+    parse_color_with_cssparser(cx, canvas, &string).map(|(color, _)| color)
 }
 
 // Used by drawImage to determine if a source or destination rectangle is valid
@@ -3089,4 +3669,157 @@ fn calculate_derived_offscreen_font_size(
         used_size: size,
         keyword_info: keyword_info.unwrap_or_else(KeywordInfo::none),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use cssparser::Parser;
+    use style::color::AbsoluteColor;
+    use style::stylesheets::CssRuleType;
+    use style::values::computed::color::Color as ComputedColor;
+    use style::values::specified::color::Color;
+    use style_traits::ParsingMode;
+
+    use super::{ColorCache, fast_parse_ascii_color, is_absolute_cacheable_font};
+    use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
+
+    fn parse_with_stylo(input: &str) -> Result<AbsoluteColor, ()> {
+        let mut parser = Parser::new(input);
+        let context = parser_context_for_anonymous_content(
+            CssRuleType::Style,
+            ParsingMode::DEFAULT,
+            &ANONYMOUS_CONTENT_URL_DATA,
+        );
+        match Color::parse_and_compute(&context, &mut parser, None)? {
+            ComputedColor::Absolute(c) => Ok(c),
+            _ => Err(()),
+        }
+    }
+
+    #[test]
+    fn fast_parse_ascii_color_matches_stylo_exactly() {
+        let fast_cases = [
+            "#000",
+            "#fff",
+            "#AbC",
+            "#f0a8",
+            "#123456",
+            "#ABCDEF",
+            "#12345678",
+            "  #00ff88 \t\n",
+            "rgb(0, 0, 0)",
+            "rgb(255, 128, 64)",
+            "RGB(10, 20, 30)",
+            "rgba(0, 125, 255, .20)",
+            "rgba(0, 0, 0, 0.1)",
+            "RGBA( 12 , 34 , 56 , 0.75 )",
+            "rgb(12, 34, 56, 0.5)",
+            "rgba(12, 34, 56)",
+            "rgb(0 125 255)",
+            "rgb(0 125 255 / 0.25)",
+            "rgba(0 125 255/.20)",
+            "rgb(-10, 300, 127.5)",
+            "rgba(10.4, 10.6, +25, 1.5)",
+            "rgba(0, 0, 0, -0.5)",
+            "rgba(0, 0, 0, -0.0)",
+            "rgb(0, 0, 0, 1)",
+            "rgb(0, 0, 0, 0)",
+        ];
+
+        for input in fast_cases {
+            let fast = fast_parse_ascii_color(input)
+                .unwrap_or_else(|| panic!("expected fast path hit for {input:?}"));
+            let stylo = parse_with_stylo(input)
+                .unwrap_or_else(|()| panic!("expected stylo parse ok for {input:?}"));
+            assert_eq!(fast.color_space, stylo.color_space, "color_space for {input:?}");
+            assert_eq!(fast.flags, stylo.flags, "flags for {input:?}");
+            assert_eq!(fast.components, stylo.components, "components for {input:?}");
+            assert_eq!(fast.alpha.to_bits(), stylo.alpha.to_bits(), "alpha for {input:?}");
+        }
+    }
+
+    #[test]
+    fn fast_parse_ascii_color_falls_back_on_non_fast_and_invalid_inputs() {
+        let fallback_cases = [
+            "",
+            "red",
+            "transparent",
+            "currentColor",
+            "hsl(120, 100%, 50%)",
+            "oklch(0.6 0.15 50)",
+            "color(display-p3 1 0 0)",
+            "rgb(100%, 0%, 50%)",
+            "rgba(10, 20, 30, 50%)",
+            "rgb(1e2, 0, 0)",
+            "rgb(10., 20, 30)",
+            "rgb(10, 20, 30,)",
+            "rgb(10, 20)",
+            "rgb(10, 20, 30, 0.5, 1)",
+            "rgb(10, 20, 30) extra",
+            "rgb(10 /* comment */, 20, 30)",
+            "rgb(from red r g b)",
+            "rgb(none 20 30)",
+            "rgb(10px, 20, 30)",
+            "#12",
+            "#12345",
+            "#1234567",
+            "#123456789",
+            "#ggg",
+            "#fff /* c */",
+            "rgb(10, 20 30)",
+            "rgb(10 20, 30)",
+        ];
+
+        for input in fallback_cases {
+            assert!(
+                fast_parse_ascii_color(input).is_none(),
+                "expected fast path fallback (None) for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn color_cache_lru_behavior() {
+        let mut cache = ColorCache::default();
+        let c1 = AbsoluteColor::srgb_legacy(1, 0, 0, 1.0);
+        let c2 = AbsoluteColor::srgb_legacy(2, 0, 0, 1.0);
+        let c3 = AbsoluteColor::srgb_legacy(3, 0, 0, 1.0);
+        let c4 = AbsoluteColor::srgb_legacy(4, 0, 0, 1.0);
+        let c5 = AbsoluteColor::srgb_legacy(5, 0, 0, 1.0);
+
+        cache.insert("c1", c1);
+        cache.insert("c2", c2);
+        cache.insert("c3", c3);
+        cache.insert("c4", c4);
+        // Touch c1 so it becomes MRU; c2 is now LRU.
+        assert_eq!(cache.get("c1"), Some(c1));
+        cache.insert("c5", c5);
+        assert_eq!(cache.get("c2"), None);
+        assert_eq!(cache.get("c1"), Some(c1));
+        assert_eq!(cache.get("c5"), Some(c5));
+    }
+
+    #[test]
+    fn absolute_cacheable_font_classification() {
+        assert!(is_absolute_cacheable_font(
+            "12px 'Helvetica Neue', 'Helvetica', 'Arial', sans-serif"
+        ));
+        assert!(is_absolute_cacheable_font(
+            "bold 12px/1.5 Times New Roman, serif"
+        ));
+        assert!(is_absolute_cacheable_font("italic 600 14pt sans-serif"));
+        assert!(is_absolute_cacheable_font("oblique 14deg 10px monospace"));
+
+        assert!(!is_absolute_cacheable_font("1.2em sans-serif"));
+        assert!(!is_absolute_cacheable_font("2rem sans-serif"));
+        assert!(!is_absolute_cacheable_font("120% sans-serif"));
+        assert!(!is_absolute_cacheable_font("5vw sans-serif"));
+        assert!(!is_absolute_cacheable_font("larger sans-serif"));
+        assert!(!is_absolute_cacheable_font("bolder 12px sans-serif"));
+        assert!(!is_absolute_cacheable_font("calc(10px + 1em) sans-serif"));
+        assert!(!is_absolute_cacheable_font("var(--font)"));
+        assert!(!is_absolute_cacheable_font("inherit"));
+        assert!(!is_absolute_cacheable_font("menu"));
+        assert!(!is_absolute_cacheable_font("12px /* 2em */ sans-serif"));
+    }
 }

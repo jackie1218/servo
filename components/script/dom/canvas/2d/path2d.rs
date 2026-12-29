@@ -54,7 +54,7 @@ impl Path2D {
     }
 
     pub(crate) fn is_path_empty(&self) -> bool {
-        self.path.borrow().0.is_empty()
+        self.path.borrow().is_empty()
     }
 
     fn add_path(&self, other: &Path2D, transform: &DOMMatrix2DInit) -> ErrorResult {
@@ -91,7 +91,7 @@ impl Path2D {
         let last_point = path.last_point();
 
         // Step 7. Add all the subpaths in c to a.
-        path.0.extend(c.0);
+        path.extend_from_path(&c);
 
         // Step 8. Create a new subpath in `a` with (x, y) as the only point in the subpath.
         if let Some(last_point) = last_point {

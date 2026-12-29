@@ -143,15 +143,22 @@ impl DocumentLoader {
             self.blocking_loads.len()
         );
 
-        let Some(entry) = self.blocking_loads.get_mut(load) else {
+        if !self.finish_load_if_present(load) {
             warn!("unknown completed load {load:?}");
-            return;
+        }
+    }
+
+    /// Mark an in-progress network request complete if it was registered, returning `true` if found.
+    pub(crate) fn finish_load_if_present(&mut self, load: &LoadType) -> bool {
+        let Some(entry) = self.blocking_loads.get_mut(load) else {
+            return false;
         };
 
         *entry = entry.saturating_sub(1);
         if *entry == 0 {
             self.blocking_loads.remove(load);
         }
+        true
     }
 
     pub(crate) fn is_blocked(&self) -> bool {

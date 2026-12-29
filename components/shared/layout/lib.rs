@@ -37,7 +37,7 @@ pub use container_timing_record::ContainerTimingRecord;
 use embedder_traits::{
     NamedCursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails,
 };
-use euclid::{Point2D, Rect};
+use euclid::{Point2D, Rect, Size2D};
 use fonts::{FontContext, WebFontDocumentContext, WebFontSetDifference};
 pub use largest_contentful_paint_candidate::LCPCandidate;
 pub use layout_damage::LayoutDamage;
@@ -387,6 +387,9 @@ pub trait Layout {
     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
     fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse;
+    /// Query only the border-box size of `node` for `offsetWidth`/`offsetHeight` without
+    /// requiring a stacking context tree or offset-parent traversal.
+    fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel>;
     /// Query the scroll container for the given node. If node is `None`, the scroll container for
     /// the viewport is returned.
     fn query_scroll_container(
@@ -604,6 +607,7 @@ pub enum QueryMsg {
     InnerWindowDimensionsQuery,
     NodesFromPointQuery,
     OffsetParentQuery,
+    OffsetSizeQuery,
     ScrollParentQuery,
     ResolvedFontStyleQuery,
     /// A style query, with an optional [`PropertyId`], used to limit the phases

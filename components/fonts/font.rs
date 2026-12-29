@@ -299,6 +299,11 @@ pub struct Font {
     /// If this font does not support OpenType small caps, then this field holds a cached
     /// font which is used to render synthesized small caps.
     synthetic_small_caps_font: OnceLock<Option<FontRef>>,
+
+    /// Lock-free glyph coverage bitset for Latin-1 codepoints (`U+0000..=U+00FF`).
+    /// Computed lazily on first Latin-1 `has_glyph_for` query to avoid `RwLock` and
+    /// `FxHashMap` contention during text segmentation.
+    latin1_glyph_coverage: OnceLock<[u64; 4]>,
 }
 
 /// An error indicating that the `name` table contained no usable family names.
@@ -412,6 +417,7 @@ impl Font {
             family_name: Default::default(),
             synthetic_oblique,
             synthetic_small_caps_font: OnceLock::new(),
+            latin1_glyph_coverage: OnceLock::new(),
         })
     }
 
@@ -1052,7 +1058,26 @@ impl Font {
         glyph_index
     }
 
+    fn latin1_glyph_coverage(&self) -> &[u64; 4] {
+        self.latin1_glyph_coverage.get_or_init(|| {
+            let mut bits = [0u64; 4];
+            for byte in 0u8..=255 {
+                let codepoint = char::from(byte);
+                if self.handle.glyph_index(codepoint).is_some() {
+                    bits[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+                }
+            }
+            bits
+        })
+    }
+
+    #[inline]
     pub fn has_glyph_for(&self, codepoint: char) -> bool {
+        let cp = codepoint as u32;
+        if cp <= 0xFF {
+            let bits = self.latin1_glyph_coverage();
+            return (bits[(cp >> 6) as usize] & (1u64 << (cp & 63))) != 0;
+        }
         self.glyph_index(codepoint).is_some()
     }
 
@@ -1249,7 +1274,7 @@ impl FontGroup {
         };
 
         let char_in_template =
-            |template: FontTemplateRef| template.char_in_unicode_range(options.character);
+            |template: &FontTemplateRef| template.char_in_unicode_range(options.character);
 
         if let Some(font) = self.find(
             font_context,
@@ -1261,7 +1286,7 @@ impl FontGroup {
 
         let fallback_key = FallbackKey::new(&options);
         if let Some(fallback) = self.fallbacks.read().get(&fallback_key) &&
-            char_in_template(fallback.template.clone()) &&
+            char_in_template(&fallback.template) &&
             font_has_glyph_and_presentation(fallback)
         {
             return font_or_synthesized_small_caps(fallback.clone());
@@ -1293,6 +1318,59 @@ impl FontGroup {
         first_font
     }
 
+    /// Return a borrowed reference to the primary non-emoji font in this [`FontGroup`] if it is
+    /// guaranteed to be the first candidate matched by [`Self::find_by_codepoint`] for any
+    /// Latin-1 character (`U+0000..=U+00FF`, excluding emoji presentation selector `\u{FE0F}`)
+    /// for which [`Font::has_glyph_for`] returns `true`.
+    ///
+    /// Callers can use this to fast-path common Latin-1 text runs with zero `Arc` refcount
+    /// clones per character while falling back to [`Self::find_by_codepoint`] whenever a
+    /// character is missing or requires special handling (such as small-caps synthesis,
+    /// partial Latin-1 `unicode-range`, color emoji fonts, or variation selectors).
+    pub fn primary_latin1_font(&self, font_context: &FontContext) -> Option<&FontRef> {
+        if self.descriptor.variant == font_variant_caps::T::SmallCaps {
+            return None;
+        }
+
+        for template in self
+            .families
+            .iter()
+            .flat_map(|family| family.templates(font_context, &self.descriptor))
+        {
+            let covers_latin1 = {
+                let descriptor = template.template.descriptor();
+                match descriptor.unicode_range.as_ref() {
+                    None => Some(true),
+                    Some(ranges) if ranges.iter().all(|range| *range.start() > 0xFF) => {
+                        // Completely disjoint from Latin-1; cannot match any Latin-1 char.
+                        None
+                    },
+                    Some(ranges) => Some(
+                        ranges
+                            .iter()
+                            .any(|range| *range.start() == 0 && *range.end() >= 0xFF),
+                    ),
+                }
+            };
+
+            let Some(covers_all_latin1) = covers_latin1 else {
+                continue;
+            };
+            if !covers_all_latin1 {
+                // Earlier template partially overlaps Latin-1; must run full matching.
+                return None;
+            }
+
+            let Some(font) = template.font_ref(font_context, &self.descriptor) else {
+                // OnceLock cached `None` for this template, so `find()` also skips it.
+                continue;
+            };
+            return (!font.has_color_bitmap_or_colr_table()).then_some(font);
+        }
+
+        None
+    }
+
     /// Find the first available font in the group, or the first available fallback font.
     pub fn first(&self, font_context: &FontContext) -> Option<FontRef> {
         // From https://drafts.csswg.org/css-fonts/#first-available-font:
@@ -1302,7 +1380,7 @@ impl FontGroup {
         // > font families in the font-family list (or a user agent’s default font if none are
         // > available).
         // > Note: it does not matter whether that font actually has a glyph for the space character.
-        let space_in_template = |template: FontTemplateRef| template.char_in_unicode_range(' ');
+        let space_in_template = |template: &FontTemplateRef| template.char_in_unicode_range(' ');
         let font_predicate = |_: &FontRef| true;
         self.find(font_context, &space_in_template, &font_predicate)
             .or_else(|| {
@@ -1321,7 +1399,7 @@ impl FontGroup {
     fn find(
         &self,
         font_context: &FontContext,
-        template_predicate: &impl Fn(FontTemplateRef) -> bool,
+        template_predicate: &impl Fn(&FontTemplateRef) -> bool,
         font_predicate: &impl Fn(&FontRef) -> bool,
     ) -> Option<FontRef> {
         self.families
@@ -1346,7 +1424,7 @@ impl FontGroup {
         &self,
         font_context: &FontContext,
         options: FallbackFontSelectionOptions,
-        template_predicate: &impl Fn(FontTemplateRef) -> bool,
+        template_predicate: &impl Fn(&FontTemplateRef) -> bool,
         font_predicate: &impl Fn(&FontRef) -> bool,
     ) -> Option<FontRef> {
         iter::once(FontFamilyDescriptor::default())
@@ -1400,28 +1478,29 @@ impl From<FontTemplateRef> for FontGroupFamilyTemplate {
 }
 
 impl FontGroupFamilyTemplate {
-    fn font(
+    fn font_ref(
         &self,
         font_context: &FontContext,
         font_descriptor: &FontDescriptor,
-    ) -> Option<FontRef> {
+    ) -> Option<&FontRef> {
         self.font
             .get_or_init(|| font_context.font(self.template.clone(), font_descriptor))
-            .clone()
+            .as_ref()
     }
 
     fn font_if_matches(
         &self,
         font_context: &FontContext,
         font_descriptor: &FontDescriptor,
-        template_predicate: &impl Fn(FontTemplateRef) -> bool,
+        template_predicate: &impl Fn(&FontTemplateRef) -> bool,
         font_predicate: &impl Fn(&FontRef) -> bool,
     ) -> Option<FontRef> {
-        if !template_predicate(self.template.clone()) {
+        if !template_predicate(&self.template) {
             return None;
         }
-        self.font(font_context, font_descriptor)
-            .filter(font_predicate)
+        self.font_ref(font_context, font_descriptor)
+            .filter(|font| font_predicate(font))
+            .cloned()
     }
 }
 

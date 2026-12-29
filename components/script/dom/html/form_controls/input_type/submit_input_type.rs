@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use js::context::JSContext;
-use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::DOMString;
 
 use crate::dom::event::Event;
@@ -19,14 +18,14 @@ pub const DEFAULT_SUBMIT_VALUE: &str = "Submit";
 #[derive(Default, JSTraceable, MallocSizeOf, PartialEq)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct SubmitInputType {
-    text_value_widget: DomRefCell<TextValueWidget>,
+    text_value_widget: TextValueWidget,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct SubmitInputActivation;
 
 impl SpecificInputType for SubmitInputType {
-    fn text_input_widget(&self) -> Option<&DomRefCell<TextInputWidget>> {
+    fn text_input_widget(&self) -> Option<&TextInputWidget> {
         None
     }
 
@@ -35,9 +34,7 @@ impl SpecificInputType for SubmitInputType {
     }
 
     fn update_shadow_tree(&self, cx: &mut JSContext, input: &HTMLInputElement) {
-        self.text_value_widget
-            .borrow()
-            .update_shadow_tree(cx, input)
+        self.text_value_widget.update_shadow_tree(cx, input)
     }
 }
 

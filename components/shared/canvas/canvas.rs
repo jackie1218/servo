@@ -3,8 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::default::Default;
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::str::FromStr;
+use std::sync::{Arc, LazyLock};
 
 use euclid::Angle;
 use euclid::approxeq::ApproxEq;
@@ -21,15 +22,50 @@ use strum::{Display, EnumString};
 use style::color::AbsoluteColor;
 use webrender_api::ImageKey;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct Path(pub BezPath);
+/// Cubic Bézier control point distance factor `4 * (sqrt(2) - 1) / 3` for a quarter circle.
+const CIRCLE_KAPPA: f64 = 0.5522847498307936;
 
-impl MallocSizeOf for Path {
-    fn size_of(&self, _ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
-        std::mem::size_of_val(self.0.elements())
+/// Shared empty [`BezPath`] sentinel so [`Path::new`] and [`Path::clear`] (when shared)
+/// perform zero heap allocations.
+static EMPTY_BEZ_PATH: LazyLock<Arc<BezPath>> = LazyLock::new(|| Arc::new(BezPath::new()));
+
+#[derive(Clone, Debug)]
+pub struct Path(pub Arc<BezPath>);
+
+impl Default for Path {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
+impl Serialize for Path {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Path {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bez = BezPath::deserialize(deserializer)?;
+        if bez.is_empty() {
+            Ok(Self::new())
+        } else {
+            Ok(Self(Arc::new(bez)))
+        }
+    }
+}
+
+impl MallocSizeOf for Path {
+    fn size_of(&self, ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
+        if ops.have_seen_ptr(Arc::as_ptr(&self.0)) {
+            0
+        } else {
+            std::mem::size_of_val(self.0.elements())
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct IndexSizeError;
 
 #[derive(Clone, Copy, Debug)]
@@ -47,15 +83,70 @@ pub enum RangeError {
 
 impl Path {
     pub fn new() -> Self {
-        Self(BezPath::new())
+        Self(Arc::clone(&EMPTY_BEZ_PATH))
     }
 
     pub fn from_svg(s: &str) -> Self {
-        Self(BezPath::from_svg(s).unwrap_or_default())
+        let bez = BezPath::from_svg(s).unwrap_or_default();
+        if bez.is_empty() {
+            Self::new()
+        } else {
+            Self(Arc::new(bez))
+        }
+    }
+
+    #[inline]
+    pub fn as_bez_path(&self) -> &BezPath {
+        &self.0
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Clear all elements from this path, reusing the underlying allocation when uniquely owned
+    /// and avoiding cloning shared elements when referenced by queued canvas commands.
+    #[inline]
+    pub fn clear(&mut self) {
+        if let Some(bez) = Arc::get_mut(&mut self.0) {
+            bez.truncate(0);
+        } else {
+            self.0 = Arc::clone(&EMPTY_BEZ_PATH);
+        }
+    }
+
+    pub fn extend_from_path(&mut self, other: &Path) {
+        if other.is_empty() {
+            return;
+        }
+        let bez = self.make_mut_with_capacity(other.0.elements().len());
+        bez.extend(other.0.elements().iter().copied());
+    }
+
+    #[inline]
+    fn make_mut(&mut self) -> &mut BezPath {
+        if self.0.elements().is_empty() && Arc::strong_count(&self.0) > 1 {
+            self.0 = Arc::new(BezPath::new());
+            return Arc::get_mut(&mut self.0).unwrap();
+        }
+        Arc::make_mut(&mut self.0)
+    }
+
+    #[inline]
+    fn make_mut_with_capacity(&mut self, capacity: usize) -> &mut BezPath {
+        if self.0.elements().is_empty() && Arc::strong_count(&self.0) > 1 {
+            self.0 = Arc::new(BezPath::with_capacity(capacity));
+            return Arc::get_mut(&mut self.0).unwrap();
+        }
+        Arc::make_mut(&mut self.0)
     }
 
     pub fn transform(&mut self, transform: Transform2D<f64>) {
-        self.0.apply_affine(transform.into());
+        if self.0.elements().is_empty() {
+            return;
+        }
+        self.make_mut().apply_affine(transform.into());
     }
 
     /// <https://html.spec.whatwg.org/multipage/#ensure-there-is-a-subpath>
@@ -66,7 +157,7 @@ impl Path {
             // as its first (and only) point,
             // as if the moveTo() method had been called,
             // and must then unset the path's need new subpath flag.
-            self.0.move_to((x, y));
+            self.make_mut().move_to((x, y));
         }
     }
 
@@ -79,7 +170,7 @@ impl Path {
         // Otherwise, it must mark the last subpath as closed,
         // create a new subpath whose first point is the same as the previous subpath's first point,
         // and finally add this new subpath to the path.
-        self.0.close_path();
+        self.make_mut().close_path();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-moveto>
@@ -90,7 +181,7 @@ impl Path {
         }
 
         // Step 2. Create a new subpath with the specified point as its first (and only) point.
-        self.0.move_to((x, y));
+        self.make_mut().move_to((x, y));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-lineto>
@@ -105,7 +196,7 @@ impl Path {
 
         // Step 3. Otherwise, connect the last point in the subpath to the given point (x, y) using a straight line,
         // and then add the given point (x, y) to the subpath.
-        self.0.line_to((x, y));
+        self.make_mut().line_to((x, y));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-quadraticcurveto>
@@ -121,7 +212,7 @@ impl Path {
         // 3. Connect the last point in the subpath to the given point (x, y)
         // using a quadratic Bézier curve with control point (cpx, cpy). [BEZIER]
         // 4. Add the given point (x, y) to the subpath.
-        self.0.quad_to((cpx, cpy), (x, y));
+        self.make_mut().quad_to((cpx, cpy), (x, y));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-beziercurveto>
@@ -143,7 +234,7 @@ impl Path {
         // Step 3. Connect the last point in the subpath to the given point (x, y)
         // using a cubic Bézier curve with control points (cp1x, cp1y) and (cp2x, cp2y). [BEZIER]
         // Step 4. Add the point (x, y) to the subpath.
-        self.0.curve_to((cp1x, cp1y), (cp2x, cp2y), (x, y));
+        self.make_mut().curve_to((cp1x, cp1y), (cp2x, cp2y), (x, y));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-arcto>
@@ -181,7 +272,7 @@ impl Path {
         // or if radius is zero, then add the point (x1, y1) to the subpath,
         // and connect that point to the previous point (x0, y0) by a straight line.
         if ((x0, y0) == (x1, y1)) || ((x1, y1) == (x2, y2)) || radius.approx_eq(&0.0) {
-            self.0.line_to((x1, y1));
+            self.make_mut().line_to((x1, y1));
             return Ok(());
         }
 
@@ -190,7 +281,7 @@ impl Path {
         // and connect that point to the previous point (x0, y0) by a straight line.
         let direction = Triangle::from_coords((x0, y0), (x1, y1), (x2, y2)).area();
         if direction.approx_eq(&0.0) {
-            self.0.line_to((x1, y1));
+            self.make_mut().line_to((x1, y1));
             return Ok(());
         }
 
@@ -232,7 +323,7 @@ impl Path {
         let angle_start = (tp1.y - cy).atan2(tp1.x - cx);
         let angle_end = (tp2.y - cy).atan2(tp2.x - cx);
 
-        self.0.line_to((tp1.x, tp1.y));
+        self.make_mut().line_to((tp1.x, tp1.y));
 
         self.arc(cx, cy, radius, angle_start, angle_end, anticlockwise)
     }
@@ -251,6 +342,23 @@ impl Path {
         end_angle: f64,
         counterclockwise: bool,
     ) -> Result<(), IndexSizeError> {
+        // Fast path for the overwhelmingly common full-circle `arc(x, y, r, 0, 2*PI)` call
+        // with zero trig and zero Angle normalization overhead.
+        if x.is_finite() &&
+            y.is_finite() &&
+            radius.is_finite() &&
+            start_angle.is_finite() &&
+            end_angle.is_finite()
+        {
+            if radius < 0.0 {
+                return Err(IndexSizeError);
+            }
+            if radius > 0.0 && start_angle == 0.0 && !counterclockwise && end_angle >= TAU - 1e-6 {
+                self.append_full_circle((x, y), radius, 0.0, false);
+                return Ok(());
+            }
+        }
+
         // ellipse() with both radii are equal and rotation is 0.
         self.ellipse(
             x,
@@ -342,19 +450,20 @@ impl Path {
             return;
         }
 
+        let bez = self.make_mut_with_capacity(6);
         // Step 2. Create a new subpath containing just the four points
         // (x, y), (x+w, y), (x+w, y+h), (x, y+h), in that order,
         // with those four points connected by straight lines.
-        self.0.move_to((x, y));
-        self.0.line_to((x + w, y));
-        self.0.line_to((x + w, y + h));
-        self.0.line_to((x, y + h));
+        bez.move_to((x, y));
+        bez.line_to((x + w, y));
+        bez.line_to((x + w, y + h));
+        bez.line_to((x, y + h));
 
         // Step 3. Mark the subpath as closed.
-        self.0.close_path();
+        bez.close_path();
 
         // Step 4. Create a new subpath with the point (x, y) as the only point in the subpath.
-        self.0.move_to((x, y));
+        bez.move_to((x, y));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-roundrect>
@@ -450,9 +559,9 @@ impl Path {
         // Step 12. Create a new subpath.
         let mut subpath = Path::new();
         // Step 12.1. Move to the point (x + upperLeft["x"], y).
-        subpath.0.move_to((x + upper_left.x, y));
+        subpath.make_mut().move_to((x + upper_left.x, y));
         // Step 12.2. Draw a straight line to the point (x + w − upperRight["x"], y).
-        subpath.0.line_to((x + w - upper_right.x, y));
+        subpath.make_mut().line_to((x + w - upper_right.x, y));
         // Step 12.3. Draw an arc to the point (x + w, y + upperRight["y"]).
         subpath.round_rect_arc(
             x + w - upper_right.x,
@@ -462,7 +571,7 @@ impl Path {
             -FRAC_PI_2,
         );
         // Step 12.4. Draw a straight line to the point (x + w, y + h − lowerRight["y"]).
-        subpath.0.line_to((x + w, y + h - lower_right.y));
+        subpath.make_mut().line_to((x + w, y + h - lower_right.y));
         // Step 12.5. Draw an arc to the point (x + w − lowerRight["x"], y + h).
         subpath.round_rect_arc(
             x + w - lower_right.x,
@@ -472,7 +581,7 @@ impl Path {
             0.0,
         );
         // Step 12.6. Draw a straight line to the point (x + lowerLeft["x"], y + h).
-        subpath.0.line_to((x + lower_left.x, y + h));
+        subpath.make_mut().line_to((x + lower_left.x, y + h));
         // Step 12.7. Draw an arc to the point (x, y + h − lowerLeft["y"]).
         subpath.round_rect_arc(
             x + lower_left.x,
@@ -482,7 +591,7 @@ impl Path {
             FRAC_PI_2,
         );
         // Step 12.8. Draw a straight line to the point (x, y + upperLeft["y"]).
-        subpath.0.line_to((x, y + upper_left.y));
+        subpath.make_mut().line_to((x, y + upper_left.y));
         // Step 12.9. Draw an arc to the point (x + upperLeft["x"], y).
         subpath.round_rect_arc(
             x + upper_left.x,
@@ -493,18 +602,73 @@ impl Path {
         );
 
         // Step 13. Mark the subpath as closed.
-        subpath.0.close_path();
+        subpath.make_mut().close_path();
 
         if counterclockwise {
-            subpath.0 = subpath.0.reverse_subpaths();
+            *subpath.make_mut() = subpath.0.reverse_subpaths();
         }
-        self.0.extend(subpath.0.elements().iter().cloned());
+        let bez = self.make_mut();
+        bez.extend(subpath.0.elements().iter().copied());
 
         // Step 14. Create a new subpath with the original point (x, y) as the only point in the
         // subpath.
-        self.0.move_to((orig_x, orig_y));
+        bez.move_to((orig_x, orig_y));
 
         Ok(())
+    }
+
+    /// Append a full circle as 4 cubic Bézier quarter-arcs using [`CIRCLE_KAPPA`].
+    /// Uses zero trig calls when `start_angle == 0.0`.
+    fn append_full_circle(
+        &mut self,
+        center: (f64, f64),
+        radius: f64,
+        start_angle: f64,
+        counterclockwise: bool,
+    ) {
+        let (cx, cy) = center;
+        let (sin, cos) = if start_angle == 0.0 {
+            (0.0, 1.0)
+        } else {
+            start_angle.sin_cos()
+        };
+        let dir = if counterclockwise { -1.0 } else { 1.0 };
+        let ux = radius * cos;
+        let uy = radius * sin;
+        let vx = -dir * uy;
+        let vy = dir * ux;
+        let kux = ux * CIRCLE_KAPPA;
+        let kuy = uy * CIRCLE_KAPPA;
+        let kvx = vx * CIRCLE_KAPPA;
+        let kvy = vy * CIRCLE_KAPPA;
+
+        let was_empty = self.0.elements().is_empty();
+        let bez = self.make_mut_with_capacity(5);
+        if was_empty {
+            bez.move_to((cx + ux, cy + uy));
+        } else {
+            bez.line_to((cx + ux, cy + uy));
+        }
+        bez.curve_to(
+            (cx + ux + kvx, cy + uy + kvy),
+            (cx + vx + kux, cy + vy + kuy),
+            (cx + vx, cy + vy),
+        );
+        bez.curve_to(
+            (cx + vx - kux, cy + vy - kuy),
+            (cx - ux + kvx, cy - uy + kvy),
+            (cx - ux, cy - uy),
+        );
+        bez.curve_to(
+            (cx - ux - kvx, cy - uy - kvy),
+            (cx - vx - kux, cy - vy - kuy),
+            (cx - vx, cy - vy),
+        );
+        bez.curve_to(
+            (cx - vx + kux, cy - vy + kuy),
+            (cx + ux - kvx, cy + uy - kvy),
+            (cx + ux, cy + uy),
+        );
     }
 
     fn append_ellipse_arc(
@@ -515,6 +679,11 @@ impl Path {
         sweep: f64,
         rotation: f64,
     ) {
+        if rotation == 0.0 && radii.0 == radii.1 && radii.0 > 0.0 && sweep.abs() >= TAU - 1e-6 {
+            self.append_full_circle(center, radii.0, start_angle, sweep < 0.0);
+            return;
+        }
+
         let arc = kurbo::Arc::new(center, radii, start_angle, sweep, rotation);
         let mut iter = arc.path_elements(0.01);
 
@@ -523,7 +692,7 @@ impl Path {
         };
         self.line_to(start_point.x, start_point.y);
         if sweep.abs() > 1e-3 {
-            self.0.extend(iter);
+            self.make_mut().extend(iter);
         }
     }
 
@@ -991,5 +1160,133 @@ impl std::fmt::Debug for TextRun {
             .field("glyphs_and_positions", &self.glyphs_and_positions)
             .field("size", &self.bounds)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    use std::sync::Arc;
+
+    use kurbo::{ParamCurve, PathEl, PathSeg, Point, Shape};
+    use serde::{Deserialize, Serialize};
+
+    use super::{FillRule, Path};
+
+    #[test]
+    fn path_implements_serde() {
+        fn assert_serde<T: Serialize + for<'de> Deserialize<'de>>() {}
+        assert_serde::<Path>();
+    }
+
+    #[test]
+    fn path_cow_shares_allocation_and_clones_on_mutation() {
+        let mut p1 = Path::new();
+        assert!(p1.is_empty());
+        p1.move_to(0.0, 0.0);
+        p1.line_to(10.0, 20.0);
+
+        let p2 = p1.clone();
+        assert!(Arc::ptr_eq(&p1.0, &p2.0));
+
+        // Mutating p1 triggers Copy-on-Write without affecting p2.
+        p1.line_to(30.0, 40.0);
+        assert!(!Arc::ptr_eq(&p1.0, &p2.0));
+        assert_eq!(p2.as_bez_path().elements().len(), 2);
+        assert_eq!(p1.as_bez_path().elements().len(), 3);
+    }
+
+    #[test]
+    fn path_clear_reuses_unique_and_detaches_shared() {
+        let mut p = Path::new();
+        p.arc(10.0, 20.0, 5.0, 0.0, TAU, false).unwrap();
+        let orig_ptr = Arc::as_ptr(&p.0);
+
+        // Unique clear preserves Arc allocation.
+        p.clear();
+        assert!(p.is_empty());
+        assert_eq!(Arc::as_ptr(&p.0), orig_ptr);
+
+        // Shared clear detaches cleanly without mutating the clone.
+        p.arc(10.0, 20.0, 5.0, 0.0, TAU, false).unwrap();
+        let queued = p.clone();
+        assert!(Arc::ptr_eq(&p.0, &queued.0));
+
+        p.clear();
+        assert!(p.is_empty());
+        assert_eq!(queued.as_bez_path().elements().len(), 5);
+    }
+
+    #[test]
+    fn full_circle_kappa_fast_path_geometry_and_winding() {
+        let (cx, cy, r) = (100.0, 50.0, 25.0);
+        let mut cw = Path::new();
+        cw.arc(cx, cy, r, 0.0, TAU, false).unwrap();
+
+        // Must be MoveTo + 4 CurveTo = 5 elements.
+        let els = cw.as_bez_path().elements();
+        assert_eq!(els.len(), 5);
+        assert!(matches!(els[0], PathEl::MoveTo(p) if (p.x - (cx + r)).abs() < 1e-12 && (p.y - cy).abs() < 1e-12));
+        for el in &els[1..] {
+            assert!(matches!(el, PathEl::CurveTo(..)));
+        }
+
+        // Sample all 4 cubic segments and check radial accuracy (< 0.03% of radius).
+        let max_err = r * 0.0003;
+        for seg in cw.as_bez_path().segments() {
+            let PathSeg::Cubic(cubic) = seg else {
+                panic!("expected cubic segment");
+            };
+            for step in 0..=16 {
+                let t = step as f64 / 16.0;
+                let pt = cubic.eval(t);
+                let dist = ((pt.x - cx).powi(2) + (pt.y - cy).powi(2)).sqrt();
+                assert!(
+                    (dist - r).abs() <= max_err,
+                    "radial error too large: dist={dist}, r={r}"
+                );
+            }
+        }
+
+        // Bounding box matches [cx - r, cx + r] x [cy - r, cy + r].
+        let bbox = cw.as_bez_path().bounding_box();
+        assert!((bbox.x0 - (cx - r)).abs() < 1e-9);
+        assert!((bbox.x1 - (cx + r)).abs() < 1e-9);
+        assert!((bbox.y0 - (cy - r)).abs() < 1e-9);
+        assert!((bbox.y1 - (cy + r)).abs() < 1e-9);
+
+        // Winding: CW circle has +1, CCW circle has -1, both contain center and exclude outside.
+        assert_eq!(cw.as_bez_path().winding(Point::new(cx, cy)), 1);
+        assert!(cw.is_point_in_path(cx, cy, FillRule::Nonzero));
+        assert!(!cw.is_point_in_path(cx + r + 1.0, cy, FillRule::Nonzero));
+
+        let mut ccw = Path::new();
+        ccw.arc(cx, cy, r, 0.0, TAU, true).unwrap();
+        assert_eq!(ccw.as_bez_path().elements().len(), 5);
+        assert_eq!(ccw.as_bez_path().winding(Point::new(cx, cy)), -1);
+        assert!(ccw.is_point_in_path(cx, cy, FillRule::Nonzero));
+    }
+
+    #[test]
+    fn full_circle_kappa_nonzero_start_and_existing_subpath() {
+        let (cx, cy, r) = (10.0, 20.0, 8.0);
+        let mut p = Path::new();
+        p.move_to(0.0, 0.0);
+        p.arc(cx, cy, r, FRAC_PI_2, FRAC_PI_2 + TAU, false).unwrap();
+
+        let els = p.as_bez_path().elements();
+        // MoveTo(0, 0) + LineTo(cx, cy + r) + 4 CurveTo = 6 elements.
+        assert_eq!(els.len(), 6);
+        assert!(matches!(
+            els[1],
+            PathEl::LineTo(pt) if (pt.x - cx).abs() < 1e-12 && (pt.y - (cy + r)).abs() < 1e-12
+        ));
+        assert!(p.is_point_in_path(cx, cy, FillRule::Nonzero));
+
+        // Partial arc still uses general arc path (not a full circle).
+        let mut partial = Path::new();
+        partial.arc(0.0, 0.0, 10.0, 0.0, PI, false).unwrap();
+        assert!(partial.is_point_in_path(0.0, 5.0, FillRule::Nonzero));
+        assert!(!partial.is_point_in_path(0.0, -5.0, FillRule::Nonzero));
     }
 }

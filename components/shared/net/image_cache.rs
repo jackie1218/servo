@@ -263,6 +263,19 @@ pub trait ImageCache: Sync + Send {
         cors_setting: &Option<CorsSettings>,
     );
 
+    /// Directly register an inline `<svg>` payload under a compact synthetic `url`, bypassing
+    /// base64 encoding, large `data:` URL parsing, and `CoreResourceThread` fetch round-trips.
+    /// Returns `true` if the cache accepted and populated the entry synchronously.
+    fn insert_inline_svg(
+        &self,
+        _url: ServoUrl,
+        _origin: ImmutableOrigin,
+        _svg_id: Uuid,
+        _xml_bytes: Vec<u8>,
+    ) -> bool {
+        false
+    }
+
     /// Synchronously get the broken image icon for this [`ImageCache`]. This will
     /// allocate space for this icon and upload it to WebRender.
     fn get_broken_image_icon(&self) -> Option<Arc<RasterImage>>;

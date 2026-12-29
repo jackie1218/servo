@@ -28,6 +28,8 @@ use js::context::JSContext;
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 
+use style::context::QuirksMode;
+
 use crate::dom::bindings::codegen::Bindings::HTMLTemplateElementBinding::HTMLTemplateElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot, DomSlice};
@@ -36,13 +38,16 @@ use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
+use crate::dom::html::htmlbodyelement::HTMLBodyElement;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::html::htmlbuttonelement::HTMLButtonElement;
 use crate::dom::html::htmldivelement::HTMLDivElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::HTMLFormElement;
+use crate::dom::html::htmlheadelement::HTMLHeadElement;
 use crate::dom::html::htmlheadingelement::{HTMLHeadingElement, HeadingLevel};
 use crate::dom::html::htmlhrelement::HTMLHRElement;
+use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
 use crate::dom::html::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmllabelelement::HTMLLabelElement;
 use crate::dom::html::htmllielement::HTMLLIElement;
@@ -597,13 +602,11 @@ pub(super) fn try_replace_all_html_fragment_fast(
 
     let context_node = context.upcast::<Node>();
     let context_document = context_node.owner_doc();
-    let has_form_ancestor = if context_node.is_in_a_document_tree() {
-        context_document.form_element_count() > 0
-    } else {
+    let has_form_ancestor = (!context_node.is_in_a_document_tree() ||
+        context_document.form_element_count() > 0) &&
         context_node
-            .inclusive_ancestors(crate::dom::iterators::ShadowIncluding::No)
-            .any(|node| node.is::<HTMLFormElement>())
-    };
+            .inclusive_ancestors_unrooted(cx.no_gc(), crate::dom::iterators::ShadowIncluding::No)
+            .any(|node| node.is::<HTMLFormElement>());
     if has_form_ancestor {
         return false;
     }
@@ -616,11 +619,126 @@ pub(super) fn try_replace_all_html_fragment_fast(
 
     let input_str = input.str();
     let src: &str = &input_str;
+
+    rooted_vec!(let mut top_level);
+    if !parse_fast_html_nodes(cx, &target_document, src, &mut top_level) {
+        return false;
+    }
+
+    Node::replace_all_from_detached_nodes(cx, top_level.as_ref_slice(), target);
+    true
+}
+
+/// Attempt single-pass zero-copy fast-path parsing for `DOMParser::ParseFromString(..., "text/html")`
+/// on an inactive `Document` when `input` contains only well-formed body content (no `<!DOCTYPE>`,
+/// `<html>`, `<head>`, `<body>`, `<script>`, `<style>`, `<title>`, `<meta>`, `<link>`, `<frameset>`,
+/// or other non-fast tags).
+///
+/// Returns `true` if the fast path succeeded, or `false` leaving `document` untouched so the
+/// caller can fall back to `ServoParser::parse_html_document`.
+pub(super) fn try_parse_html_document_fast(
+    cx: &mut JSContext,
+    document: &Document,
+    input: &DOMString,
+) -> bool {
+    let input_str = input.str();
+    let src: &str = &input_str;
+    let bytes = src.as_bytes();
+
+    // HTML5 Initial / BeforeHtml / BeforeHead modes ignore leading ASCII whitespace before
+    // implicitly creating `<html><head></head><body>`. Bail on `\r`/`\0` or leading `&`
+    // character references (e.g. `&#32;`) so `html5ever` handles them identically.
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let b = bytes[start];
+        if is_html_space(b) {
+            start += 1;
+        } else if b == b'\r' || b == b'\0' || b == b'&' {
+            return false;
+        } else {
+            break;
+        }
+    }
+    let body_src = &src[start..];
+
+    rooted_vec!(let mut top_level);
+    if !parse_fast_html_nodes(cx, document, body_src, &mut top_level) {
+        return false;
+    }
+
+    // Without a `<!DOCTYPE ...>` declaration, HTML5 sets quirks mode.
+    document.set_quirks_mode(QuirksMode::Quirks);
+
+    let html = HTMLHtmlElement::new(cx, local_name!("html"), None, document, None);
+    let head = HTMLHeadElement::new(cx, local_name!("head"), None, document, None);
+    let body = HTMLBodyElement::new(cx, local_name!("body"), None, document, None);
+
+    let html_node = html.upcast::<Node>();
+    let body_node = body.upcast::<Node>();
+    html_node.append_detached_child_unchecked(head.upcast());
+    html_node.append_detached_child_unchecked(body_node);
+    for child in top_level.as_ref_slice() {
+        body_node.append_detached_child_unchecked(child);
+    }
+
+    Node::insert_detached_document_root_for_parser(cx, document, html_node);
+    document.mark_ready_for_post_load_tasks();
+    true
+}
+
+#[inline]
+fn is_input_constraint_attr(local_name: &LocalName) -> bool {
+    matches!(
+        *local_name,
+        local_name!("required") |
+            local_name!("disabled") |
+            local_name!("readonly") |
+            local_name!("pattern") |
+            local_name!("minlength") |
+            local_name!("maxlength") |
+            local_name!("min") |
+            local_name!("max") |
+            local_name!("step") |
+            local_name!("form")
+    )
+}
+
+#[inline]
+fn fast_attr_dom_string(attr_val: Cow<'_, str>) -> DOMString {
+    match attr_val {
+        Cow::Borrowed("") => DOMString::new(),
+        Cow::Borrowed("checkbox") => DOMString::from_static("checkbox"),
+        Cow::Borrowed("text") => DOMString::from_static("text"),
+        Cow::Borrowed("radio") => DOMString::from_static("radio"),
+        Cow::Borrowed("button") => DOMString::from_static("button"),
+        Cow::Borrowed("submit") => DOMString::from_static("submit"),
+        Cow::Borrowed("hidden") => DOMString::from_static("hidden"),
+        Cow::Borrowed("password") => DOMString::from_static("password"),
+        Cow::Borrowed("email") => DOMString::from_static("email"),
+        Cow::Borrowed("number") => DOMString::from_static("number"),
+        Cow::Borrowed("search") => DOMString::from_static("search"),
+        Cow::Borrowed("tel") => DOMString::from_static("tel"),
+        Cow::Borrowed("url") => DOMString::from_static("url"),
+        Cow::Borrowed("range") => DOMString::from_static("range"),
+        Cow::Borrowed("file") => DOMString::from_static("file"),
+        Cow::Borrowed("color") => DOMString::from_static("color"),
+        Cow::Borrowed("reset") => DOMString::from_static("reset"),
+        Cow::Borrowed(s) => DOMString::from(s),
+        Cow::Owned(s) => DOMString::from(s),
+    }
+}
+
+#[cfg_attr(crown, allow(crown::unrooted_must_root))]
+fn parse_fast_html_nodes(
+    cx: &mut JSContext,
+    target_document: &Document,
+    src: &str,
+    top_level: &mut Vec<Dom<Node>>,
+) -> bool {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
 
-    rooted_vec!(let mut top_level);
     rooted_vec!(let mut open_nodes);
     let mut open_tags: SmallVec<[FastTag; 16]> = SmallVec::new();
     let mut attrs_buf: SmallVec<[(LocalName, Cow<'_, str>); 8]> = SmallVec::new();
@@ -641,11 +759,10 @@ pub(super) fn try_replace_all_html_fragment_fast(
                             .upcast::<CharacterData>()
                             .append_data_unobserved(no_gc, &text_cow);
                     } else {
-                        let dom_str = match text_cow {
-                            Cow::Borrowed(s) => DOMString::from(s),
-                            Cow::Owned(s) => DOMString::from(s),
+                        let text_node = match text_cow {
+                            Cow::Borrowed(s) => Text::new_from_str(cx, s, target_document),
+                            Cow::Owned(s) => Text::new_from_string(cx, s, target_document),
                         };
-                        let text_node = Text::new(cx, dom_str, &target_document);
                         parent.append_detached_child_unchecked(text_node.upcast());
                     }
                 } else {
@@ -658,11 +775,10 @@ pub(super) fn try_replace_all_html_fragment_fast(
                             continue;
                         }
                     }
-                    let dom_str = match text_cow {
-                        Cow::Borrowed(s) => DOMString::from(s),
-                        Cow::Owned(s) => DOMString::from(s),
+                    let text_node = match text_cow {
+                        Cow::Borrowed(s) => Text::new_from_str(cx, s, target_document),
+                        Cow::Owned(s) => Text::new_from_string(cx, s, target_document),
                     };
-                    let text_node = Text::new(cx, dom_str, &target_document);
                     top_level.push(Dom::from_ref(text_node.upcast()));
                 }
             }
@@ -872,50 +988,60 @@ pub(super) fn try_replace_all_html_fragment_fast(
             return false;
         }
 
-        let element = tag.create_element(cx, &target_document);
+        let element = tag.create_element(cx, target_document);
         if !attrs_buf.is_empty() {
             element.attrs().reserve_exact(attrs_buf.len());
             if tag == FastTag::Input {
                 let input = element.downcast::<HTMLInputElement>().unwrap();
+                let mut has_value_attr = false;
+                let mut has_checked_attr = false;
+                let mut has_constraint_attr = false;
                 input.set_parser_creating(true);
                 for (attr_local, attr_val) in attrs_buf.drain(..) {
                     if attr_local == local_name!("class") {
                         element.set_class_attribute_from_parser_fresh_str(&attr_val);
                     } else {
-                        let dom_val = match attr_val {
-                            Cow::Borrowed(s) => DOMString::from(s),
-                            Cow::Owned(s) => DOMString::from(s),
-                        };
+                        if attr_local == local_name!("value") {
+                            has_value_attr = true;
+                        } else if attr_local == local_name!("checked") {
+                            has_checked_attr = true;
+                        } else if is_input_constraint_attr(&attr_local) {
+                            has_constraint_attr = true;
+                        }
                         element.set_attribute_from_parser_fresh(
                             cx,
                             QualName::new(None, ns!(), attr_local),
-                            dom_val,
+                            fast_attr_dom_string(attr_val),
                             false,
                         );
                     }
                 }
                 input.set_parser_creating(false);
-                input.reset(cx);
+                input.finish_parser_creation_detached(
+                    cx,
+                    has_value_attr,
+                    has_checked_attr,
+                    has_constraint_attr,
+                );
             } else {
                 for (attr_local, attr_val) in attrs_buf.drain(..) {
                     if attr_local == local_name!("class") {
                         element.set_class_attribute_from_parser_fresh_str(&attr_val);
                     } else {
-                        let dom_val = match attr_val {
-                            Cow::Borrowed(s) => DOMString::from(s),
-                            Cow::Owned(s) => DOMString::from(s),
-                        };
                         element.set_attribute_from_parser_fresh(
                             cx,
                             QualName::new(None, ns!(), attr_local),
-                            dom_val,
+                            fast_attr_dom_string(attr_val),
                             false,
                         );
                     }
                 }
             }
         } else if tag == FastTag::Input {
-            element.downcast::<HTMLInputElement>().unwrap().reset(cx);
+            element
+                .downcast::<HTMLInputElement>()
+                .unwrap()
+                .finish_parser_creation_detached(cx, false, false, false);
         }
 
         let node = element.upcast::<Node>();
@@ -932,10 +1058,5 @@ pub(super) fn try_replace_all_html_fragment_fast(
     }
 
     // All opened tags must be cleanly closed at EOF.
-    if !open_tags.is_empty() {
-        return false;
-    }
-
-    Node::replace_all_from_detached_nodes(cx, top_level.as_ref_slice(), target);
-    true
+    open_tags.is_empty()
 }

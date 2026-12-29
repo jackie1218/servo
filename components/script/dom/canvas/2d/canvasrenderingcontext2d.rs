@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
+
 use dom_struct::dom_struct;
 use euclid::default::Size2D;
 use js::context::{JSContext, NoGC};
@@ -54,6 +56,10 @@ pub(crate) struct CanvasRenderingContext2D {
     color_type: CanvasColorType,
     /// <https://html.spec.whatwg.org/multipage/#concept-canvas-will-read-frequently>
     will_read_frequently: bool,
+    /// Whether this context has already notified its canvas/document that it is dirty
+    /// since the last [`Self::update_rendering`]. Avoids repeated `Document::mark_canvas_as_dirty`
+    /// lookups across thousands of draw calls within a single frame.
+    dirty: Cell<bool>,
 }
 
 impl CanvasRenderingContext2D {
@@ -113,6 +119,7 @@ impl CanvasRenderingContext2D {
             color_type: settings.colorType,
             // Step 5. Set context's will read frequently to settings["willReadFrequently"].
             will_read_frequently: settings.willReadFrequently,
+            dirty: Cell::new(false),
         })
     }
 
@@ -141,10 +148,12 @@ impl CanvasRenderingContext2D {
     }
 
     pub(crate) fn set_image_key(&self, image_key: ImageKey) {
+        self.dirty.set(false);
         self.canvas_state.set_image_key(image_key);
     }
 
     pub(crate) fn update_rendering(&self, canvas_epoch: Epoch) -> bool {
+        self.dirty.set(false);
         if !self.onscreen() {
             return false;
         }
@@ -188,7 +197,9 @@ impl CanvasContext for CanvasRenderingContext2D {
     }
 
     fn mark_as_dirty(&self) {
-        self.canvas.mark_as_dirty();
+        if !self.dirty.replace(true) {
+            self.canvas.mark_as_dirty();
+        }
     }
 }
 

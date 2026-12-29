@@ -5,7 +5,6 @@
 use html5ever::local_name;
 use itertools::Itertools;
 use js::context::JSContext;
-use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElementMethods;
 use style::str::split_commas;
 
@@ -19,11 +18,11 @@ use crate::dom::html::form_controls::input_type::text_input_widget::TextInputWid
 #[derive(Default, JSTraceable, MallocSizeOf, PartialEq)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct EmailInputType {
-    text_input_widget: DomRefCell<TextInputWidget>,
+    text_input_widget: TextInputWidget,
 }
 
 impl SpecificInputType for EmailInputType {
-    fn text_input_widget(&self) -> Option<&DomRefCell<TextInputWidget>> {
+    fn text_input_widget(&self) -> Option<&TextInputWidget> {
         Some(&self.text_input_widget)
     }
 
@@ -68,14 +67,11 @@ impl SpecificInputType for EmailInputType {
     }
 
     fn update_shadow_tree(&self, cx: &mut JSContext, input: &HTMLInputElement) {
-        self.text_input_widget
-            .borrow()
-            .update_shadow_tree(cx, input)
+        self.text_input_widget.update_shadow_tree(cx, input)
     }
 
     fn update_placeholder_contents(&self, cx: &mut JSContext, input: &HTMLInputElement) {
         self.text_input_widget
-            .borrow()
             .update_placeholder_contents(cx, input)
     }
 

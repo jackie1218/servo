@@ -20,7 +20,7 @@ use embedder_traits::{MouseButton, UntrustedNodeAddress};
 use euclid::default::Size2D;
 use euclid::{Point2D, Rect};
 use html5ever::serialize::HtmlSerializer;
-use html5ever::{Namespace, Prefix, QualName, ns, serialize as html_serialize};
+use html5ever::{LocalName, Namespace, Prefix, QualName, ns, serialize as html_serialize};
 use js::context::{JSContext, NoGC};
 use js::jsapi::JSObject;
 use js::rust::HandleObject;
@@ -30,6 +30,7 @@ use layout_api::{
     NodeRenderingType, PhysicalSides, QueryMsg, TrustedNodeAddress, with_layout_state,
 };
 use libc::{self, uintptr_t};
+use rustc_hash::FxHashSet;
 use script_bindings::cell::{DomRefCell, Ref, RefMut};
 use script_bindings::codegen::GenericBindings::DocumentTypeBinding::DocumentTypeMethods;
 use script_bindings::codegen::GenericBindings::ElementBinding::ElementMethods;
@@ -44,6 +45,7 @@ use script_bindings::reflector::{
 };
 use script_bindings::trace::{RootedTraceableBox, TraceableSmallVec};
 use script_traits::{DocumentActivity, MouseButtons};
+use selectors::attr::CaseSensitivity;
 use servo_base::id::PipelineId;
 use smallvec::SmallVec;
 use style::Atom;
@@ -339,6 +341,80 @@ impl Node {
         self.children_count.set(self.children_count.get() + 1);
     }
 
+    /// Attach a freshly-built detached `<html>` root tree directly to an inactive `Document`
+    /// during `DOMParser::ParseFromString` fast parsing, skipping `Node::adopt`, mutation
+    /// observers, and layout invalidation while still updating tree flags and running
+    /// `bind_to_tree` for elements with tree hooks (e.g., `id`/`name`, `<input>`).
+    pub(crate) fn insert_detached_document_root_for_parser(
+        cx: &mut JSContext,
+        document: &Document,
+        html_root: &Node,
+    ) {
+        debug_assert!(!document.has_browsing_context());
+        debug_assert!(!document.has_indexed_attrs());
+        let doc_node = document.upcast::<Node>();
+        debug_assert!(doc_node.first_child.get().is_none());
+        debug_assert!(html_root.parent_node.get().is_none());
+        debug_assert!(html_root.prev_sibling.get().is_none());
+        debug_assert!(html_root.next_sibling.get().is_none());
+
+        doc_node.first_child.set(Some(html_root));
+        doc_node.last_child.set(Some(html_root));
+        html_root.parent_node.set(Some(doc_node));
+        doc_node.children_count.set(1);
+
+        const DOC_FLAGS: NodeFlags = NodeFlags::IS_IN_A_DOCUMENT_TREE.union(NodeFlags::IS_CONNECTED);
+        rooted_vec!(let mut to_bind);
+        {
+            let no_gc = cx.no_gc();
+            for node in html_root.traverse_preorder_unrooted(no_gc, ShadowIncluding::No) {
+                node.set_flag(DOC_FLAGS, true);
+                debug_assert!(!node.get_flag(NodeFlags::HAS_DIRTY_DESCENDANTS));
+                if matches!(node.type_id(), NodeTypeId::CharacterData(_)) {
+                    continue;
+                }
+                let Some(element) = node.downcast::<Element>() else {
+                    continue;
+                };
+                let has_rare_data = element.rare_data().is_some();
+                let has_id = element.has_id_attribute();
+                let has_accesskey = node.get_flag(NodeFlags::HAS_ACCESSKEY_ATTRIBUTE);
+                if !has_rare_data && !has_id && !has_accesskey {
+                    match node.type_id() {
+                        NodeTypeId::Element(ElementTypeId::HTMLElement(
+                            HTMLElementTypeId::HTMLHtmlElement |
+                                HTMLElementTypeId::HTMLHeadElement |
+                                HTMLElementTypeId::HTMLBodyElement,
+                        )) => continue,
+                        NodeTypeId::Element(ElementTypeId::HTMLElement(
+                            HTMLElementTypeId::HTMLButtonElement,
+                        )) if !element.has_attribute(&local_name!("form")) => continue,
+                        NodeTypeId::Element(ElementTypeId::HTMLElement(
+                            HTMLElementTypeId::HTMLInputElement,
+                        )) if !element.attrs().borrow().iter().any(|attr| {
+                            attr.namespace() == &ns!() &&
+                                (attr.local_name() == &local_name!("form") ||
+                                    (attr.local_name() == &local_name!("type") &&
+                                        attr.value().eq_ignore_ascii_case("radio")))
+                        }) =>
+                        {
+                            continue;
+                        },
+                        _ if Self::is_plain_html_element_without_tree_hooks(&node) => continue,
+                        _ => {},
+                    }
+                }
+                to_bind.push(Dom::from_ref(&**node));
+            }
+        }
+        if !to_bind.is_empty() {
+            let context = BindContext::new(doc_node, IsShadowTree::No);
+            for node in to_bind.iter() {
+                vtable_for(node).bind_to_tree(cx, &context);
+            }
+        }
+    }
+
     /// Pop and unlink the first child of a detached, never-exposed container (such as the
     /// synthetic `<html>` root created during HTML fragment parsing) without running full
     /// `Node::remove` / `unbind_from_tree`.
@@ -475,6 +551,9 @@ impl Node {
             rooted_vec!(let mut to_bind);
             {
                 let no_gc = cx.no_gc();
+                let parent_doc = self.owner_document_unrooted(no_gc);
+                let register_indexed_attrs =
+                    parent_is_in_a_document_tree && parent_doc.has_indexed_attrs();
                 let containing_shadow = if parent_in_shadow_tree {
                     self.containing_shadow_root_unrooted(no_gc)
                 } else {
@@ -497,6 +576,9 @@ impl Node {
                         continue;
                     }
                     if let Some(element) = node.downcast::<Element>() {
+                        if register_indexed_attrs {
+                            parent_doc.register_element_indexed_attrs(element);
+                        }
                         let has_rare_data = element.rare_data().is_some();
                         if !needs_step77 &&
                             (has_rare_data ||
@@ -559,6 +641,12 @@ impl Node {
                     if let Some(element) = node.downcast::<Element>() {
                         if parent_is_in_a_document_tree || parent_in_shadow_tree {
                             element.register_current_id_and_name_attribute(cx);
+                        }
+                        if parent_is_in_a_document_tree {
+                            let parent_doc = self.owner_document_unrooted(cx.no_gc());
+                            if parent_doc.has_indexed_attrs() {
+                                parent_doc.register_element_indexed_attrs(element);
+                            }
                         }
 
                         // Shadow-including descendants of this node's shadow root were marked as
@@ -625,6 +713,8 @@ impl Node {
         {
             let no_gc = cx.no_gc();
             let document = root.owner_document_unrooted(no_gc);
+            let unregister_indexed_attrs =
+                context.tree_is_in_a_document_tree && document.has_indexed_attrs();
             let focused_element = document
                 .focus_handler()
                 .focused_area()
@@ -640,6 +730,10 @@ impl Node {
                         node.set_containing_shadow_root(None);
                     }
                     continue;
+                }
+
+                if unregister_indexed_attrs && let Some(element) = node.downcast::<Element>() {
+                    document.unregister_element_indexed_attrs(element);
                 }
 
                 if Self::is_plain_html_element_without_tree_hooks(&node) &&
@@ -755,8 +849,10 @@ impl Node {
             .union(NodeFlags::SELECTION_INHIBITED);
 
         let document = root.owner_document();
+        let has_indexed_attrs = document.has_indexed_attrs();
         for node in root.traverse_preorder(ShadowIncluding::No) {
-            let node_was_in_tree = node.is_in_a_document_tree() || node.is_in_a_shadow_tree();
+            let node_was_in_doc_tree = node.is_in_a_document_tree();
+            let node_was_in_tree = node_was_in_doc_tree || node.is_in_a_shadow_tree();
 
             node.set_flag(RESET_FLAGS | NodeFlags::IS_IN_SHADOW_TREE, false);
             document.clean_up_style_and_layout_data_for_node(&node);
@@ -764,6 +860,9 @@ impl Node {
             // Unregister the `id` and `name` attributes for this node. Note that they
             // will be re-registered when added to the tree again.
             if node_was_in_tree && let Some(element) = node.downcast::<Element>() {
+                if node_was_in_doc_tree && has_indexed_attrs {
+                    document.unregister_element_indexed_attrs(element);
+                }
                 element.unregister_current_id_and_name_attribute(cx);
             }
 
@@ -890,7 +989,7 @@ impl Node {
             0,                                  // detail uninitialized
             Point2D::zero(),                    // coordinates uninitialized
             Point2D::zero(),                    // coordinates uninitialized
-            Point2D::zero(),                    // coordinates uninitialized
+            Some(Point2D::zero()),              // coordinates uninitialized
             Modifiers::empty(),                 // empty modifiers
             MouseButton::Primary,               // button, primary mouse button
             MouseButtons::empty(),              // buttons
@@ -1038,18 +1137,43 @@ impl Node {
     /// Add a new mutation observer for a given node.
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn add_mutation_observer(&self, observer: RegisteredObserver) {
+        let child_list_inc = i32::from(observer.options.child_list);
+        let attributes_inc = i32::from(observer.options.attributes);
+        let character_data_inc = i32::from(observer.options.character_data);
         self.ensure_rare_data().mutation_observers.push(observer);
+        self.owner_window().adjust_mutation_observer_counts(
+            child_list_inc,
+            attributes_inc,
+            character_data_inc,
+        );
     }
 
     /// Removes the mutation observer for a given node.
     pub(crate) fn remove_mutation_observer(&self, observer: &MutationObserver) {
-        let mut rare_data = self.rare_data.borrow_mut();
-        let Some(rare_data) = rare_data.as_mut() else {
-            return;
-        };
-        rare_data
-            .mutation_observers
-            .retain(|registered_observer| &*registered_observer.observer != observer)
+        let (mut child_list_dec, mut attributes_dec, mut character_data_dec) = (0i32, 0i32, 0i32);
+        {
+            let mut rare_data = self.rare_data.borrow_mut();
+            let Some(rare_data) = rare_data.as_mut() else {
+                return;
+            };
+            rare_data.mutation_observers.retain(|registered_observer| {
+                if &*registered_observer.observer == observer {
+                    child_list_dec -= i32::from(registered_observer.options.child_list);
+                    attributes_dec -= i32::from(registered_observer.options.attributes);
+                    character_data_dec -= i32::from(registered_observer.options.character_data);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if child_list_dec != 0 || attributes_dec != 0 || character_data_dec != 0 {
+            self.owner_window().adjust_mutation_observer_counts(
+                child_list_dec,
+                attributes_dec,
+                character_data_dec,
+            );
+        }
     }
 
     /// Returns a string that describes this node.
@@ -1609,6 +1733,32 @@ impl Node {
         cx: &mut JSContext,
         nodes: Vec<NodeOrString>,
     ) -> ErrorResult {
+        if nodes.is_empty() {
+            match self.type_id() {
+                NodeTypeId::Document(_) |
+                NodeTypeId::DocumentFragment(_) |
+                NodeTypeId::Element(..) => {
+                    Node::replace_all(cx, None, self);
+                    return Ok(());
+                },
+                _ => {
+                    return Err(Error::HierarchyRequest(Some(
+                        "Parent is not a Document, DocumentFragment, or Element node".to_owned(),
+                    )));
+                },
+            }
+        }
+
+        if nodes.len() > 1 &&
+            matches!(
+                self.type_id(),
+                NodeTypeId::Element(..) | NodeTypeId::DocumentFragment(_)
+            ) &&
+            self.try_replace_children_direct(cx, &nodes)?
+        {
+            return Ok(());
+        }
+
         // Step 1. Let node be the result of converting nodes into a node given nodes and this’s
         // node document.
         let doc = self.owner_doc();
@@ -1620,6 +1770,356 @@ impl Node {
         // Step 3. Replace all with node within this.
         Node::replace_all(cx, Some(&node), self);
         Ok(())
+    }
+
+    /// Attempt to satisfy multi-node `ParentNode::replaceChildren` on an `Element` or
+    /// `DocumentFragment` directly without allocating an intermediate `DocumentFragment` and
+    /// performing two tree-mutation passes.
+    ///
+    /// Returns `Ok(true)` if handled, `Ok(false)` (with zero side effects) to fall back to the
+    /// general `DocumentFragment` path, or `Err(...)` for pre-insertion validity errors.
+    fn try_replace_children_direct(
+        &self,
+        cx: &mut JSContext,
+        nodes: &[NodeOrString],
+    ) -> Fallible<bool> {
+        let doc = self.owner_doc();
+
+        // Case 1: All items are `Node`s forming a contiguous sibling slice of a single parent in
+        // an inactive distinct document (the `DOMParser.parseFromString` +
+        // `el.replaceChildren(...parsedDoc.body.childNodes)` hot path).
+        if let Some(NodeOrString::Node(first_node)) = nodes.first() &&
+            let Some(old_parent) = first_node.GetParentNode()
+        {
+            let can_fast_detach_siblings = {
+                let no_gc = cx.no_gc();
+                let old_doc = old_parent.owner_document_unrooted(no_gc);
+                !old_doc.has_browsing_context() &&
+                    !std::ptr::eq(&**old_doc, &*doc) &&
+                    !old_parent.is_in_a_shadow_tree() &&
+                    !old_parent.is::<HTMLSlotElement>() &&
+                    old_doc.selection().is_none() &&
+                    old_doc.live_ranges().is_empty() &&
+                    !doc.window().has_child_list_mutation_observers() &&
+                    !old_doc.window().has_child_list_mutation_observers() &&
+                    {
+                        let mut prev_ptr: Option<*const Node> = None;
+                        let mut valid_chain = true;
+                        for item in nodes {
+                            let NodeOrString::Node(node) = item else {
+                                valid_chain = false;
+                                break;
+                            };
+                            if !matches!(
+                                node.type_id(),
+                                NodeTypeId::Element(_) |
+                                    NodeTypeId::CharacterData(
+                                        CharacterDataTypeId::Text(_) |
+                                            CharacterDataTypeId::Comment |
+                                            CharacterDataTypeId::ProcessingInstruction,
+                                    )
+                            ) {
+                                valid_chain = false;
+                                break;
+                            }
+                            let Some(parent) = node.parent_node.get_unrooted(no_gc) else {
+                                valid_chain = false;
+                                break;
+                            };
+                            if !std::ptr::eq(&**parent, &*old_parent) {
+                                valid_chain = false;
+                                break;
+                            }
+                            if let Some(expected_prev) = prev_ptr {
+                                let Some(actual_prev) = node.prev_sibling.get_unrooted(no_gc)
+                                else {
+                                    valid_chain = false;
+                                    break;
+                                };
+                                if !std::ptr::eq(&**actual_prev, expected_prev) {
+                                    valid_chain = false;
+                                    break;
+                                }
+                            }
+                            prev_ptr = Some(&**node as *const Node);
+                        }
+                        valid_chain
+                    }
+            };
+
+            if can_fast_detach_siblings {
+                self.detach_and_adopt_inactive_siblings_and_replace_all(cx, &old_parent, &doc, nodes);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        // Case 2: All `NodeOrString::Node` items are already detached and distinct (plus optional
+        // strings). Bypass the intermediate `DocumentFragment` completely.
+        {
+            let no_gc = cx.no_gc();
+            let mut seen_nodes: FxHashSet<usize> = FxHashSet::default();
+            for item in nodes {
+                let NodeOrString::Node(node) = item else {
+                    continue;
+                };
+                if !matches!(
+                    node.type_id(),
+                    NodeTypeId::Element(_) |
+                        NodeTypeId::CharacterData(
+                            CharacterDataTypeId::Text(_) |
+                                CharacterDataTypeId::Comment |
+                                CharacterDataTypeId::ProcessingInstruction,
+                        )
+                ) {
+                    return Ok(false);
+                }
+                if node.parent_node.get_unrooted(no_gc).is_some() {
+                    return Ok(false);
+                }
+                if node.is_host_including_inclusive_ancestor(no_gc, self) {
+                    return Err(Error::HierarchyRequest(Some(
+                        "Node is a host-including inclusive ancestor of parent".to_owned(),
+                    )));
+                }
+                if !seen_nodes.insert((&**node as *const Node) as usize) {
+                    return Ok(false);
+                }
+            }
+        }
+
+        rooted_vec!(let mut added_nodes);
+        for item in nodes {
+            match item {
+                NodeOrString::Node(node) => {
+                    if *node.owner_document_unrooted(cx.no_gc()) != &*doc {
+                        Node::adopt(cx, node, &doc);
+                    }
+                    added_nodes.push(Dom::from_ref(&**node));
+                },
+                NodeOrString::String(string) => {
+                    let text = Text::new(cx, string.clone(), &doc);
+                    added_nodes.push(Dom::from_ref(text.upcast::<Node>()));
+                },
+            }
+        }
+
+        Node::replace_all_from_detached_nodes(cx, added_nodes.as_ref_slice(), self);
+        Ok(true)
+    }
+
+    fn detach_and_adopt_inactive_siblings_and_replace_all(
+        &self,
+        cx: &mut JSContext,
+        old_parent: &Node,
+        target_doc: &Document,
+        nodes: &[NodeOrString],
+    ) {
+        const RESET_FLAGS: NodeFlags = NodeFlags::IS_IN_A_DOCUMENT_TREE
+            .union(NodeFlags::IS_CONNECTED)
+            .union(NodeFlags::IS_IN_SHADOW_TREE)
+            .union(NodeFlags::IS_IN_UA_WIDGET)
+            .union(NodeFlags::HAS_DIRTY_DESCENDANTS)
+            .union(NodeFlags::HAS_SNAPSHOT)
+            .union(NodeFlags::HANDLED_SNAPSHOT)
+            .union(NodeFlags::OVERLAPS_DOCUMENT_SELECTION)
+            .union(NodeFlags::SELECTION_INHIBITED);
+
+        let old_doc = old_parent.owner_doc();
+        old_doc.add_script_and_layout_blocker();
+        target_doc.add_script_and_layout_blocker();
+
+        let first = match nodes.first() {
+            Some(NodeOrString::Node(n)) => n,
+            _ => unreachable!(),
+        };
+        let last = match nodes.last() {
+            Some(NodeOrString::Node(n)) => n,
+            _ => unreachable!(),
+        };
+
+        // O(1) splice of the contiguous sibling slice out of `old_parent`.
+        let before_first = first.GetPreviousSibling();
+        let after_last = last.GetNextSibling();
+        match before_first {
+            None => old_parent.first_child.set(after_last.as_deref()),
+            Some(ref prev) => prev.next_sibling.set(after_last.as_deref()),
+        }
+        match after_last {
+            None => old_parent.last_child.set(before_first.as_deref()),
+            Some(ref next) => next.prev_sibling.set(before_first.as_deref()),
+        }
+        old_parent
+            .children_count
+            .set(old_parent.children_count.get() - nodes.len() as u32);
+
+        rooted_vec!(let mut added_nodes);
+        rooted_vec!(let mut to_unbind);
+        let mut has_shadow_or_custom = false;
+        let unregister_old_indexed_attrs =
+            old_parent.is_in_a_document_tree() && old_doc.has_indexed_attrs();
+        {
+            let no_gc = cx.no_gc();
+            for item in nodes {
+                let NodeOrString::Node(kid) = item else {
+                    unreachable!();
+                };
+                kid.prev_sibling.set(None);
+                kid.next_sibling.set(None);
+                kid.parent_node.set(None);
+                added_nodes.push(Dom::from_ref(&**kid));
+
+                for node in kid.traverse_preorder_unrooted(no_gc, ShadowIncluding::No) {
+                    node.set_flag(RESET_FLAGS, false);
+                    if matches!(node.type_id(), NodeTypeId::CharacterData(_)) {
+                        continue;
+                    }
+                    if let Some(element) = node.downcast::<Element>() {
+                        if unregister_old_indexed_attrs {
+                            old_doc.unregister_element_indexed_attrs(element);
+                        }
+                        let has_rare_data = element.rare_data().is_some();
+                        if element.shadow_root().is_some() ||
+                            element.get_custom_element_state() != CustomElementState::Uncustomized
+                        {
+                            has_shadow_or_custom = true;
+                        }
+                        if !has_rare_data &&
+                            Self::is_plain_html_element_without_tree_hooks(&node) &&
+                            !node.get_flag(NodeFlags::HAS_ACCESSKEY_ATTRIBUTE) &&
+                            !element.has_id_attribute()
+                        {
+                            continue;
+                        }
+                    }
+                    to_unbind.push(Dom::from_ref(&**node));
+                }
+            }
+        }
+
+        // Run `unbind_from_tree` while `owner_doc` is still `old_doc`.
+        if !to_unbind.is_empty() {
+            let unbind_ctx = UnbindContext::new(old_parent, after_last.as_deref());
+            let is_parent_connected = old_parent.is_connected();
+            let custom_element_reaction_stack = ScriptThread::custom_element_reaction_stack();
+            for node in to_unbind.iter() {
+                vtable_for(node).unbind_from_tree(cx, &unbind_ctx);
+                if is_parent_connected && let Some(element) = node.as_custom_element() {
+                    custom_element_reaction_stack.enqueue_callback_reaction(
+                        cx,
+                        &element,
+                        CallbackReaction::Disconnected,
+                        None,
+                    );
+                }
+                if has_shadow_or_custom &&
+                    let Some(shadow_root) =
+                        node.downcast::<Element>().and_then(Element::shadow_root)
+                {
+                    for shadow_node in shadow_root
+                        .upcast::<Node>()
+                        .traverse_preorder(ShadowIncluding::Yes)
+                    {
+                        shadow_node.set_flag(RESET_FLAGS, false);
+                        vtable_for(&shadow_node).unbind_from_tree(cx, &unbind_ctx);
+                        if is_parent_connected &&
+                            let Some(element) = shadow_node.as_custom_element()
+                        {
+                            custom_element_reaction_stack.enqueue_callback_reaction(
+                                cx,
+                                &element,
+                                CallbackReaction::Disconnected,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Transfer `owner_doc` to `target_doc` in one pass (handling attributes, registries,
+        // shadow roots, and cross-window observer counts if present).
+        let windows_differ = old_doc.window() != target_doc.window();
+        {
+            let no_gc = cx.no_gc();
+            let scope = if has_shadow_or_custom {
+                ShadowIncluding::Yes
+            } else {
+                ShadowIncluding::No
+            };
+            for kid in added_nodes.iter() {
+                for descendant in kid.traverse_preorder_unrooted(no_gc, scope) {
+                    if windows_differ {
+                        descendant.transfer_mutation_observer_counts(
+                            old_doc.window(),
+                            target_doc.window(),
+                        );
+                    }
+                    descendant.set_owner_doc(target_doc);
+                    if let Some(element) = descendant.downcast::<Element>() {
+                        for attribute in element.attrs().borrow().iter() {
+                            if let Some(attr) = attribute.as_attr() {
+                                attr.upcast::<Node>().set_owner_doc(target_doc);
+                            }
+                        }
+                        if (element.get_custom_element_state() != CustomElementState::Uncustomized ||
+                            element.rare_data().is_some()) &&
+                            element
+                                .custom_element_registry()
+                                .is_none_or(|registry| !registry.is_scoped())
+                        {
+                            element.set_custom_element_registry(
+                                target_doc
+                                    .effective_global_custom_element_registry()
+                                    .as_deref(),
+                                no_gc,
+                            );
+                        }
+                    } else if has_shadow_or_custom &&
+                        let Some(shadow_root) = descendant.downcast::<ShadowRoot>() &&
+                        shadow_root
+                            .custom_element_registry()
+                            .is_none_or(|registry| {
+                                CustomElementRegistry::is_a_global_element_registry(Some(&*registry))
+                            })
+                    {
+                        shadow_root.set_custom_element_registry(
+                            target_doc
+                                .effective_global_custom_element_registry()
+                                .as_deref(),
+                        );
+                    }
+                }
+            }
+        }
+
+        if has_shadow_or_custom {
+            for kid in added_nodes.iter() {
+                for descendant in kid.traverse_preorder(ShadowIncluding::Yes) {
+                    if let Some(element) = descendant.downcast::<Element>() &&
+                        element.is_custom()
+                    {
+                        ScriptThread::custom_element_reaction_stack().enqueue_callback_reaction(
+                            cx,
+                            element,
+                            CallbackReaction::Adopted(
+                                old_doc.clone(),
+                                DomRoot::from_ref(target_doc),
+                            ),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Invalidate `old_parent`'s live `childNodes` cache once.
+        vtable_for(old_parent).children_changed(cx, &ChildrenMutation::ReplaceAll);
+
+        old_doc.remove_script_and_layout_blocker(cx);
+        target_doc.remove_script_and_layout_blocker(cx);
+
+        Node::replace_all_from_detached_nodes(cx, added_nodes.as_ref_slice(), self);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-movebefore>
@@ -1925,34 +2425,11 @@ impl Node {
         // > a selectors string selectors against this, if the result is not an empty list; otherwise null.
         let selector_str = selectors.as_str(no_gc);
 
-        // O(1) fast path for simple unescaped ASCII `#id` selectors on Document or connected
-        // document-tree Element roots in non-quirks mode: look up directly via `document.id_map()`
-        // without cloning `Url`, cloning `SelectorList`, or entering Stylo selector matching.
-        if let Some(id) = parse_simple_ascii_id_selector(selector_str) {
-            if let Some(document) = self.downcast::<Document>() {
-                if document.quirks_mode() != QuirksMode::Quirks {
-                    return Ok(document
-                        .id_map()
-                        .get(no_gc, document.upcast(), &Atom::from(id)));
-                }
-            } else if self.is::<Element>() && self.is_in_a_document_tree() {
-                let document = self.owner_document_unrooted(no_gc);
-                if document.quirks_mode() != QuirksMode::Quirks {
-                    let elements =
-                        document
-                            .id_map()
-                            .get_all(no_gc, document.upcast(), &Atom::from(id));
-                    return Ok(elements
-                        .iter()
-                        .find(|el| {
-                            let el: &Element = el;
-                            el.upcast::<Node>()
-                                .ancestors_unrooted(no_gc)
-                                .any(|ancestor| std::ptr::eq(&**ancestor, self))
-                        })
-                        .map(|el| DomRoot::from_ref(&**el)));
-                }
-            }
+        // Fast paths for single simple unescaped ASCII selectors (`#id`, `.class`, `tag`,
+        // `[attr="val"]`): bypass `Url::clone()`, `id_map.resolve_all()`, `SELECTOR_CACHE`,
+        // and Stylo selector matching completely while preserving exact HTML/XML/Quirks semantics.
+        if let Some(simple) = parse_simple_ascii_selector(selector_str) {
+            return Ok(self.query_selector_simple(no_gc, simple));
         }
 
         let document = self.owner_document();
@@ -1974,6 +2451,143 @@ impl Node {
         Ok(first_matching_element.map(ServoDangerousStyleElement::rooted))
     }
 
+    fn query_selector_simple(
+        &self,
+        no_gc: &NoGC,
+        selector: SimpleAsciiSelector<'_>,
+    ) -> Option<DomRoot<Element>> {
+        let document = self.owner_document_unrooted(no_gc);
+        match selector {
+            SimpleAsciiSelector::Id(id) => {
+                if document.quirks_mode() != QuirksMode::Quirks {
+                    if let Some(doc) = self.downcast::<Document>() {
+                        return doc.id_map().get(no_gc, doc.upcast(), &Atom::from(id));
+                    }
+                    if self.is::<Element>() && self.is_in_a_document_tree() {
+                        let elements =
+                            document
+                                .id_map()
+                                .get_all(no_gc, document.upcast(), &Atom::from(id));
+                        return elements
+                            .iter()
+                            .find(|el| {
+                                let el: &Element = el;
+                                el.upcast::<Node>()
+                                    .ancestors_unrooted(no_gc)
+                                    .any(|ancestor| std::ptr::eq(&**ancestor, self))
+                            })
+                            .map(|el| DomRoot::from_ref(&**el));
+                    }
+                }
+                let is_quirks = document.quirks_mode() == QuirksMode::Quirks;
+                let id_atom = (!is_quirks).then(|| Atom::from(id));
+                self.traverse_preorder_unrooted(no_gc, ShadowIncluding::No)
+                    .skip(1)
+                    .find_map(|node| {
+                        let el = node.downcast::<Element>()?;
+                        el.get_id()
+                            .is_some_and(|el_id| match id_atom {
+                                Some(ref atom) => el_id == *atom,
+                                None => (&*el_id).eq_ignore_ascii_case(id),
+                            })
+                            .then(|| DomRoot::from_ref(&*el))
+                    })
+            },
+            SimpleAsciiSelector::Class(class) => {
+                let class_atom = Atom::from(class);
+                let case_sensitivity = if document.quirks_mode() == QuirksMode::Quirks {
+                    CaseSensitivity::AsciiCaseInsensitive
+                } else {
+                    CaseSensitivity::CaseSensitive
+                };
+                self.traverse_preorder_unrooted(no_gc, ShadowIncluding::No)
+                    .skip(1)
+                    .find_map(|node| {
+                        let el = node.downcast::<Element>()?;
+                        el.has_class(&class_atom, case_sensitivity)
+                            .then(|| DomRoot::from_ref(&*el))
+                    })
+            },
+            SimpleAsciiSelector::Tag(tag) => {
+                let is_html_doc = document.is_html_document();
+                let exact_local = LocalName::from(tag);
+                let lower_local = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+                    LocalName::from(tag.to_ascii_lowercase())
+                } else {
+                    exact_local.clone()
+                };
+                self.traverse_preorder_unrooted(no_gc, ShadowIncluding::No)
+                    .skip(1)
+                    .find_map(|node| {
+                        let el = node.downcast::<Element>()?;
+                        let matches = if is_html_doc && el.is_html_element() {
+                            *el.local_name() == lower_local
+                        } else {
+                            *el.local_name() == exact_local
+                        };
+                        matches.then(|| DomRoot::from_ref(&*el))
+                    })
+            },
+            SimpleAsciiSelector::AttrExact { name, value } => {
+                let is_html_doc = document.is_html_document();
+                let exact_local = LocalName::from(name);
+                let has_upper = name.bytes().any(|b| b.is_ascii_uppercase());
+                let lower_owned = has_upper.then(|| name.to_ascii_lowercase());
+                let lower_name = lower_owned.as_deref().unwrap_or(name);
+                let html_val_case_insensitive = is_html_case_insensitive_attr_value(lower_name);
+                if is_html_doc &&
+                    !has_upper &&
+                    !html_val_case_insensitive &&
+                    document.has_browsing_context() &&
+                    (self.is::<Document>() ||
+                        (self.is::<Element>() && self.is_in_a_document_tree())) &&
+                    let Some(elements) = document.lookup_indexed_attr(no_gc, &exact_local, value)
+                {
+                    if self.is::<Document>() {
+                        return elements.first().map(|el| DomRoot::from_ref(&**el));
+                    }
+                    return elements
+                        .iter()
+                        .find(|el| {
+                            let el: &Element = el;
+                            el.upcast::<Node>()
+                                .ancestors_unrooted(no_gc)
+                                .any(|ancestor| std::ptr::eq(&**ancestor, self))
+                        })
+                        .map(|el| DomRoot::from_ref(&**el));
+                }
+                let lower_local = if has_upper {
+                    LocalName::from(lower_name)
+                } else {
+                    exact_local.clone()
+                };
+                self.traverse_preorder_unrooted(no_gc, ShadowIncluding::No)
+                    .skip(1)
+                    .find_map(|node| {
+                        let el = node.downcast::<Element>()?;
+                        let (target_local, val_case_insensitive) =
+                            if is_html_doc && el.is_html_element() {
+                                (&lower_local, html_val_case_insensitive)
+                            } else {
+                                (&exact_local, false)
+                            };
+                        let matches = el.attrs().borrow().iter().any(|attr| {
+                            if attr.namespace() != &ns!() || attr.local_name() != target_local {
+                                return false;
+                            }
+                            let attr_val: &str = &**attr.value();
+                            if val_case_insensitive {
+                                attr_val.eq_ignore_ascii_case(value)
+                            } else {
+                                attr_val == value
+                            }
+                        });
+                        matches.then(|| DomRoot::from_ref(&*el))
+                    })
+            },
+        }
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-parentnode-queryselectorall>
     #[allow(unsafe_code)]
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
@@ -1984,6 +2598,180 @@ impl Node {
     ) -> Fallible<DomRoot<NodeList>> {
         // > The querySelectorAll(selectors) method steps are to return the static result of running scope-match
         // > a selectors string selectors against this.
+        if let Some(simple) = parse_simple_ascii_selector(selectors.as_str(cx.no_gc())) {
+            rooted_vec!(let mut matched);
+            {
+                let no_gc = cx.no_gc();
+                let document = self.owner_document_unrooted(no_gc);
+                match simple {
+                    SimpleAsciiSelector::Id(id) => {
+                        if document.quirks_mode() != QuirksMode::Quirks &&
+                            (self.is::<Document>() ||
+                                (self.is::<Element>() && self.is_in_a_document_tree()))
+                        {
+                            let elements = document.id_map().get_all(
+                                no_gc,
+                                document.upcast(),
+                                &Atom::from(id),
+                            );
+                            if self.is::<Document>() {
+                                for el in elements.iter() {
+                                    let el: &Element = el;
+                                    matched.push(Dom::from_ref(el.upcast::<Node>()));
+                                }
+                            } else {
+                                for el in elements.iter() {
+                                    let el: &Element = el;
+                                    let node = el.upcast::<Node>();
+                                    if node
+                                        .ancestors_unrooted(no_gc)
+                                        .any(|ancestor| std::ptr::eq(&**ancestor, self))
+                                    {
+                                        matched.push(Dom::from_ref(node));
+                                    }
+                                }
+                            }
+                        } else {
+                            let is_quirks = document.quirks_mode() == QuirksMode::Quirks;
+                            let id_atom = (!is_quirks).then(|| Atom::from(id));
+                            for node in
+                                self.traverse_preorder_unrooted(no_gc, ShadowIncluding::No).skip(1)
+                            {
+                                if let Some(el) = node.downcast::<Element>() &&
+                                    el.get_id().is_some_and(|el_id| match id_atom {
+                                        Some(ref atom) => el_id == *atom,
+                                        None => (&*el_id).eq_ignore_ascii_case(id),
+                                    })
+                                {
+                                    matched.push(Dom::from_ref(&**node));
+                                }
+                            }
+                        }
+                    },
+                    SimpleAsciiSelector::Class(class) => {
+                        let class_atom = Atom::from(class);
+                        let case_sensitivity = if document.quirks_mode() == QuirksMode::Quirks {
+                            CaseSensitivity::AsciiCaseInsensitive
+                        } else {
+                            CaseSensitivity::CaseSensitive
+                        };
+                        for node in
+                            self.traverse_preorder_unrooted(no_gc, ShadowIncluding::No).skip(1)
+                        {
+                            if let Some(el) = node.downcast::<Element>() &&
+                                el.has_class(&class_atom, case_sensitivity)
+                            {
+                                matched.push(Dom::from_ref(&**node));
+                            }
+                        }
+                    },
+                    SimpleAsciiSelector::Tag(tag) => {
+                        let is_html_doc = document.is_html_document();
+                        let exact_local = LocalName::from(tag);
+                        let lower_local = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+                            LocalName::from(tag.to_ascii_lowercase())
+                        } else {
+                            exact_local.clone()
+                        };
+                        for node in
+                            self.traverse_preorder_unrooted(no_gc, ShadowIncluding::No).skip(1)
+                        {
+                            if let Some(el) = node.downcast::<Element>() {
+                                let matches = if is_html_doc && el.is_html_element() {
+                                    *el.local_name() == lower_local
+                                } else {
+                                    *el.local_name() == exact_local
+                                };
+                                if matches {
+                                    matched.push(Dom::from_ref(&**node));
+                                }
+                            }
+                        }
+                    },
+                    SimpleAsciiSelector::AttrExact { name, value } => {
+                        let is_html_doc = document.is_html_document();
+                        let exact_local = LocalName::from(name);
+                        let has_upper = name.bytes().any(|b| b.is_ascii_uppercase());
+                        let lower_owned = has_upper.then(|| name.to_ascii_lowercase());
+                        let lower_name = lower_owned.as_deref().unwrap_or(name);
+                        let html_val_case_insensitive =
+                            is_html_case_insensitive_attr_value(lower_name);
+                        let handled_by_index = if is_html_doc &&
+                            !has_upper &&
+                            !html_val_case_insensitive &&
+                            document.has_browsing_context() &&
+                            (self.is::<Document>() ||
+                                (self.is::<Element>() && self.is_in_a_document_tree())) &&
+                            let Some(elements) =
+                                document.lookup_indexed_attr(no_gc, &exact_local, value)
+                        {
+                            if self.is::<Document>() {
+                                for el in elements.iter() {
+                                    let el: &Element = el;
+                                    matched.push(Dom::from_ref(el.upcast::<Node>()));
+                                }
+                            } else {
+                                for el in elements.iter() {
+                                    let el: &Element = el;
+                                    let node = el.upcast::<Node>();
+                                    if node
+                                        .ancestors_unrooted(no_gc)
+                                        .any(|ancestor| std::ptr::eq(&**ancestor, self))
+                                    {
+                                        matched.push(Dom::from_ref(node));
+                                    }
+                                }
+                            }
+                            true
+                        } else {
+                            false
+                        };
+                        if !handled_by_index {
+                            let lower_local = if has_upper {
+                                LocalName::from(lower_name)
+                            } else {
+                                exact_local.clone()
+                            };
+                            for node in
+                                self.traverse_preorder_unrooted(no_gc, ShadowIncluding::No).skip(1)
+                            {
+                                if let Some(el) = node.downcast::<Element>() {
+                                    let (target_local, val_case_insensitive) =
+                                        if is_html_doc && el.is_html_element() {
+                                            (&lower_local, html_val_case_insensitive)
+                                        } else {
+                                            (&exact_local, false)
+                                        };
+                                    let matches = el.attrs().borrow().iter().any(|attr| {
+                                        if attr.namespace() != &ns!() ||
+                                            attr.local_name() != target_local
+                                        {
+                                            return false;
+                                        }
+                                        let attr_val: &str = &**attr.value();
+                                        if val_case_insensitive {
+                                            attr_val.eq_ignore_ascii_case(value)
+                                        } else {
+                                            attr_val == value
+                                        }
+                                    });
+                                    if matches {
+                                        matched.push(Dom::from_ref(&**node));
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+            let window = self.owner_window();
+            return Ok(NodeList::new_simple_list_slice(
+                cx,
+                &window,
+                matched.as_ref_slice(),
+            ));
+        }
+
         let document = self.owner_document();
         let document_url = document.url().get_arc();
 
@@ -2872,6 +3660,23 @@ impl Node {
         }
     }
 
+    /// Transfer active `MutationObserver` per-type counts for `self` when moving between
+    /// documents belonging to different `Window`s.
+    fn transfer_mutation_observer_counts(&self, old_window: &Window, new_window: &Window) {
+        let (mut child_list, mut attributes, mut character_data) = (0i32, 0i32, 0i32);
+        if let Some(observers) = self.registered_mutation_observers() {
+            for registered in observers.iter() {
+                child_list += i32::from(registered.options.child_list);
+                attributes += i32::from(registered.options.attributes);
+                character_data += i32::from(registered.options.character_data);
+            }
+        }
+        if child_list != 0 || attributes != 0 || character_data != 0 {
+            old_window.adjust_mutation_observer_counts(-child_list, -attributes, -character_data);
+            new_window.adjust_mutation_observer_counts(child_list, attributes, character_data);
+        }
+    }
+
     /// <https://dom.spec.whatwg.org/#concept-node-adopt>
     pub(crate) fn adopt(cx: &mut JSContext, node: &Node, document: &Document) {
         document.add_script_and_layout_blocker();
@@ -2887,8 +3692,13 @@ impl Node {
         // of node’s shadow-including inclusive descendants, in shadow-including
         // tree order:
         if &*old_doc != document {
+            let windows_differ = old_doc.window() != document.window();
             rooted_vec!(let nodes <- node.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes).map(|node| Dom::from_ref(&**node)));
             for descendant in nodes.iter() {
+                if windows_differ {
+                    descendant
+                        .transfer_mutation_observer_counts(old_doc.window(), document.window());
+                }
                 // Step 3.1. Set inclusiveDescendant’s node document to document.
                 descendant.set_owner_doc(document);
 
@@ -3559,9 +4369,12 @@ impl Node {
         rooted_vec!(let removed_nodes <- parent.children_unrooted(cx.no_gc()).map(|node| Dom::from_ref(&**node)));
 
         // Step 5. Remove all parent’s children, in tree order, with suppressObservers set to true.
-        for child in &*removed_nodes {
-            Node::remove(cx, child, parent, SuppressObserver::Suppressed);
-        }
+        Self::remove_children_suppressed_with_blocker_held(
+            cx,
+            parent,
+            &document,
+            removed_nodes.as_ref_slice(),
+        );
 
         // Step 6. Insert all new children directly into parent with suppressObservers set to true.
         if !added_nodes.is_empty() {
@@ -3591,6 +4404,68 @@ impl Node {
         }
 
         document.remove_script_and_layout_blocker(cx);
+    }
+
+    /// Remove a slice of direct children from `parent` with `SuppressObserver::Suppressed`
+    /// while the caller already holds `document.add_script_and_layout_blocker()`.
+    /// Hoists blocker push/pop, empty-selection / empty-live-ranges checks, shadow-slot checks,
+    /// and skips unused `old_previous_sibling`/`old_next_sibling` lookups.
+    fn remove_children_suppressed_with_blocker_held(
+        cx: &mut JSContext,
+        parent: &Node,
+        document: &Document,
+        removed_nodes: &[&Node],
+    ) {
+        let has_selection = document.selection().is_some();
+        let has_live_ranges = !document.live_ranges().is_empty();
+        let parent_slot = if parent.is_in_a_shadow_tree() {
+            parent.downcast::<HTMLSlotElement>()
+        } else {
+            None
+        };
+
+        for &child in removed_nodes {
+            debug_assert!(
+                child
+                    .GetParentNode()
+                    .is_some_and(|node_parent| &*node_parent == parent)
+            );
+
+            if has_selection || has_live_ranges {
+                let mut cached_index = None;
+                let mut lazy_index = || *cached_index.get_or_insert_with(|| child.index());
+                if let Some(selection) = document.selection() {
+                    selection.pre_remove_steps(child, parent, &mut lazy_index);
+                }
+                if has_live_ranges {
+                    document.live_range_pre_remove_steps(
+                        cx.no_gc(),
+                        child,
+                        parent,
+                        &mut lazy_index,
+                    );
+                }
+            }
+
+            let has_slot_descendant = parent.remove_child(cx, child);
+
+            if let Some(slot) = child.assigned_slot() {
+                slot.assign_slottables(cx);
+            }
+
+            if let Some(slot_element) = parent_slot &&
+                !slot_element.has_assigned_nodes()
+            {
+                slot_element.signal_a_slot_change(cx);
+            }
+
+            if has_slot_descendant {
+                parent
+                    .GetRootNode(&GetRootNodeOptions::empty())
+                    .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+                child.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
+            }
+        }
     }
 
     /// Replace all children of `parent` directly with the children of a detached, never-exposed
@@ -3697,9 +4572,12 @@ impl Node {
             let added_nodes = added_nodes.as_ref_slice();
 
             // Step 5. Remove all parent’s children, in tree order, with suppressObservers set to true.
-            for child in &*removed_nodes {
-                Node::remove(cx, child, parent, SuppressObserver::Suppressed);
-            }
+            Self::remove_children_suppressed_with_blocker_held(
+                cx,
+                parent,
+                &document,
+                removed_nodes.as_ref_slice(),
+            );
 
             // Step 6. Insert fragment into parent before null with suppressObservers set to true.
             Node::insert(cx, fragment, parent, None, SuppressObserver::Suppressed);
@@ -3724,9 +4602,12 @@ impl Node {
             };
 
             // Step 5. Remove all parent’s children, in tree order, with suppressObservers set to true.
-            for child in &*removed_nodes {
-                Node::remove(cx, child, parent, SuppressObserver::Suppressed);
-            }
+            Self::remove_children_suppressed_with_blocker_held(
+                cx,
+                parent,
+                &document,
+                removed_nodes.as_ref_slice(),
+            );
 
             // Step 6. If node is non-null, then insert node into parent before null with suppressObservers set to true.
             if let Some(node) = node {
@@ -3807,10 +4688,9 @@ impl Node {
         );
 
         // Step 3. Run the live range pre-remove steps.
-        let mut cached_index = None;
-        {
+        if document.selection().is_some() || !document.live_ranges().is_empty() {
+            let mut cached_index = None;
             let mut lazy_index = || *cached_index.get_or_insert_with(|| node.index());
-            let document = parent.owner_doc_unrooted(cx.no_gc());
             if let Some(selection) = document.selection() {
                 selection.pre_remove_steps(node, parent, &mut lazy_index);
             }
@@ -3819,11 +4699,11 @@ impl Node {
 
         // TODO: Step 4. Pre-removing steps for node iterators
 
-        // Step 5.
-        let old_previous_sibling = node.GetPreviousSibling();
-
-        // Step 6.
-        let old_next_sibling = node.GetNextSibling();
+        // Steps 5 & 6. Only needed when observers are unsuppressed.
+        let (old_previous_sibling, old_next_sibling) = match suppress_observers {
+            SuppressObserver::Unsuppressed => (node.GetPreviousSibling(), node.GetNextSibling()),
+            SuppressObserver::Suppressed => (None, None),
+        };
 
         // Step 7. Remove node from its parent's children.
         // Step 11-14. Run removing steps and enqueue disconnected custom element reactions for the subtree.
@@ -5364,27 +6244,177 @@ enum MoveOrInsert {
     Insert,
 }
 
-/// If `selector` is a single simple unescaped ASCII `#id` selector (a valid CSS
-/// `<id-selector>` with an unescaped ASCII `<ident-token>`), returns the `id` slice.
+enum SimpleAsciiSelector<'a> {
+    Id(&'a str),
+    Class(&'a str),
+    Tag(&'a str),
+    AttrExact { name: &'a str, value: &'a str },
+}
+
 #[inline]
-fn parse_simple_ascii_id_selector(selector: &str) -> Option<&str> {
-    let bytes = selector.as_bytes();
-    let id = bytes.strip_prefix(b"#")?;
-    let (&first, rest) = id.split_first()?;
+fn is_css_ascii_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
+}
+
+#[inline]
+fn trim_css_ascii_whitespace(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && is_css_ascii_whitespace(bytes[start]) {
+        start += 1;
+    }
+    while end > start && is_css_ascii_whitespace(bytes[end - 1]) {
+        end -= 1;
+    }
+    &s[start..end]
+}
+
+#[inline]
+fn is_valid_simple_ascii_ident(ident: &str) -> bool {
+    let bytes = ident.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
     let valid_start = match first {
         b'A'..=b'Z' | b'a'..=b'z' | b'_' => true,
         b'-' => matches!(rest.first(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'-')),
         _ => false,
     };
-    if !valid_start {
-        return None;
+    valid_start &&
+        rest.iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// If `selector` is a single simple unescaped ASCII `#id`, `.class`, `tag`, or `[attr="val"]` /
+/// `[attr='val']` selector, returns the parsed [`SimpleAsciiSelector`]. Anything else (including
+/// invalid syntax, escapes, combinators, pseudo-classes, comma lists, or case flags) returns
+/// `None` so Stylo handles it.
+#[inline]
+fn parse_simple_ascii_selector(selector: &str) -> Option<SimpleAsciiSelector<'_>> {
+    let s = trim_css_ascii_whitespace(selector);
+    let bytes = s.as_bytes();
+    let &first = bytes.first()?;
+    match first {
+        b'#' => {
+            let id = &s[1..];
+            is_valid_simple_ascii_ident(id).then_some(SimpleAsciiSelector::Id(id))
+        },
+        b'.' => {
+            let class = &s[1..];
+            is_valid_simple_ascii_ident(class).then_some(SimpleAsciiSelector::Class(class))
+        },
+        b'[' => {
+            if bytes.last() != Some(&b']') {
+                return None;
+            }
+            let inner = trim_css_ascii_whitespace(&s[1..bytes.len() - 1]);
+            let ib = inner.as_bytes();
+            let mut pos = 0;
+            while pos < ib.len() &&
+                (ib[pos].is_ascii_alphanumeric() || ib[pos] == b'_' || ib[pos] == b'-')
+            {
+                pos += 1;
+            }
+            let name = &inner[..pos];
+            if !is_valid_simple_ascii_ident(name) {
+                return None;
+            }
+            while pos < ib.len() && is_css_ascii_whitespace(ib[pos]) {
+                pos += 1;
+            }
+            if pos >= ib.len() || ib[pos] != b'=' {
+                return None;
+            }
+            pos += 1;
+            while pos < ib.len() && is_css_ascii_whitespace(ib[pos]) {
+                pos += 1;
+            }
+            if pos >= ib.len() {
+                return None;
+            }
+            let quote = ib[pos];
+            if quote != b'"' && quote != b'\'' {
+                return None;
+            }
+            pos += 1;
+            let val_start = pos;
+            while pos < ib.len() {
+                let b = ib[pos];
+                if b == quote {
+                    // Reject anything after the closing quote (e.g. `i`/`s` flags or trailing junk).
+                    if pos + 1 != ib.len() {
+                        return None;
+                    }
+                    return Some(SimpleAsciiSelector::AttrExact {
+                        name,
+                        value: &inner[val_start..pos],
+                    });
+                }
+                // Bail on CSS escapes or unescaped newlines.
+                if matches!(b, b'\\' | b'\n' | b'\r' | b'\x0c') {
+                    return None;
+                }
+                pos += 1;
+            }
+            None
+        },
+        _ => is_valid_simple_ascii_ident(s).then_some(SimpleAsciiSelector::Tag(s)),
     }
-    if rest
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        Some(&selector[1..])
-    } else {
-        None
-    }
+}
+
+/// HTML attribute names whose values are matched ASCII case-insensitively in attribute selectors
+/// on HTML elements in HTML documents.
+/// <https://html.spec.whatwg.org/multipage/semantics-other.html#case-sensitivity-of-selectors>
+#[inline]
+fn is_html_case_insensitive_attr_value(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "accept" |
+            "accept-charset" |
+            "align" |
+            "alink" |
+            "axis" |
+            "bgcolor" |
+            "charset" |
+            "checked" |
+            "clear" |
+            "codetype" |
+            "color" |
+            "compact" |
+            "declare" |
+            "defer" |
+            "dir" |
+            "direction" |
+            "disabled" |
+            "enctype" |
+            "face" |
+            "frame" |
+            "hreflang" |
+            "http-equiv" |
+            "lang" |
+            "language" |
+            "link" |
+            "media" |
+            "method" |
+            "multiple" |
+            "nohref" |
+            "noresize" |
+            "noshade" |
+            "nowrap" |
+            "readonly" |
+            "rel" |
+            "rev" |
+            "rules" |
+            "scope" |
+            "scrolling" |
+            "selected" |
+            "shape" |
+            "target" |
+            "text" |
+            "type" |
+            "valign" |
+            "valuetype" |
+            "vlink"
+    )
 }

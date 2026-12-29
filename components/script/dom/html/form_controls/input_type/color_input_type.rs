@@ -160,7 +160,7 @@ impl ColorInputType {
 }
 
 impl SpecificInputType for ColorInputType {
-    fn text_input_widget(&self) -> Option<&DomRefCell<TextInputWidget>> {
+    fn text_input_widget(&self) -> Option<&TextInputWidget> {
         None
     }
 

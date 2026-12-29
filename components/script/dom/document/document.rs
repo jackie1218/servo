@@ -452,6 +452,26 @@ pub(crate) struct NavigationTiming {
     pub(crate) top_level_dom_complete: Cell<Option<CrossProcessInstant>>,
 }
 
+const MAX_INDEXED_ATTR_NAMES: usize = 4;
+const MAX_INDEXED_ATTR_ELEMENTS: usize = 4096;
+
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct AttrValueBucket {
+    elements: Vec<Dom<Element>>,
+    tree_order_dirty: bool,
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+enum AttrIndexState {
+    Indexed {
+        values: HashMapTracedValues<String, AttrValueBucket>,
+        total_elements: usize,
+    },
+    Skipped,
+}
+
 /// <https://dom.spec.whatwg.org/#document>
 #[dom_struct]
 pub(crate) struct Document {
@@ -466,6 +486,7 @@ pub(crate) struct Document {
     encoding: Cell<&'static Encoding>,
     has_browsing_context: bool,
     is_html_document: bool,
+    userscripts_loaded: Cell<bool>,
     #[no_trace]
     activity: Cell<DocumentActivity>,
     /// <https://html.spec.whatwg.org/multipage/#the-document%27s-address>
@@ -487,6 +508,8 @@ pub(crate) struct Document {
     embedder_controls: DocumentEmbedderControls,
     id_map: TreeOrderedIndexMap,
     name_map: TreeOrderedIndexMap,
+    has_indexed_attrs: Cell<bool>,
+    indexed_attrs: DomRefCell<HashMapTracedValues<LocalName, AttrIndexState, FxBuildHasher>>,
     tag_map: DomRefCell<HashMapTracedValues<LocalName, Dom<HTMLCollection>, FxBuildHasher>>,
     tagns_map: DomRefCell<HashMapTracedValues<QualName, Dom<HTMLCollection>, FxBuildHasher>>,
     classes_map: DomRefCell<HashMapTracedValues<Vec<Atom>, Dom<HTMLCollection>, FxBuildHasher>>,
@@ -1276,6 +1299,295 @@ impl Document {
     #[inline]
     pub(crate) fn has_browsing_context(&self) -> bool {
         self.has_browsing_context
+    }
+
+    #[inline]
+    pub(crate) fn userscripts_loaded(&self) -> bool {
+        self.userscripts_loaded.get()
+    }
+
+    #[inline]
+    pub(crate) fn mark_userscripts_loaded(&self) {
+        self.userscripts_loaded.set(true);
+    }
+
+    #[inline]
+    pub(crate) fn has_indexed_attrs(&self) -> bool {
+        self.has_indexed_attrs.get()
+    }
+
+    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
+    fn insert_into_attr_index_state(
+        state: &mut AttrIndexState,
+        element: &Element,
+        attr_val: &str,
+    ) -> bool {
+        let AttrIndexState::Indexed {
+            values,
+            total_elements,
+        } = state
+        else {
+            return false;
+        };
+        if *total_elements >= MAX_INDEXED_ATTR_ELEMENTS {
+            *state = AttrIndexState::Skipped;
+            return true;
+        }
+        *total_elements += 1;
+        if let Some(bucket) = values.get_mut(attr_val) {
+            debug_assert!(
+                !bucket
+                    .elements
+                    .iter()
+                    .any(|el| std::ptr::eq(&**el, element))
+            );
+            bucket.elements.push(Dom::from_ref(element));
+            if bucket.elements.len() > 1 {
+                bucket.tree_order_dirty = true;
+            }
+        } else {
+            values.insert(
+                attr_val.to_owned(),
+                AttrValueBucket {
+                    elements: vec![Dom::from_ref(element)],
+                    tree_order_dirty: false,
+                },
+            );
+        }
+        false
+    }
+
+    fn remove_from_attr_index_state(
+        state: &mut AttrIndexState,
+        element: &Element,
+        attr_val: &str,
+    ) {
+        let AttrIndexState::Indexed {
+            values,
+            total_elements,
+        } = state
+        else {
+            return;
+        };
+        let remove_bucket = if let Some(bucket) = values.get_mut(attr_val) {
+            if let Some(pos) = bucket
+                .elements
+                .iter()
+                .position(|el| std::ptr::eq(&**el, element))
+            {
+                *total_elements = total_elements.saturating_sub(1);
+                if pos + 1 == bucket.elements.len() {
+                    bucket.elements.pop();
+                } else {
+                    bucket.elements.swap_remove(pos);
+                    if bucket.elements.len() > 1 {
+                        bucket.tree_order_dirty = true;
+                    }
+                }
+            }
+            bucket.elements.is_empty()
+        } else {
+            false
+        };
+        if remove_bucket {
+            values.remove(attr_val);
+        }
+    }
+
+    pub(crate) fn register_element_indexed_attrs(&self, element: &Element) {
+        if !self.has_indexed_attrs.get() {
+            return;
+        }
+        let attrs = element.attrs().borrow();
+        if attrs.is_empty() {
+            return;
+        }
+        let mut map = self.indexed_attrs.borrow_mut();
+        let mut transitioned_to_skipped = false;
+        for attr in attrs.iter() {
+            if attr.namespace() != &ns!() {
+                continue;
+            }
+            let Some(state) = map.get_mut(attr.local_name()) else {
+                continue;
+            };
+            if Self::insert_into_attr_index_state(state, element, &attr.value()) {
+                transitioned_to_skipped = true;
+            }
+        }
+        if transitioned_to_skipped {
+            self.has_indexed_attrs
+                .set(map.values().any(|s| matches!(s, AttrIndexState::Indexed { .. })));
+        }
+    }
+
+    pub(crate) fn unregister_element_indexed_attrs(&self, element: &Element) {
+        if !self.has_indexed_attrs.get() {
+            return;
+        }
+        let attrs = element.attrs().borrow();
+        if attrs.is_empty() {
+            return;
+        }
+        let mut map = self.indexed_attrs.borrow_mut();
+        for attr in attrs.iter() {
+            if attr.namespace() != &ns!() {
+                continue;
+            }
+            let Some(state) = map.get_mut(attr.local_name()) else {
+                continue;
+            };
+            Self::remove_from_attr_index_state(state, element, &attr.value());
+        }
+    }
+
+    pub(crate) fn update_indexed_attr(
+        &self,
+        element: &Element,
+        local_name: &LocalName,
+        old_val: Option<&str>,
+        new_val: Option<&str>,
+    ) {
+        if !self.has_indexed_attrs.get() || old_val == new_val {
+            return;
+        }
+        let mut map = self.indexed_attrs.borrow_mut();
+        let Some(state) = map.get_mut(local_name) else {
+            return;
+        };
+        if let Some(old) = old_val {
+            Self::remove_from_attr_index_state(state, element, old);
+        }
+        if let Some(new) = new_val &&
+            Self::insert_into_attr_index_state(state, element, new)
+        {
+            self.has_indexed_attrs
+                .set(map.values().any(|s| matches!(s, AttrIndexState::Indexed { .. })));
+        }
+    }
+
+    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
+    pub(crate) fn lookup_indexed_attr<'a>(
+        &'a self,
+        no_gc: &NoGC,
+        attr_local: &LocalName,
+        value: &str,
+    ) -> Option<Ref<'a, [Dom<Element>]>> {
+        {
+            let map = self.indexed_attrs.borrow();
+            if let Some(state) = map.get(attr_local) {
+                match state {
+                    AttrIndexState::Skipped => return None,
+                    AttrIndexState::Indexed { values, .. } => {
+                        let needs_sort = values
+                            .get(value)
+                            .is_some_and(|b| b.tree_order_dirty && b.elements.len() > 1);
+                        if !needs_sort {
+                            return Some(Ref::map(map, |map| match map.get(attr_local) {
+                                Some(AttrIndexState::Indexed { values, .. }) => values
+                                    .get(value)
+                                    .map(|bucket| bucket.elements.as_slice())
+                                    .unwrap_or(&[]),
+                                _ => &[],
+                            }));
+                        }
+                    },
+                }
+            }
+        }
+
+        {
+            let mut map = self.indexed_attrs.borrow_mut();
+            if !map.contains_key(attr_local) {
+                if map.0.len() >= MAX_INDEXED_ATTR_NAMES {
+                    return None;
+                }
+                let state = map
+                    .entry(attr_local.clone())
+                    .or_insert_with(|| AttrIndexState::Indexed {
+                        values: HashMapTracedValues::default(),
+                        total_elements: 0,
+                    });
+                if let AttrIndexState::Indexed {
+                    values,
+                    total_elements,
+                } = state
+                {
+                    let mut exceeded = false;
+                    for node in self
+                        .upcast::<Node>()
+                        .traverse_preorder_unrooted(no_gc, ShadowIncluding::No)
+                        .skip(1)
+                    {
+                        let Some(el) = node.downcast::<Element>() else {
+                            continue;
+                        };
+                        let attrs = el.attrs().borrow();
+                        let Some(attr) = attrs
+                            .iter()
+                            .find(|a| a.namespace() == &ns!() && a.local_name() == attr_local)
+                        else {
+                            continue;
+                        };
+                        if *total_elements >= MAX_INDEXED_ATTR_ELEMENTS {
+                            exceeded = true;
+                            break;
+                        }
+                        *total_elements += 1;
+                        let attr_value = attr.value();
+                        let attr_val: &str = &attr_value;
+                        if let Some(bucket) = values.get_mut(attr_val) {
+                            bucket.elements.push(Dom::from_ref(el));
+                        } else {
+                            values.insert(
+                                attr_val.to_owned(),
+                                AttrValueBucket {
+                                    elements: vec![Dom::from_ref(el)],
+                                    tree_order_dirty: false,
+                                },
+                            );
+                        }
+                    }
+                    if exceeded {
+                        *state = AttrIndexState::Skipped;
+                    } else {
+                        self.has_indexed_attrs.set(true);
+                    }
+                }
+            }
+
+            if let Some(AttrIndexState::Indexed { values, .. }) = map.get_mut(attr_local) &&
+                let Some(bucket) = values.get_mut(value) &&
+                bucket.tree_order_dirty &&
+                bucket.elements.len() > 1
+            {
+                bucket.elements.sort_by(|a, b| {
+                    let a_el: &Element = a;
+                    let b_el: &Element = b;
+                    if std::ptr::eq(a_el, b_el) {
+                        Ordering::Equal
+                    } else if a_el.upcast::<Node>().is_before(no_gc, b_el.upcast::<Node>()) {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                });
+                bucket.tree_order_dirty = false;
+            }
+        }
+
+        let map = self.indexed_attrs.borrow();
+        match map.get(attr_local) {
+            Some(AttrIndexState::Indexed { .. }) => {},
+            _ => return None,
+        }
+        Some(Ref::map(map, |map| match map.get(attr_local) {
+            Some(AttrIndexState::Indexed { values, .. }) => values
+                .get(value)
+                .map(|bucket| bucket.elements.as_slice())
+                .unwrap_or(&[]),
+            _ => &[],
+        }))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-document-bc>
@@ -2533,6 +2845,13 @@ impl Document {
     /// Step 8 of <https://html.spec.whatwg.org/multipage/#the-end>
     /// <https://html.spec.whatwg.org/multipage/#delay-the-load-event>
     pub(crate) fn finish_load(&self, load: LoadType, cx: &mut JSContext) {
+        // Inactive documents without a browsing context (e.g. `DOMParser`) do not have
+        // a PageSource load or browsing-context load event lifecycle.
+        if !self.has_browsing_context {
+            let _ = self.loader.borrow_mut().finish_load_if_present(&load);
+            return;
+        }
+
         // This does not delay the load event anymore.
         debug!("Document {:?} got finish_load: {:?}", self.url(), load);
         self.loader.borrow_mut().finish_load(&load);
@@ -3567,14 +3886,19 @@ impl Document {
     }
 
     pub(crate) fn mark_canvas_as_dirty(&self, canvas: &Dom<HTMLCanvasElement>) {
+        self.mark_canvas_ref_as_dirty(canvas);
+    }
+
+    pub(crate) fn mark_canvas_ref_as_dirty(&self, canvas: &HTMLCanvasElement) {
+        canvas.note_drawn();
         let mut dirty_canvases = self.dirty_canvases.borrow_mut();
         if dirty_canvases
             .iter()
-            .any(|dirty_canvas| dirty_canvas == canvas)
+            .any(|dirty_canvas| std::ptr::eq(&**dirty_canvas, canvas))
         {
             return;
         }
-        dirty_canvases.push(canvas.clone());
+        dirty_canvases.push(Dom::from_ref(canvas));
     }
 
     /// Whether or not this [`Document`] needs a rendering update, due to changed
@@ -3611,6 +3935,9 @@ impl Document {
             return true;
         }
         if self.window().has_pending_media_query_evaluation() {
+            return true;
+        }
+        if self.window().has_pending_svg_serializations() {
             return true;
         }
         if self
@@ -3665,11 +3992,12 @@ impl Document {
         let current_rendering_epoch = self.current_rendering_epoch.get();
 
         // All dirty canvases are flushed before updating the rendering.
+        let no_gc = cx.no_gc();
         let pending_canvases: Vec<_> = self
             .dirty_canvases
             .borrow_mut()
             .drain(..)
-            .filter_map(|canvas| canvas.update_rendering(current_rendering_epoch))
+            .filter_map(|canvas| canvas.update_rendering(no_gc, current_rendering_epoch))
             .collect();
 
         // The renderer should wait to display the frame until all canvas images are
@@ -3693,6 +4021,7 @@ impl Document {
         }
 
         let (reflow_phases, statistics) = self.window().reflow(cx, ReflowGoal::UpdateTheRendering);
+        self.window().flush_pending_caret_scrolls(cx);
         let phases = phases.union(reflow_phases);
 
         self.window().paint_api().update_epoch(
@@ -4644,9 +4973,12 @@ impl Document {
             embedder_controls: DocumentEmbedderControls::new(window),
             id_map: TreeOrderedIndexMap::id(),
             name_map: TreeOrderedIndexMap::name(),
+            has_indexed_attrs: Cell::new(false),
+            indexed_attrs: DomRefCell::new(HashMapTracedValues::new_fx()),
             // https://dom.spec.whatwg.org/#concept-document-encoding
             encoding: Cell::new(encoding),
             is_html_document: is_html_document == IsHTMLDocument::HTMLDocument,
+            userscripts_loaded: Cell::new(false),
             activity: Cell::new(activity),
             tag_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             tagns_map: DomRefCell::new(HashMapTracedValues::new_fx()),

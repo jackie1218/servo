@@ -4,7 +4,6 @@
 use bitflags::bitflags;
 use embedder_traits::InputMethodType;
 use js::context::{JSContext, NoGC};
-use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElementMethods;
 use script_bindings::domstring::DOMString;
 use script_bindings::root::DomRoot;
@@ -109,13 +108,13 @@ pub(crate) enum InputType {
     Email(EmailInputType),
 
     /// <https://html.spec.whatwg.org/multipage/#file-upload-state-(type=file)>
-    File(FileInputType),
+    File(Box<FileInputType>),
 
     /// <https://html.spec.whatwg.org/multipage/#hidden-state-(type=hidden)>
     Hidden(HiddenInputType),
 
     /// <https://html.spec.whatwg.org/multipage/#image-button-state-(type=image)>
-    Image(ImageInputType),
+    Image(Box<ImageInputType>),
 
     /// <https://html.spec.whatwg.org/multipage/#month-state-(type=month)>
     Month(MonthInputType),
@@ -130,7 +129,7 @@ pub(crate) enum InputType {
     Radio(RadioInputType),
 
     /// <https://html.spec.whatwg.org/multipage/#range-state-(type=range)>
-    Range(RangeInputType),
+    Range(Box<RangeInputType>),
 
     /// <https://html.spec.whatwg.org/multipage/#reset-button-state-(type=reset)>
     Reset(ResetInputType),
@@ -200,6 +199,32 @@ impl InputActivationType {
 
 impl InputType {
     pub(crate) fn new_from_atom(value: &Atom) -> Self {
+        match *value {
+            atom!("text") => return InputType::Text(Default::default()),
+            atom!("checkbox") => return InputType::Checkbox(Default::default()),
+            atom!("hidden") => return InputType::Hidden(Default::default()),
+            atom!("button") => return InputType::Button(Default::default()),
+            atom!("submit") => return InputType::Submit(Default::default()),
+            atom!("radio") => return InputType::Radio(Default::default()),
+            atom!("password") => return InputType::Password(Default::default()),
+            atom!("email") => return InputType::Email(Default::default()),
+            atom!("number") => return InputType::Number(Default::default()),
+            atom!("search") => return InputType::Search(Default::default()),
+            atom!("tel") => return InputType::Tel(Default::default()),
+            atom!("url") => return InputType::Url(Default::default()),
+            atom!("date") => return InputType::Date(Default::default()),
+            atom!("time") => return InputType::Time(Default::default()),
+            atom!("datetime-local") => return InputType::DatetimeLocal(Default::default()),
+            atom!("month") => return InputType::Month(Default::default()),
+            atom!("week") => return InputType::Week(Default::default()),
+            atom!("color") => return InputType::Color(Default::default()),
+            atom!("file") => return InputType::File(Box::default()),
+            atom!("image") => return InputType::Image(Box::default()),
+            atom!("range") => return InputType::Range(Box::default()),
+            atom!("reset") => return InputType::Reset(Default::default()),
+            _ => {},
+        }
+
         if value.eq_ignore_ascii_case(&atom!("button")) {
             InputType::Button(Default::default())
         } else if value.eq_ignore_ascii_case(&atom!("checkbox")) {
@@ -213,11 +238,11 @@ impl InputType {
         } else if value.eq_ignore_ascii_case(&atom!("email")) {
             InputType::Email(Default::default())
         } else if value.eq_ignore_ascii_case(&atom!("file")) {
-            InputType::File(Default::default())
+            InputType::File(Box::default())
         } else if value.eq_ignore_ascii_case(&atom!("hidden")) {
             InputType::Hidden(Default::default())
         } else if value.eq_ignore_ascii_case(&atom!("image")) {
-            InputType::Image(Default::default())
+            InputType::Image(Box::default())
         } else if value.eq_ignore_ascii_case(&atom!("month")) {
             InputType::Month(Default::default())
         } else if value.eq_ignore_ascii_case(&atom!("number")) {
@@ -227,7 +252,7 @@ impl InputType {
         } else if value.eq_ignore_ascii_case(&atom!("radio")) {
             InputType::Radio(Default::default())
         } else if value.eq_ignore_ascii_case(&atom!("range")) {
-            InputType::Range(Default::default())
+            InputType::Range(Box::default())
         } else if value.eq_ignore_ascii_case(&atom!("reset")) {
             InputType::Reset(Default::default())
         } else if value.eq_ignore_ascii_case(&atom!("search")) {
@@ -261,14 +286,14 @@ impl InputType {
             Self::Date(input_type) => input_type as &dyn SpecificInputType,
             Self::DatetimeLocal(input_type) => input_type as &dyn SpecificInputType,
             Self::Email(input_type) => input_type as &dyn SpecificInputType,
-            Self::File(input_type) => input_type as &dyn SpecificInputType,
+            Self::File(input_type) => &**input_type as &dyn SpecificInputType,
             Self::Hidden(input_type) => input_type as &dyn SpecificInputType,
-            Self::Image(input_type) => input_type as &dyn SpecificInputType,
+            Self::Image(input_type) => &**input_type as &dyn SpecificInputType,
             Self::Month(input_type) => input_type as &dyn SpecificInputType,
             Self::Number(input_type) => input_type as &dyn SpecificInputType,
             Self::Password(input_type) => input_type as &dyn SpecificInputType,
             Self::Radio(input_type) => input_type as &dyn SpecificInputType,
-            Self::Range(input_type) => input_type as &dyn SpecificInputType,
+            Self::Range(input_type) => &**input_type as &dyn SpecificInputType,
             Self::Reset(input_type) => input_type as &dyn SpecificInputType,
             Self::Search(input_type) => input_type as &dyn SpecificInputType,
             Self::Submit(input_type) => input_type as &dyn SpecificInputType,
@@ -386,7 +411,7 @@ pub(crate) enum BindOrMoveOperation<'a> {
 pub(crate) trait SpecificInputType {
     fn sanitize_value(&self, _input: &HTMLInputElement, _value: &mut DOMString) {}
 
-    fn text_input_widget(&self) -> Option<&DomRefCell<TextInputWidget>>;
+    fn text_input_widget(&self) -> Option<&TextInputWidget>;
 
     fn convert_string_to_number(&self, _value: &str) -> Option<f64> {
         None

@@ -8591,18 +8591,34 @@ impl{self.generic} Default for {self.makeClassName(d)}{self.genericSuffix} {{
         initParent = f"parent: {initParent},\n" if initParent else ""
         memberInits = CGList([memberInit(member) for member in self.memberInfo])
 
+        if not self.hasRequiredFields(d):
+            objectInit = (
+                "            if val.get().is_null_or_undefined() {\n"
+                "                return Ok(ConversionResult::Success(Self::empty()));\n"
+                "            }\n"
+                "            let object = if val.get().is_object() {\n"
+                "                val.get().to_object()\n"
+                "            } else {\n"
+                '                return Ok(ConversionResult::Failure(c"Value is not an object.".into()));\n'
+                "            };\n"
+            )
+        else:
+            objectInit = (
+                "            let object = if val.get().is_null_or_undefined() {\n"
+                "                ptr::null_mut()\n"
+                "            } else if val.get().is_object() {\n"
+                "                val.get().to_object()\n"
+                "            } else {\n"
+                '                return Ok(ConversionResult::Failure(c"Value is not an object.".into()));\n'
+                "            };\n"
+            )
+
         return (
             f"impl{self.generic} {selfName}{self.genericSuffix} {{\n"
             f"{CGIndenter(CGGeneric(self.makeEmpty()), indentLevel=4).define()}\n"
             "    pub fn new(cx: &mut JSContext, val: HandleValue) \n"
             f"                      -> Result<ConversionResult<{actualType}>, ()> {{\n"
-            "            let object = if val.get().is_null_or_undefined() {\n"
-            "                ptr::null_mut()\n"
-            "            } else if val.get().is_object() {\n"
-            "                val.get().to_object()\n"
-            "            } else {\n"
-            '                return Ok(ConversionResult::Failure(c"Value is not an object.".into()));\n'
-            "            };\n"
+            f"{objectInit}"
             "            rooted!(&in(cx) let object = object);\n"
             f"{CGIndenter(CGGeneric(preInitial), indentLevel=8).define()}"
             f"{CGIndenter(CGGeneric(initParent), indentLevel=16).define()}"
@@ -8704,7 +8720,7 @@ impl{self.generic} Default for {self.makeClassName(d)}{self.genericSuffix} {{
             "{\n"
             "    rooted!(&in(cx) let mut rval = UndefinedValue());\n"
             f'    let value: {declType.define()} = if get_dictionary_property(cx, object.handle(), c"{member.identifier.name}", '
-            "rval.handle_mut())? && !rval.is_undefined() {\n"
+            "rval.handle_mut())? {\n"
             f"{indent(conversion)}\n"
             "    } else {\n"
             f"{indent(default)}\n"

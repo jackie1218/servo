@@ -951,7 +951,7 @@ impl FlexContainer {
         let depends_on_block_constraints = true;
 
         IndependentFormattingContextLayoutResult {
-            fragments: FragmentChildren(fragments),
+            fragments: FragmentChildren::new(fragments),
             content_block_size,
             content_inline_size_for_table: None,
             baselines,

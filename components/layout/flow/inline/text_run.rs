@@ -205,7 +205,7 @@ impl TextRunSegment {
     /// or false otherwise.
     fn is_compatible(
         &self,
-        new_font: &Option<FontRef>,
+        new_font: Option<&FontRef>,
         new_script: Script,
         new_orientation: TypesetOrientation,
         new_bidi_level: Level,
@@ -213,10 +213,7 @@ impl TextRunSegment {
         if self.info.font_info.bidi_level != new_bidi_level {
             return false;
         }
-        if new_font
-            .as_ref()
-            .is_some_and(|new_font| !Arc::ptr_eq(&self.info.font_info.font, new_font))
-        {
+        if new_font.is_some_and(|new_font| !Arc::ptr_eq(&self.info.font_info.font, new_font)) {
             return false;
         }
 
@@ -238,11 +235,7 @@ impl TextRunSegment {
         new_script: Script,
     ) {
         if !script_is_specific(self.info.script) && script_is_specific(new_script) {
-            self.info = FontAndScriptInfo {
-                script: new_script,
-                orientation: self.info.orientation,
-                font_info: self.info.font_info.clone(),
-            };
+            self.info.script = new_script;
         }
         self.character_range.end = next_character_index;
         self.byte_range.end = next_byte_index;
@@ -546,6 +539,34 @@ impl TextRun {
         let text_run_text =
             &formatting_context_text[Utf8CodeUnits::to_usize_range(&self.text_range)];
         let char_iterator = TwoCharsAtATimeIterator::new(text_run_text.chars());
+        let is_horizontal_writing_mode = !parent_style.writing_mode.is_vertical();
+        let primary_latin1_font = font_group.primary_latin1_font(&layout_context.font_context);
+
+        enum MatchedFont<'a> {
+            None,
+            Borrowed(&'a FontRef),
+            Owned(FontRef),
+        }
+
+        impl MatchedFont<'_> {
+            #[inline]
+            fn as_ref(&self) -> Option<&FontRef> {
+                match self {
+                    Self::None => None,
+                    Self::Borrowed(font) => Some(font),
+                    Self::Owned(font) => Some(font),
+                }
+            }
+
+            #[inline]
+            fn into_owned(self) -> Option<FontRef> {
+                match self {
+                    Self::None => None,
+                    Self::Borrowed(font) => Some(font.clone()),
+                    Self::Owned(font) => Some(font),
+                }
+            }
+        }
 
         // The next bytes index of the character within the entire inline formatting context's text.
         let mut next_byte_index = self.text_range.start;
@@ -591,29 +612,50 @@ impl TextRun {
                 continue;
             }
 
-            let orientation_from_character =
-                || TypesetOrientation::from_character_and_style(character, parent_style);
+            let orientation_from_character = || {
+                if is_horizontal_writing_mode {
+                    TypesetOrientation::Horizontal
+                } else {
+                    TypesetOrientation::from_character_and_style(character, parent_style)
+                }
+            };
             let (font, script, bidi_level, orientation) = if character_cannot_change_font(character)
             {
                 (
-                    None,
+                    MatchedFont::None,
                     Script::Common,
                     bidi_levels.level(current_byte_index.into()),
-                    current
-                        .as_ref()
-                        .map_or_else(orientation_from_character, |current| {
-                            current.info.orientation
-                        }),
+                    if is_horizontal_writing_mode {
+                        TypesetOrientation::Horizontal
+                    } else {
+                        current
+                            .as_ref()
+                            .map_or_else(orientation_from_character, |current| {
+                                current.info.orientation
+                            })
+                    },
                 )
             } else {
-                (
-                    font_group.find_by_codepoint(
+                let matched_font = if character <= '\u{FF}' &&
+                    next_character != Some('\u{FE0F}') &&
+                    let Some(primary_font) = primary_latin1_font &&
+                    primary_font.has_glyph_for(character)
+                {
+                    MatchedFont::Borrowed(primary_font)
+                } else {
+                    match font_group.find_by_codepoint(
                         &layout_context.font_context,
                         character,
                         next_character,
                         language_for_fallback,
-                    ),
-                    Script::from(character),
+                    ) {
+                        Some(font) => MatchedFont::Owned(font),
+                        None => MatchedFont::None,
+                    }
+                };
+                (
+                    matched_font,
+                    script_for_char(character),
                     bidi_levels.level(current_byte_index.into()),
                     orientation_from_character(),
                 )
@@ -621,7 +663,7 @@ impl TextRun {
 
             // If the existing segment is compatible with the character, just merge the character into it.
             if let Some(current) = current.as_mut() &&
-                current.is_compatible(&font, script, orientation, bidi_level)
+                current.is_compatible(font.as_ref(), script, orientation, bidi_level)
             {
                 current.update(
                     next_byte_index,
@@ -631,7 +673,10 @@ impl TextRun {
                 continue;
             }
 
-            let Some(font) = font.or_else(|| font_group.first(&layout_context.font_context)) else {
+            let Some(font) = font
+                .into_owned()
+                .or_else(|| font_group.first(&layout_context.font_context))
+            else {
                 continue;
             };
 
@@ -794,15 +839,31 @@ fn is_cursive_script(script: Script) -> bool {
     )
 }
 
+/// O(1) Latin-1 fast path for [`Script::from`] avoiding binary search over Unicode script tables.
+#[inline]
+fn script_for_char(character: char) -> Script {
+    if character <= '\u{FF}' {
+        return match character {
+            'A'..='Z' |
+            'a'..='z' |
+            '\u{AA}' |
+            '\u{BA}' |
+            '\u{C0}'..='\u{D6}' |
+            '\u{D8}'..='\u{F6}' |
+            '\u{F8}'..='\u{FF}' => Script::Latin,
+            _ => Script::Common,
+        };
+    }
+    Script::from(character)
+}
+
 /// Whether or not this character should be able to change the font during segmentation.  Certain
 /// character are not rendered at all, so it doesn't matter what font we use to render them. They
 /// should just be added to the current segment.
+#[inline]
 fn character_cannot_change_font(character: char) -> bool {
-    if character.is_control() {
-        return true;
-    }
-    if character == '\u{00A0}' {
-        return true;
+    if character <= '\u{FF}' {
+        return character.is_control() || character == '\u{00A0}';
     }
     if is_bidi_control(character) {
         return false;
@@ -865,4 +926,53 @@ where
 
 pub(crate) fn script_is_specific(script: Script) -> bool {
     script != Script::Common && script != Script::Inherited
+}
+
+#[cfg(test)]
+mod tests {
+    use icu_properties::props::{EnumeratedProperty, LineBreak};
+    use servo_base::text::is_bidi_control;
+    use unicode_script::Script;
+
+    use super::{character_cannot_change_font, script_for_char};
+
+    #[test]
+    fn latin1_script_fast_path_matches_unicode_script() {
+        for byte in 0u8..=255 {
+            let ch = char::from(byte);
+            assert_eq!(
+                script_for_char(ch),
+                Script::from(ch),
+                "Script mismatch for U+{:04X}",
+                ch as u32
+            );
+        }
+    }
+
+    #[test]
+    fn latin1_character_cannot_change_font_matches_reference() {
+        for byte in 0u8..=255 {
+            let ch = char::from(byte);
+            let expected = if ch.is_control() || ch == '\u{00A0}' {
+                true
+            } else if is_bidi_control(ch) {
+                false
+            } else {
+                matches!(
+                    LineBreak::for_char(ch),
+                    LineBreak::CombiningMark |
+                        LineBreak::Glue |
+                        LineBreak::ZWSpace |
+                        LineBreak::WordJoiner |
+                        LineBreak::ZWJ
+                )
+            };
+            assert_eq!(
+                character_cannot_change_font(ch),
+                expected,
+                "character_cannot_change_font mismatch for U+{:04X}",
+                ch as u32
+            );
+        }
+    }
 }

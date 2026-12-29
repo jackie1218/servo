@@ -177,7 +177,7 @@ impl Touch {
             0, // detail
             Point2D::new(*self.ScreenX() as i32, *self.ScreenY() as i32),
             Point2D::new(*self.ClientX() as i32, *self.ClientY() as i32),
-            Point2D::new(*self.PageX() as i32, *self.PageY() as i32),
+            Some(Point2D::new(*self.PageX() as i32, *self.PageY() as i32)),
             modifiers,
             button,
             buttons,

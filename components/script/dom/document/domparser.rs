@@ -114,14 +114,16 @@ impl DOMParserMethods<crate::DomTypeHolder> for DOMParser {
                     doc.image_cache(),
                 );
                 // Step switch-1. Parse HTML from a string given document and compliantString.
-                ServoParser::parse_html_document(
-                    cx,
-                    &document,
-                    Some(compliant_string),
-                    url,
-                    None,
-                    None,
-                );
+                if !ServoParser::try_parse_html_document_fast(cx, &document, &compliant_string) {
+                    ServoParser::parse_html_document(
+                        cx,
+                        &document,
+                        Some(compliant_string),
+                        url,
+                        None,
+                        None,
+                    );
+                }
                 document
             },
             Text_xml | Application_xml | Application_xhtml_xml | Image_svg_xml => {

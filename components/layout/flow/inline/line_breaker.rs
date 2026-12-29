@@ -3,10 +3,68 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::ops::Range;
+use std::sync::LazyLock;
 
-use icu_segmenter::LineSegmenter;
-use icu_segmenter::options::LineBreakOptions;
+use icu_locale_core::subtags::{Language, language};
+use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
+use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
 use servo_base::text::Utf8CodeUnits;
+
+static DEFAULT_LINE_SEGMENTER: LazyLock<LineSegmenterBorrowed<'static>> =
+    LazyLock::new(|| LineSegmenter::new_auto(LineBreakOptions::default()));
+
+static NORMAL_LINE_SEGMENTER: LazyLock<LineSegmenterBorrowed<'static>> = LazyLock::new(|| {
+    let mut options = LineBreakOptions::default();
+    options.strictness = Some(LineBreakStrictness::Normal);
+    LineSegmenter::new_auto(options)
+});
+
+const JA_LANGUAGE: Language = language!("ja");
+const ZH_LANGUAGE: Language = language!("zh");
+
+/// UAX#14-exact fast path for plain ASCII prose under default `word-break: normal` and
+/// non-`anywhere` `line-break` rules. Returns `None` if any byte requires full ICU4X state
+/// machine handling.
+fn try_collect_simple_ascii_linebreaks(bytes: &[u8]) -> Option<Vec<Utf8CodeUnits>> {
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+
+    const CLASS_ALNUM: u8 = 0;
+    const CLASS_SPACE: u8 = 1;
+    const CLASS_IS: u8 = 2;
+    const CLASS_EX: u8 = 3;
+
+    let mut linebreaks = Vec::with_capacity(bytes.len() / 6 + 2);
+    let mut prev_class = 0u8;
+
+    for (i, &byte) in bytes.iter().enumerate() {
+        let class = match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => CLASS_ALNUM,
+            b' ' => CLASS_SPACE,
+            b',' | b'.' | b':' | b';' => CLASS_IS,
+            b'!' | b'?' => CLASS_EX,
+            _ => return None,
+        };
+
+        if i > 0 {
+            if prev_class == CLASS_SPACE && class == CLASS_ALNUM {
+                // LB18: Break after spaces (SP ÷ AL|NU; SP × SP by LB7, SP × IS|EX by LB13).
+                linebreaks.push(Utf8CodeUnits(i as u32));
+            } else if (prev_class == CLASS_IS && byte.is_ascii_digit()) ||
+                (prev_class == CLASS_EX && class == CLASS_ALNUM)
+            {
+                // Defer Unicode 15.1 LB25 (IS -> NU) and EX -> ALNUM to ICU4X.
+                return None;
+            }
+        }
+
+        prev_class = class;
+    }
+
+    linebreaks.push(Utf8CodeUnits(bytes.len() as u32));
+    Some(linebreaks)
+}
 
 pub(crate) struct LineBreaker {
     linebreaks: Vec<Utf8CodeUnits>,
@@ -17,19 +75,66 @@ pub(crate) struct LineBreaker {
 
 impl LineBreaker {
     pub(crate) fn new(string: &str, options: LineBreakOptions<'_>) -> Self {
-        let line_segmenter = LineSegmenter::new_auto(options);
-        Self {
+        let normal_word_option = matches!(
+            options.word_option,
+            None | Some(LineBreakWordOption::Normal)
+        );
+
+        let linebreaks = if normal_word_option &&
+            matches!(
+                options.strictness,
+                None |
+                    Some(
+                        LineBreakStrictness::Strict |
+                            LineBreakStrictness::Normal |
+                            LineBreakStrictness::Loose
+                    )
+            ) &&
+            let Some(fast_linebreaks) = try_collect_simple_ascii_linebreaks(string.as_bytes())
+        {
+            fast_linebreaks
+        } else {
+            let is_ja_or_zh = options
+                .content_locale
+                .is_some_and(|locale| matches!(locale.language, JA_LANGUAGE | ZH_LANGUAGE));
+
+            let line_segmenter = if !is_ja_or_zh && normal_word_option {
+                match options.strictness {
+                    None | Some(LineBreakStrictness::Strict) => *DEFAULT_LINE_SEGMENTER,
+                    Some(LineBreakStrictness::Normal) => *NORMAL_LINE_SEGMENTER,
+                    _ => LineSegmenter::new_auto(options),
+                }
+            } else {
+                LineSegmenter::new_auto(options)
+            };
+
             // From https://docs.rs/icu_segmenter/1.5.0/icu_segmenter/struct.LineSegmenter.html
             // > For consistency with the grapheme, word, and sentence segmenters, there is always a
             // > breakpoint returned at index 0, but this breakpoint is not a meaningful line break
             // > opportunity.
             //
             // Skip this first line break opportunity, as it isn't interesting to us.
-            linebreaks: line_segmenter
-                .segment_str(string)
-                .skip(1)
-                .map(|offset| Utf8CodeUnits(offset as u32))
-                .collect(),
+            let mut linebreaks = Vec::with_capacity(string.len() / 6 + 2);
+            if string.is_ascii() {
+                linebreaks.extend(
+                    line_segmenter
+                        .segment_latin1(string.as_bytes())
+                        .skip(1)
+                        .map(|offset| Utf8CodeUnits(offset as u32)),
+                );
+            } else {
+                linebreaks.extend(
+                    line_segmenter
+                        .segment_str(string)
+                        .skip(1)
+                        .map(|offset| Utf8CodeUnits(offset as u32)),
+                );
+            }
+            linebreaks
+        };
+
+        Self {
+            linebreaks,
             current_linebreak_offset: 0,
             additional_break_at_start: None,
         }

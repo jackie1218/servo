@@ -96,7 +96,7 @@ impl PointerEvent {
         detail: i32,
         screen_point: Point2D<i32, CSSPixel>,
         client_point: Point2D<i32, CSSPixel>,
-        page_point: Point2D<i32, CSSPixel>,
+        page_point: Option<Point2D<i32, CSSPixel>>,
         modifiers: Modifiers,
         button: MouseButton,
         buttons: MouseButtons,
@@ -163,7 +163,7 @@ impl PointerEvent {
         detail: i32,
         screen_point: Point2D<i32, CSSPixel>,
         client_point: Point2D<i32, CSSPixel>,
-        page_point: Point2D<i32, CSSPixel>,
+        page_point: Option<Point2D<i32, CSSPixel>>,
         modifiers: Modifiers,
         button: MouseButton,
         buttons: MouseButtons,
@@ -235,11 +235,6 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
     ) -> DomRoot<PointerEvent> {
         let bubbles = EventBubbles::from(init.parent.parent.parent.parent.bubbles);
         let cancelable = EventCancelable::from(init.parent.parent.parent.parent.cancelable);
-        let scroll_offset = window.scroll_offset(cx);
-        let page_point = Point2D::new(
-            scroll_offset.x as i32 + init.parent.clientX,
-            scroll_offset.y as i32 + init.parent.clientY,
-        );
         PointerEvent::new_with_proto(
             cx,
             window,
@@ -251,7 +246,7 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
             init.parent.parent.parent.detail,
             Point2D::new(init.parent.screenX, init.parent.screenY),
             Point2D::new(init.parent.clientX, init.parent.clientY),
-            page_point,
+            None,
             init.parent.parent.modifiers(),
             init.parent.button.into(),
             MouseButtons::from_bits_retain(init.parent.buttons),

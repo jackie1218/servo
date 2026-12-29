@@ -194,7 +194,7 @@ use crate::dom::storage::Storage;
 #[cfg(feature = "bluetooth")]
 use crate::dom::testrunner::TestRunner;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
-use crate::dom::types::{FontFace, ImageBitmap, SVGSVGElement, UIEvent};
+use crate::dom::types::{FontFace, HTMLInputElement, ImageBitmap, SVGSVGElement, UIEvent};
 use crate::dom::visualviewport::{VisualViewport, VisualViewportChanges};
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
@@ -435,6 +435,18 @@ pub(crate) struct Window {
         HashMapTracedValues<PendingImageRasterizationKey, Vec<Dom<Node>>, FxBuildHasher>,
     >,
 
+    /// Inline `<svg>` elements queued by layout during `LayoutQuery` / `UpdateScrollNode`
+    /// reflows whose serialization is deferred until the next `ReflowGoal::UpdateTheRendering`.
+    pending_svg_elements_for_serialization: DomRefCell<Vec<Dom<SVGSVGElement>>>,
+
+    /// Focused single-line `<input>` elements with a deferred horizontal caret scroll,
+    /// flushed once right after `ReflowGoal::UpdateTheRendering` completes.
+    pending_caret_scroll_inputs: DomRefCell<Vec<Dom<HTMLInputElement>>>,
+
+    /// Short-lived cache for `EmbedderMsg::GetWindowRect` (`screenX`/`screenY`/`outerWidth`/`outerHeight`).
+    #[no_trace]
+    cached_client_window: Cell<Option<(Instant, DeviceIndependentIntRect)>>,
+
     /// Whether or not to write unminified CSS to disk.
     unminify_css: bool,
 
@@ -447,8 +459,10 @@ pub(crate) struct Window {
     /// <https://drafts.css-houdini.org/css-paint-api-1/#paint-worklet>
     paint_worklet: MutNullableDom<Worklet>,
 
-    /// Flag to identify whether mutation observers are present(true)/absent(false)
-    exists_mut_observer: Cell<bool>,
+    /// Per-type counts of active `MutationObserver` registrations targeting nodes owned by this `Window`.
+    active_child_list_mut_observers: Cell<u32>,
+    active_attribute_mut_observers: Cell<u32>,
+    active_character_data_mut_observers: Cell<u32>,
 
     /// Cross-process access to `Paint`.
     #[no_trace]
@@ -583,12 +597,76 @@ impl Window {
         self.layout.borrow_mut()
     }
 
-    pub(crate) fn get_exists_mut_observer(&self) -> bool {
-        self.exists_mut_observer.get()
+    #[inline]
+    pub(crate) fn has_any_mutation_observers(&self) -> bool {
+        self.active_child_list_mut_observers.get() > 0 ||
+            self.active_attribute_mut_observers.get() > 0 ||
+            self.active_character_data_mut_observers.get() > 0
     }
 
-    pub(crate) fn set_exists_mut_observer(&self) {
-        self.exists_mut_observer.set(true);
+    #[inline]
+    pub(crate) fn has_child_list_mutation_observers(&self) -> bool {
+        self.active_child_list_mut_observers.get() > 0
+    }
+
+    #[inline]
+    pub(crate) fn has_attribute_mutation_observers(&self) -> bool {
+        self.active_attribute_mut_observers.get() > 0
+    }
+
+    pub(crate) fn adjust_mutation_observer_counts(
+        &self,
+        child_list_delta: i32,
+        attributes_delta: i32,
+        character_data_delta: i32,
+    ) {
+        if child_list_delta != 0 {
+            self.active_child_list_mut_observers.set(
+                self.active_child_list_mut_observers
+                    .get()
+                    .saturating_add_signed(child_list_delta),
+            );
+        }
+        if attributes_delta != 0 {
+            self.active_attribute_mut_observers.set(
+                self.active_attribute_mut_observers
+                    .get()
+                    .saturating_add_signed(attributes_delta),
+            );
+        }
+        if character_data_delta != 0 {
+            self.active_character_data_mut_observers.set(
+                self.active_character_data_mut_observers
+                    .get()
+                    .saturating_add_signed(character_data_delta),
+            );
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_svg_serializations(&self) -> bool {
+        !self.pending_svg_elements_for_serialization.borrow().is_empty()
+    }
+
+    pub(crate) fn schedule_caret_scroll(&self, input: &HTMLInputElement) {
+        self.pending_caret_scroll_inputs
+            .borrow_mut()
+            .push(Dom::from_ref(input));
+    }
+
+    pub(crate) fn flush_pending_caret_scrolls(&self, cx: &mut JSContext) {
+        if self.pending_caret_scroll_inputs.borrow().is_empty() {
+            return;
+        }
+        let inputs: Vec<DomRoot<HTMLInputElement>> = self
+            .pending_caret_scroll_inputs
+            .borrow_mut()
+            .drain(..)
+            .map(|input| input.as_rooted())
+            .collect();
+        for input in inputs {
+            input.scroll_caret_into_view(cx);
+        }
     }
 
     fn clear_js_runtime_common(&self) {
@@ -2324,6 +2402,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
         let dpr = self.device_pixel_ratio();
         let size = Size2D::new(width, height).to_f32() * dpr;
+        self.cached_client_window.set(None);
         self.send_to_embedder(EmbedderMsg::ResizeTo(self.webview_id(), size.to_i32()));
     }
 
@@ -2340,6 +2419,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // TODO determine if this operation is allowed
         let dpr = self.device_pixel_ratio();
         let point = Point2D::new(x, y).to_f32() * dpr;
+        self.cached_client_window.set(None);
         let msg = EmbedderMsg::MoveTo(self.webview_id(), point.to_i32());
         self.send_to_embedder(msg);
     }
@@ -2704,6 +2784,17 @@ impl Window {
         let xfinite = if x.is_finite() { x } else { 0.0 };
         let yfinite = if y.is_finite() { y } else { 0.0 };
 
+        // Fast path: `(0.0, 0.0)` is always inside the clamped scroll range
+        // (`min <= 0.0 <= max` in all writing modes and directions), so scrolling to
+        // `(0, 0)` when already at `(0, 0)` is always a no-op and needs no reflow.
+        let root_scroll_id = self.pipeline_id().root_scroll_id();
+        if xfinite == 0.0 && yfinite == 0.0 {
+            let current = self.scroll_offset_query_with_external_scroll_id_no_reflow(root_scroll_id);
+            if current.x == 0.0 && current.y == 0.0 {
+                return;
+            }
+        }
+
         // Step 4: If there is no viewport, abort these steps.
         // Currently every frame has a viewport in Servo.
 
@@ -2827,11 +2918,21 @@ impl Window {
     }
 
     fn client_window(&self) -> DeviceIndependentIntRect {
+        const CLIENT_WINDOW_CACHE_TTL: Duration = Duration::from_millis(100);
+        let now = Instant::now();
+        if let Some((cached_at, rect)) = self.cached_client_window.get() &&
+            now.duration_since(cached_at) < CLIENT_WINDOW_CACHE_TTL
+        {
+            return rect;
+        }
+
         let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
 
         self.send_to_embedder(EmbedderMsg::GetWindowRect(self.webview_id(), sender));
 
-        receiver.recv().unwrap_or_default()
+        let rect = receiver.recv().unwrap_or_default();
+        self.cached_client_window.set(Some((now, rect)));
+        rect
     }
 
     /// Prepares to tick animations and then does a reflow which also advances the
@@ -2864,6 +2965,8 @@ impl Window {
         self.document_unrooted(cx.no_gc())
             .ensure_safe_to_run_script_or_layout();
 
+        let is_update_the_rendering = reflow_goal == ReflowGoal::UpdateTheRendering;
+
         // Explicitly match, so that a variant addition (unlikely but possible)
         // would break here, and force considering if parents are already laid out
         // or need a flush.
@@ -2878,9 +2981,7 @@ impl Window {
         // layouts (for queries and scrolling) are not blocked, as they do not display
         // anything and script expects the layout to be up-to-date after they run.
         let pipeline_id = self.pipeline_id();
-        if reflow_goal == ReflowGoal::UpdateTheRendering &&
-            self.layout_blocker.get().layout_blocked()
-        {
+        if is_update_the_rendering && self.layout_blocker.get().layout_blocked() {
             debug!("Suppressing pre-load-event reflow pipeline {pipeline_id}");
             return Default::default();
         }
@@ -2990,6 +3091,9 @@ impl Window {
         };
 
         let Some(reflow_result) = self.layout.borrow_mut().reflow(reflow) else {
+            if is_update_the_rendering {
+                self.flush_pending_svg_serializations(cx, Vec::new());
+            }
             return Default::default();
         };
 
@@ -3008,6 +3112,7 @@ impl Window {
             reflow_result.pending_images,
             reflow_result.pending_rasterization_images,
             reflow_result.pending_svg_elements_for_serialization,
+            is_update_the_rendering,
         );
 
         if let Some(candidate) = reflow_result.lcp_candidate {
@@ -3074,7 +3179,8 @@ impl Window {
         }
 
         if !self.pending_layout_images.borrow().is_empty() ||
-            !self.pending_images_for_rasterization.borrow().is_empty()
+            !self.pending_images_for_rasterization.borrow().is_empty() ||
+            !self.pending_svg_elements_for_serialization.borrow().is_empty()
         {
             return;
         }
@@ -3271,7 +3377,6 @@ impl Window {
         exclude_transform_and_inline: bool,
     ) -> Option<Rect<Au, CSSPixel>> {
         let layout = self.layout.borrow();
-        layout.ensure_stacking_context_tree(self.viewport_details.get());
         layout.query_box_area(
             node.to_trusted_node_address(),
             area,
@@ -3348,11 +3453,26 @@ impl Window {
         self.scroll_offset_query_with_external_scroll_id(cx, external_scroll_id)
     }
 
+    pub(crate) fn scroll_offset_query_no_reflow(&self, node: &Node) -> Vector2D<f32, LayoutPixel> {
+        let external_scroll_id = ExternalScrollId(
+            combine_id_with_fragment_type(node.to_opaque().id(), FragmentType::FragmentBody),
+            self.pipeline_id().into(),
+        );
+        self.scroll_offset_query_with_external_scroll_id_no_reflow(external_scroll_id)
+    }
+
     fn scroll_offset_query_with_external_scroll_id(
         &self,
         cx: &mut JSContext,
         external_scroll_id: ExternalScrollId,
     ) -> Vector2D<f32, LayoutPixel> {
+        // Fast path: every scroll range has `min <= 0.0 <= max`, so a scroll node currently
+        // at `(0.0, 0.0)` (or not yet present in the scroll tree) will remain `(0.0, 0.0)`
+        // after any reflow clamping. Skip the synchronous layout reflow.
+        let current = self.scroll_offset_query_with_external_scroll_id_no_reflow(external_scroll_id);
+        if current.x == 0.0 && current.y == 0.0 {
+            return current;
+        }
         self.layout_reflow(cx, QueryMsg::ScrollingAreaOrOffsetQuery);
         self.scroll_offset_query_with_external_scroll_id_no_reflow(external_scroll_id)
     }
@@ -3377,13 +3497,41 @@ impl Window {
         y: f32,
         behavior: ScrollBehavior,
     ) {
+        let node = element.upcast::<Node>();
         let scroll_id = ExternalScrollId(
-            combine_id_with_fragment_type(
-                element.upcast::<Node>().to_opaque().id(),
-                FragmentType::FragmentBody,
-            ),
+            combine_id_with_fragment_type(node.to_opaque().id(), FragmentType::FragmentBody),
             self.pipeline_id().into(),
         );
+
+        // Fast path: `(0.0, 0.0)` is always within `[min_scroll_range, max_scroll_range]`,
+        // so scrolling an element to `(0, 0)` when already at `(0, 0)` is a no-op.
+        if x == 0.0 && y == 0.0 {
+            let current = self.scroll_offset_query_with_external_scroll_id_no_reflow(scroll_id);
+            if current.x == 0.0 && current.y == 0.0 {
+                return;
+            }
+        }
+
+        // Step 5. Clamp (x, y) to the element's scrolling range and abort if the scroll
+        // position is already unchanged (matching `Window::scroll`, avoiding a synchronous
+        // `ReflowGoal::UpdateScrollNode` display list build on no-op `scrollTop = 0` writes).
+        let scrolling_area = self.scrolling_area_query(cx, Some(node)).to_f32();
+        let scrollport_size = self
+            .layout
+            .borrow()
+            .query_client_rect(node.to_trusted_node_address())
+            .size
+            .to_f32();
+        let scroll_range = scroll_range_for_scrolling_area_and_scrollport(
+            &scrolling_area.to_box2d().cast_unit(),
+            &LayoutRect::from_size(LayoutSize::new(scrollport_size.width, scrollport_size.height)),
+        );
+        let clamped_x = x.clamp(scroll_range.0.x, scroll_range.1.x);
+        let clamped_y = y.clamp(scroll_range.0.y, scroll_range.1.y);
+        let scroll_offset = self.scroll_offset_query_with_external_scroll_id_no_reflow(scroll_id);
+        if clamped_x == scroll_offset.x && clamped_y == scroll_offset.y {
+            return;
+        }
 
         // Step 6.
         // > Perform a scroll of box to position, element as the associated element and behavior as
@@ -3453,6 +3601,13 @@ impl Window {
             DomRoot::downcast(node)
         });
         (element, response.rect)
+    }
+
+    pub(crate) fn offset_size_query(&self, cx: &mut JSContext, node: &Node) -> Size2D<Au, CSSPixel> {
+        self.layout_reflow(cx, QueryMsg::OffsetSizeQuery);
+        self.layout
+            .borrow()
+            .query_offset_size(node.to_trusted_node_address())
     }
 
     pub(crate) fn scroll_container_query(
@@ -3689,6 +3844,7 @@ impl Window {
     pub(crate) fn set_viewport_details(&self, viewport_details: ViewportDetails) {
         let viewport_size_changed = self.viewport_details.get().size != viewport_details.size;
         self.viewport_details.set(viewport_details);
+        self.cached_client_window.set(None);
         if !self.layout_mut().set_viewport_details(viewport_details) {
             return;
         }
@@ -4099,6 +4255,7 @@ impl Window {
         pending_images: Vec<PendingImage>,
         pending_rasterization_images: Vec<PendingRasterizationImage>,
         pending_svg_element_for_serialization: Vec<UntrustedNodeAddress>,
+        is_update_the_rendering: bool,
     ) {
         let pipeline_id = self.pipeline_id();
         let image_cache = self.image_cache();
@@ -4158,9 +4315,49 @@ impl Window {
             }
         }
 
-        for node in pending_svg_element_for_serialization.into_iter() {
-            let node = unsafe { from_untrusted_node_address(node) };
+        if is_update_the_rendering {
+            self.flush_pending_svg_serializations(cx, pending_svg_element_for_serialization);
+        } else if !pending_svg_element_for_serialization.is_empty() {
+            let mut deferred = self.pending_svg_elements_for_serialization.borrow_mut();
+            for addr in pending_svg_element_for_serialization {
+                let node = unsafe { from_untrusted_node_address(addr) };
+                let svg = node.downcast::<SVGSVGElement>().unwrap();
+                if !deferred.iter().any(|existing| &**existing == svg) {
+                    deferred.push(Dom::from_ref(svg));
+                }
+            }
+        }
+    }
+
+    #[expect(unsafe_code)]
+    fn flush_pending_svg_serializations(
+        &self,
+        cx: &mut JSContext,
+        newly_queued: Vec<UntrustedNodeAddress>,
+    ) {
+        if newly_queued.is_empty() &&
+            self.pending_svg_elements_for_serialization.borrow().is_empty()
+        {
+            return;
+        }
+        let mut svgs: Vec<DomRoot<SVGSVGElement>> = self
+            .pending_svg_elements_for_serialization
+            .borrow_mut()
+            .drain(..)
+            .map(|svg| svg.as_rooted())
+            .collect();
+        for addr in newly_queued {
+            let node = unsafe { from_untrusted_node_address(addr) };
             let svg = node.downcast::<SVGSVGElement>().unwrap();
+            if !svgs.iter().any(|existing| &**existing == svg) {
+                svgs.push(DomRoot::from_ref(svg));
+            }
+        }
+        for svg in svgs {
+            let node = svg.upcast::<Node>();
+            if !node.is_connected() {
+                continue;
+            }
             if svg.serialize_and_cache_subtree(cx) {
                 node.dirty(cx.no_gc(), NodeDamage::Other);
             }
@@ -4421,11 +4618,16 @@ impl Window {
             pending_image_callbacks: Default::default(),
             pending_layout_images: Default::default(),
             pending_images_for_rasterization: Default::default(),
+            pending_svg_elements_for_serialization: Default::default(),
+            pending_caret_scroll_inputs: Default::default(),
+            cached_client_window: Cell::new(None),
             unminify_css,
             local_script_source_override: local_script_source,
             test_worklet: Default::default(),
             paint_worklet: Default::default(),
-            exists_mut_observer: Cell::new(false),
+            active_child_list_mut_observers: Cell::new(0),
+            active_attribute_mut_observers: Cell::new(0),
+            active_character_data_mut_observers: Cell::new(0),
             paint_api,
             user_scripts,
             player_context,

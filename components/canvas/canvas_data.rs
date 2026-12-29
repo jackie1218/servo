@@ -136,7 +136,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         self.maybe_bound_shape_with_pattern(
             fill_or_stroke_style,
             composition_options,
-            &text_bounds,
+            || text_bounds,
             transform,
             |self_, style| {
                 self_
@@ -159,7 +159,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         self.maybe_bound_shape_with_pattern(
             fill_or_stroke_style,
             composition_options,
-            &text_bounds,
+            || text_bounds,
             transform,
             |self_, style| {
                 self_.draw_target.stroke_text(
@@ -199,7 +199,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             self.maybe_bound_shape_with_pattern(
                 style,
                 composition_options,
-                &rect.cast(),
+                || rect.cast(),
                 transform,
                 |self_, style| {
                     self_
@@ -247,7 +247,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             self.maybe_bound_shape_with_pattern(
                 style,
                 composition_options,
-                &rect.cast(),
+                || rect.cast(),
                 transform,
                 |self_, style| {
                     self_.draw_target.stroke_rect(
@@ -278,7 +278,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         self.maybe_bound_shape_with_pattern(
             style,
             composition_options,
-            &path.bounding_box(),
+            || path.bounding_box(),
             transform,
             |self_, style| {
                 self_
@@ -304,7 +304,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         self.maybe_bound_shape_with_pattern(
             style,
             composition_options,
-            &path.bounding_box(),
+            || path.bounding_box(),
             transform,
             |self_, style| {
                 self_
@@ -328,11 +328,14 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         let size = size
             .unwrap_or_else(|| self.draw_target.get_size().to_u64())
             .max(MIN_WR_IMAGE_SIZE);
+        let target_size: Size2D<i32> = Size2D::new(size.width, size.height).cast();
 
         // Step 1. Clear canvas's bitmap to transparent black.
-        self.draw_target = self
-            .draw_target
-            .create_similar_draw_target(&Size2D::new(size.width, size.height).cast());
+        if self.draw_target.get_size() == target_size {
+            self.draw_target.clear_to_transparent_black();
+        } else {
+            self.draw_target = self.draw_target.create_similar_draw_target(&target_size);
+        }
 
         self.update_image_rendering(None);
     }
@@ -403,14 +406,15 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
 
     /// Push a clip to the draw target to respect the non-repeating bound (either x, y, or both)
     /// of the given pattern.
-    fn maybe_bound_shape_with_pattern<F>(
+    fn maybe_bound_shape_with_pattern<B, F>(
         &mut self,
         style: FillOrStrokeStyle,
         composition_options: CompositionOptions,
-        path_bound_box: &Rect<f64>,
+        bounding_box: B,
         transform: Transform2D<f64>,
         draw_shape: F,
     ) where
+        B: FnOnce() -> Rect<f64>,
         F: FnOnce(&mut Self, FillOrStrokeStyle),
     {
         let x_bound = style.x_bound();
@@ -424,6 +428,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             draw_shape(self, style);
             return;
         }
+        let path_bound_box = bounding_box();
         let rect = Rect::from_size(Size2D::new(
             x_bound.unwrap_or(path_bound_box.size.width.ceil() as u32),
             y_bound.unwrap_or(path_bound_box.size.height.ceil() as u32),

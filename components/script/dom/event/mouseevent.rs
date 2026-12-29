@@ -61,13 +61,14 @@ pub(crate) struct MouseEvent {
     client_point: Cell<Point2D<i32, CSSPixel>>,
 
     /// The point in the initial containing block of where this [`MouseEvent`] was
-    /// originally triggered to use during the dispatch phase.
+    /// originally triggered to use during the dispatch phase, or `None` when lazily
+    /// computed from `scrollX`/`scrollY` + `clientX`/`clientY` (e.g. synthetic JS events).
     ///
     /// See:
     /// <https://w3c.github.io/uievents/#dom-mouseevent-pagex>
     /// <https://w3c.github.io/uievents/#dom-mouseevent-pagey>
     #[no_trace]
-    page_point: Cell<Point2D<i32, CSSPixel>>,
+    page_point: Cell<Option<Point2D<i32, CSSPixel>>>,
 
     /// The keyboard modifiers that were active when this mouse event was triggered.
     #[no_trace]
@@ -91,7 +92,7 @@ impl MouseEvent {
             uievent: UIEvent::new_inherited(),
             screen_point: Cell::new(Default::default()),
             client_point: Cell::new(Default::default()),
-            page_point: Cell::new(Default::default()),
+            page_point: Cell::new(None),
             modifiers: Cell::new(Modifiers::empty()),
             button: Cell::new(MouseButton::Primary),
             buttons: Cell::new(MouseButtons::empty()),
@@ -122,7 +123,7 @@ impl MouseEvent {
         detail: i32,
         screen_point: Point2D<i32, CSSPixel>,
         client_point: Point2D<i32, CSSPixel>,
-        page_point: Point2D<i32, CSSPixel>,
+        page_point: Option<Point2D<i32, CSSPixel>>,
         modifiers: Modifiers,
         button: MouseButton,
         buttons: MouseButtons,
@@ -161,7 +162,7 @@ impl MouseEvent {
         detail: i32,
         screen_point: Point2D<i32, CSSPixel>,
         client_point: Point2D<i32, CSSPixel>,
-        page_point: Point2D<i32, CSSPixel>,
+        page_point: Option<Point2D<i32, CSSPixel>>,
         modifiers: Modifiers,
         button: MouseButton,
         buttons: MouseButtons,
@@ -198,7 +199,7 @@ impl MouseEvent {
         detail: i32,
         screen_point: Point2D<i32, CSSPixel>,
         client_point: Point2D<i32, CSSPixel>,
-        page_point: Point2D<i32, CSSPixel>,
+        page_point: Option<Point2D<i32, CSSPixel>>,
         modifiers: Modifiers,
         button: MouseButton,
         buttons: MouseButtons,
@@ -257,9 +258,11 @@ impl MouseEvent {
             0i32,
             hit_test_result.point_in_frame.to_i32(),
             hit_test_result.point_in_frame.to_i32(),
-            hit_test_result
-                .point_relative_to_initial_containing_block
-                .to_i32(),
+            Some(
+                hit_test_result
+                    .point_relative_to_initial_containing_block
+                    .to_i32(),
+            ),
             input_event.active_keyboard_modifiers,
             MouseButton::Primary,
             input_event.pressed_mouse_buttons,
@@ -303,7 +306,7 @@ impl MouseEvent {
             click_count as i32,
             client_point, // TODO: Get real screen coordinates?
             client_point,
-            page_point,
+            Some(page_point),
             modifiers,
             event.button,
             pressed_mouse_buttons,
@@ -480,11 +483,6 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
     ) -> Fallible<DomRoot<MouseEvent>> {
         let bubbles = EventBubbles::from(init.parent.parent.parent.bubbles);
         let cancelable = EventCancelable::from(init.parent.parent.parent.cancelable);
-        let scroll_offset = window.scroll_offset(cx);
-        let page_point = Point2D::new(
-            scroll_offset.x as i32 + init.clientX,
-            scroll_offset.y as i32 + init.clientY,
-        );
         let event = MouseEvent::new_with_proto(
             cx,
             window,
@@ -496,7 +494,7 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
             init.parent.parent.detail,
             Point2D::new(init.screenX, init.screenY),
             Point2D::new(init.clientX, init.clientY),
-            page_point,
+            None,
             init.parent.modifiers(),
             init.button.into(),
             MouseButtons::from_bits_retain(init.buttons),
@@ -535,8 +533,10 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
         // > 1. If the event’s dispatch flag is set, return the horizontal coordinate of the
         // > position where the event occurred relative to the origin of the initial containing
         // > block and terminate these steps.
-        if self.upcast::<Event>().dispatching() {
-            return self.page_point.get().x;
+        if self.upcast::<Event>().dispatching() &&
+            let Some(page_point) = self.page_point.get()
+        {
+            return page_point.x;
         }
 
         // > 2. Let offset be the value of the scrollX attribute of the event’s associated
@@ -551,8 +551,10 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
         // > 1. If the event’s dispatch flag is set, return the vertical coordinate of the
         // > position where the event occurred relative to the origin of the initial
         // > containing block and terminate these steps.
-        if self.upcast::<Event>().dispatching() {
-            return self.page_point.get().y;
+        if self.upcast::<Event>().dispatching() &&
+            let Some(page_point) = self.page_point.get()
+        {
+            return page_point.y;
         }
 
         // > 2. Let offset be the value of the scrollY attribute of the event’s associated
@@ -653,7 +655,7 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
     /// <https://w3c.github.io/pointerevents/#dom-mouseevent-initmouseevent>
     fn InitMouseEvent(
         &self,
-        cx: &mut JSContext,
+        _cx: &mut JSContext,
         type_arg: DOMString,
         can_bubble_arg: bool,
         cancelable_arg: bool,
@@ -685,13 +687,7 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
             .set(Point2D::new(screen_x_arg, screen_y_arg));
         self.client_point
             .set(Point2D::new(client_x_arg, client_y_arg));
-
-        let global = self.global();
-        let scroll_offset = global.as_window().scroll_offset(cx);
-        self.page_point.set(Point2D::new(
-            scroll_offset.x as i32 + client_x_arg,
-            scroll_offset.y as i32 + client_y_arg,
-        ));
+        self.page_point.set(None);
 
         let mut modifiers = Modifiers::empty();
         if ctrl_key_arg {

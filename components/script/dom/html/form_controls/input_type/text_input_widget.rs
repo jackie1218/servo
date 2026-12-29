@@ -31,7 +31,7 @@ const PASSWORD_REPLACEMENT_CHAR: char = '●';
 #[derive(Default, JSTraceable, MallocSizeOf, PartialEq)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct TextInputWidget {
-    shadow_tree: DomRefCell<Option<TextInputWidgetShadowTree>>,
+    shadow_tree: DomRefCell<Option<Box<TextInputWidgetShadowTree>>>,
 }
 
 impl TextInputWidget {
@@ -264,13 +264,14 @@ impl<Element: TextControlElement> SpecificShadowTree<Element, TextInputWidget>
     }
 }
 
-impl UAShadowRoot<TextInputWidgetShadowTree> for TextInputWidget {
+impl UAShadowRoot<Box<TextInputWidgetShadowTree>> for TextInputWidget {
     fn store_for_shadow_tree(&self, cx: &mut JSContext, shadow_root: DomRoot<ShadowRoot>) {
-        *self.shadow_tree.safe_borrow_mut(cx.no_gc()) =
-            Some(TextInputWidgetShadowTree::new(cx, shadow_root.upcast()));
+        *self.shadow_tree.safe_borrow_mut(cx.no_gc()) = Some(Box::new(
+            TextInputWidgetShadowTree::new(cx, shadow_root.upcast()),
+        ));
     }
 
-    fn borrow_for_shadow_tree(&self) -> Ref<'_, Option<TextInputWidgetShadowTree>> {
+    fn borrow_for_shadow_tree(&self) -> Ref<'_, Option<Box<TextInputWidgetShadowTree>>> {
         self.shadow_tree.borrow()
     }
 }

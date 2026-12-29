@@ -913,6 +913,14 @@ impl Runtime {
             if let Some(val) = in_range(pref!(js_mem_gc_urgent_threshold_mb), 0, 10_000) {
                 JS_SetGCParameter(cx, JSGCParamKey::JSGC_URGENT_THRESHOLD_MB, val as u32);
             }
+            // Start the generational nursery at 4 MB (instead of SpiderMonkey's 256 KB
+            // default) to avoid repeated 256 KB -> 1 MB -> 2 MB -> 4 MB minor GC growth
+            // cycles on fresh iframes and short-lived allocation bursts.
+            // `JSGC_PARALLEL_MARKING_ENABLED` is intentionally left disabled because
+            // SpiderMonkey parallel marking invokes `JSClass::doTrace` concurrently on
+            // helper threads, which is unsound with Servo's non-atomic `DomRefCell::borrow`
+            // and `assert_in_script()` checks during tracing.
+            JS_SetGCParameter(cx, JSGCParamKey::JSGC_MIN_NURSERY_BYTES, 4 * 1024 * 1024);
         }
         Runtime {
             rt: runtime,
@@ -939,6 +947,7 @@ impl Drop for Runtime {
 
         LivePromiseReferences::destruct();
         script_bindings::refcounted::LiveDOMReferences::destruct();
+        script_bindings::utils::clear_dictionary_property_key_cache();
         mark_runtime_dead();
     }
 }

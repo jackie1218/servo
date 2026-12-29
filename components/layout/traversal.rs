@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use layout_api::{
     DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
@@ -25,10 +26,6 @@ pub struct RecalcStyle<'a> {
 impl<'a> RecalcStyle<'a> {
     pub(crate) fn new(context: &'a LayoutContext<'a>) -> Self {
         RecalcStyle { context }
-    }
-
-    pub(crate) fn context(&self) -> &LayoutContext<'a> {
-        self.context
     }
 }
 
@@ -218,6 +215,10 @@ pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
     damage_from_environment: LayoutDamage,
     layout_roots: &mut Vec<LayoutRoot<'dom>>,
 ) -> LayoutDamage {
+    let dirty_root_is_purely_out_of_flow_abspos = dirty_root
+        .has_no_box_or_is_out_of_flow_abspos_box() &&
+        dirty_root.is_display_none_or_abspos_generating_box();
+
     // First process damage below the dirty root, returning the damage that
     // should be propagated upward into the clean part of the tree.
     let layout_damage = compute_damage_and_rebuild_box_tree_below_dirty_root(
@@ -241,6 +242,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
         layout_context,
         dirty_root,
         layout_damage,
+        dirty_root_is_purely_out_of_flow_abspos,
         layout_roots,
     );
 
@@ -259,6 +261,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
     layout_context: &LayoutContext,
     dirty_root: ServoLayoutNode<'dom>,
     layout_damage: LayoutDamage,
+    dirty_root_is_purely_out_of_flow_abspos: bool,
     layout_roots: &mut Vec<LayoutRoot<'dom>>,
 ) -> LayoutDamage {
     // Cases where propagating damage up the tree is necessary:
@@ -303,6 +306,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
     }
 
     let mut damage_for_parent = layout_damage;
+    let mut direct_child_is_purely_out_of_flow_abspos = dirty_root_is_purely_out_of_flow_abspos;
     let mut maybe_parent_node = unsafe { dirty_root.dangerous_flat_tree_parent() };
     while let Some(parent_node) = maybe_parent_node {
         let damage_set = ElementDamageSet {
@@ -314,7 +318,9 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
             // any existing layout roots, but they may isolate upward flowing fragment
             // tree damage.
             incoming_layout_root_count: layout_roots.len(),
+            all_damaged_children_are_out_of_flow_abspos: direct_child_is_purely_out_of_flow_abspos,
         };
+        direct_child_is_purely_out_of_flow_abspos = false;
 
         damage_for_parent = damage_set.apply_damage(layout_context, layout_roots);
         maybe_parent_node = unsafe { parent_node.dangerous_flat_tree_parent() };
@@ -362,6 +368,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         on_element: element_damage,
         from_children: LayoutDamage::empty(),
         incoming_layout_root_count: layout_roots.len(),
+        all_damaged_children_are_out_of_flow_abspos: false,
     };
 
     // Depending on the incoming damage, it can be isolated, meaning that some damage
@@ -403,6 +410,7 @@ pub(crate) struct ElementDamageSet<'a> {
     pub on_element: LayoutDamage,
     pub from_children: LayoutDamage,
     pub incoming_layout_root_count: usize,
+    all_damaged_children_are_out_of_flow_abspos: bool,
 }
 
 impl<'a> ElementDamageSet<'a> {
@@ -454,16 +462,34 @@ impl<'a> ElementDamageSet<'a> {
         if has_dirty_descendants ||
             damage_for_children.intersects(LayoutDamage::BoxDamage | LayoutDamage::Relayout)
         {
+            let mut saw_layout_damaged_child = false;
+            let mut all_out_of_flow_abspos = true;
             for child in self.node.flat_tree_children() {
                 if child.is_element() {
-                    self.from_children |= compute_damage_and_rebuild_box_tree_below_dirty_root(
+                    let child_is_purely_out_of_flow_abspos =
+                        child.has_no_box_or_is_out_of_flow_abspos_box() &&
+                            child.is_display_none_or_abspos_generating_box();
+                    let child_damage = compute_damage_and_rebuild_box_tree_below_dirty_root(
                         layout_context,
                         child,
                         damage_for_children,
                         layout_roots,
                     );
+                    if child_damage.intersects(
+                        LayoutDamage::Relayout |
+                            LayoutDamage::DescendantHasBoxDamage |
+                            LayoutDamage::RecomputeInlineContentSizes,
+                    ) {
+                        saw_layout_damaged_child = true;
+                        if !child_is_purely_out_of_flow_abspos {
+                            all_out_of_flow_abspos = false;
+                        }
+                    }
+                    self.from_children |= child_damage;
                 }
             }
+            self.all_damaged_children_are_out_of_flow_abspos =
+                saw_layout_damaged_child && all_out_of_flow_abspos;
         }
     }
 
@@ -493,13 +519,56 @@ impl<'a> ElementDamageSet<'a> {
             BoxDamageAction::TryRebuild => {
                 discard_any_descendant_layout_roots(layout_roots);
 
+                // If this element is already an isolated `LayoutRoot` and only its descendants
+                // have box damage, preserve its `LayoutRoot` wrapper across the in-place box
+                // rebuild so we can re-lay out just this root instead of forcing a full relayout.
+                let existing_layout_root = if self.on_element.is_empty() &&
+                    !self.from_parent.contains(LayoutDamage::Relayout) &&
+                    let Ok(layout_root) = LayoutRoot::try_from(self.node)
+                {
+                    self.node
+                        .with_layout_box_base(|base| base.fragments().first().cloned())
+                        .flatten()
+                        .map(|saved_fragment| (layout_root, saved_fragment))
+                } else {
+                    None
+                };
+
                 if self
                     .node
                     .rebuild_box_tree_from_independent_formatting_context(layout_context)
                 {
-                    // In this case, we have rebuilt the box tree from this point and we do not
-                    // have to propagate rebuild box tree damage up the tree any further.
-                    LayoutDamage::Relayout | LayoutDamage::RecomputeInlineContentSizes
+                    if let Some((layout_root, saved_fragment)) = existing_layout_root {
+                        self.node.with_layout_box_base(|base| {
+                            base.set_fragment(saved_fragment);
+                            base.mark_fragments_as_descendants_changed();
+                        });
+                        layout_roots.push(layout_root);
+                        LayoutDamage::RecalculateOverflow |
+                            LayoutDamage::DescendantCollectedAsLayoutRoot
+                    } else {
+                        // In this case, we have rebuilt the box tree from this point and we do not
+                        // have to propagate rebuild box tree damage up the tree any further.
+                        let mut damage_for_parent = LayoutDamage::Relayout;
+                        if !self.on_element.is_empty() {
+                            if !self.node.is_absolutely_positioned() {
+                                damage_for_parent.insert(LayoutDamage::RecomputeInlineContentSizes);
+                            }
+                        } else if !self.all_damaged_children_are_out_of_flow_abspos {
+                            let inline_size_depends_on_content = self
+                                .node
+                                .with_layout_box_base(|base| {
+                                    !base.base_fragment_info.is_anonymous() &&
+                                        base.outer_inline_content_sizes_depend_on_content
+                                            .load(Ordering::Relaxed)
+                                })
+                                .unwrap_or(true);
+                            if inline_size_depends_on_content {
+                                damage_for_parent.insert(LayoutDamage::RecomputeInlineContentSizes);
+                            }
+                        }
+                        damage_for_parent
+                    }
                 } else {
                     // A descendant needs to be rebuilt, but couldn't be rebuilt here,
                     // because this node was an not a rebuild-compatible independent

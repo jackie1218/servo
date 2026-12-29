@@ -42,6 +42,37 @@ impl Text {
         Self::new_with_proto(cx, text, document, None)
     }
 
+    pub(crate) fn new_from_string(
+        cx: &mut js::context::JSContext,
+        text: String,
+        document: &Document,
+    ) -> DomRoot<Text> {
+        Node::reflect_node_with_proto(
+            cx,
+            Box::new(Text {
+                characterdata: CharacterData::new_inherited_string(text, document),
+            }),
+            document,
+            None,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn new_from_str(
+        cx: &mut js::context::JSContext,
+        text: &str,
+        document: &Document,
+    ) -> DomRoot<Text> {
+        Node::reflect_node_with_proto(
+            cx,
+            Box::new(Text {
+                characterdata: CharacterData::new_inherited_str(text, document),
+            }),
+            document,
+            None,
+        )
+    }
+
     fn new_with_proto(
         cx: &mut js::context::JSContext,
         text: DOMString,
@@ -125,7 +156,7 @@ impl TextMethods<crate::DomTypeHolder> for Text {
         let mut text = String::new();
         for ref node in nodes {
             let cdata = node.downcast::<CharacterData>().unwrap();
-            text.push_str(&cdata.data());
+            text.push_str(&cdata.data_str());
         }
         DOMString::from(text)
     }
