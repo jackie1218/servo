@@ -364,4 +364,7 @@ pub enum WebGPURequest {
         device_id: DeviceId,
     },
     DropRenderBundleEncoder(RenderBundleEncoderId),
+    /// Internal wakeup posted by the `WGPU` thread's async pipeline compilation worker pool
+    /// when one or more compiled pipelines are ready to be imported into `Global`.
+    AsyncPipelineReady,
 }

@@ -6,7 +6,7 @@ use std::{ffi, ptr, slice};
 
 use js::context::JSContext;
 use js::conversions::{
-    ConversionResult, FromJSValConvertible, ToJSValConvertible, jsstr_to_string,
+    ConversionBehavior, ConversionResult, FromJSValConvertible, ToJSValConvertible, jsstr_to_string,
 };
 use js::error::throw_type_error;
 use js::glue::{
@@ -214,6 +214,7 @@ impl<T: DomObject> ToJSValConvertible for Dom<T> {
 ///
 /// # Safety
 /// obj must point to a valid, non-null JS object.
+#[inline]
 #[allow(clippy::result_unit_err)]
 pub unsafe fn get_dom_class(obj: *mut JSObject) -> Result<&'static DOMClass, ()> {
     unsafe {
@@ -240,6 +241,7 @@ pub unsafe fn get_dom_class(obj: *mut JSObject) -> Result<&'static DOMClass, ()>
 ///
 /// # Safety
 /// obj must point to a valid, non-null JS object.
+#[inline]
 pub unsafe fn is_dom_proxy(obj: *mut JSObject) -> bool {
     unsafe {
         let clasp = get_object_class(obj);
@@ -257,6 +259,7 @@ pub const DOM_OBJECT_SLOT: u32 = 0;
 ///
 /// # Safety
 /// obj must point to a valid non-null JS object.
+#[inline]
 pub unsafe fn private_from_object(obj: *mut JSObject) -> *const libc::c_void {
     let mut value = UndefinedValue();
     unsafe {
@@ -337,6 +340,7 @@ pub unsafe fn private_from_proto_check(
 /// # Safety
 /// obj must point to a valid, non-null JS object.
 /// cx must point to a valid, non-null JS context.
+#[inline]
 #[allow(clippy::result_unit_err)]
 pub unsafe fn native_from_object<T>(cx: &mut JSContext, obj: *mut JSObject) -> Result<*const T, ()>
 where
@@ -358,6 +362,7 @@ where
 /// # Safety
 /// obj must point to a valid, non-null JS object.
 /// cx must point to a valid, non-null JS context.
+#[inline]
 #[allow(clippy::result_unit_err)]
 pub unsafe fn root_from_object<T>(cx: &mut JSContext, obj: *mut JSObject) -> Result<DomRoot<T>, ()>
 where
@@ -371,6 +376,7 @@ where
 ///
 /// # Safety
 /// cx must point to a valid, non-null JS context.
+#[inline]
 #[allow(clippy::result_unit_err)]
 pub fn root_from_handlevalue<T>(cx: &mut JSContext, v: HandleValue) -> Result<DomRoot<T>, ()>
 where
@@ -674,4 +680,208 @@ where
         Ok(ConversionResult::Failure(error)) => Err(Error::Type(error.into_owned())),
         Err(()) => Err(Error::JSFailed),
     }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::result_unit_err)]
+fn int_from_jsval_slow<T: FromJSValConvertible<Config = ConversionBehavior>>(
+    cx: &mut JSContext,
+    val: HandleValue,
+    behavior: ConversionBehavior,
+) -> Result<ConversionResult<T>, ()> {
+    T::from_jsval(cx, val, behavior)
+}
+
+/// Fast-path WebIDL `byte` (`i8`) conversion avoiding out-of-line `FromJSValConvertible` and
+/// `libm` `floor@PLT` calls for in-range `int32` JS values.
+#[inline(always)]
+#[allow(clippy::result_unit_err)]
+pub fn fast_i8_from_jsval(
+    cx: &mut JSContext,
+    val: HandleValue,
+    behavior: ConversionBehavior,
+) -> Result<ConversionResult<i8>, ()> {
+    let raw = val.get();
+    if raw.is_int32() {
+        let i = raw.to_int32();
+        match behavior {
+            ConversionBehavior::Default => return Ok(ConversionResult::Success(i as i8)),
+            ConversionBehavior::EnforceRange => {
+                if (i8::MIN as i32..=i8::MAX as i32).contains(&i) {
+                    return Ok(ConversionResult::Success(i as i8));
+                }
+            },
+            ConversionBehavior::Clamp => {
+                return Ok(ConversionResult::Success(
+                    i.clamp(i8::MIN as i32, i8::MAX as i32) as i8,
+                ));
+            },
+        }
+    }
+    int_from_jsval_slow(cx, val, behavior)
+}
+
+/// Fast-path WebIDL `octet` (`u8`) conversion avoiding out-of-line `FromJSValConvertible` and
+/// `libm` `floor@PLT` calls for in-range `int32` JS values.
+#[inline(always)]
+#[allow(clippy::result_unit_err)]
+pub fn fast_u8_from_jsval(
+    cx: &mut JSContext,
+    val: HandleValue,
+    behavior: ConversionBehavior,
+) -> Result<ConversionResult<u8>, ()> {
+    let raw = val.get();
+    if raw.is_int32() {
+        let i = raw.to_int32();
+        match behavior {
+            ConversionBehavior::Default => return Ok(ConversionResult::Success(i as u8)),
+            ConversionBehavior::EnforceRange => {
+                if (0..=u8::MAX as i32).contains(&i) {
+                    return Ok(ConversionResult::Success(i as u8));
+                }
+            },
+            ConversionBehavior::Clamp => {
+                return Ok(ConversionResult::Success(i.clamp(0, u8::MAX as i32) as u8));
+            },
+        }
+    }
+    int_from_jsval_slow(cx, val, behavior)
+}
+
+/// Fast-path WebIDL `short` (`i16`) conversion avoiding out-of-line `FromJSValConvertible` and
+/// `libm` `floor@PLT` calls for in-range `int32` JS values.
+#[inline(always)]
+#[allow(clippy::result_unit_err)]
+pub fn fast_i16_from_jsval(
+    cx: &mut JSContext,
+    val: HandleValue,
+    behavior: ConversionBehavior,
+) -> Result<ConversionResult<i16>, ()> {
+    let raw = val.get();
+    if raw.is_int32() {
+        let i = raw.to_int32();
+        match behavior {
+            ConversionBehavior::Default => return Ok(ConversionResult::Success(i as i16)),
+            ConversionBehavior::EnforceRange => {
+                if (i16::MIN as i32..=i16::MAX as i32).contains(&i) {
+                    return Ok(ConversionResult::Success(i as i16));
+                }
+            },
+            ConversionBehavior::Clamp => {
+                return Ok(ConversionResult::Success(
+                    i.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                ));
+            },
+        }
+    }
+    int_from_jsval_slow(cx, val, behavior)
+}
+
+/// Fast-path WebIDL `unsigned short` (`u16`) conversion avoiding out-of-line
+/// `FromJSValConvertible` and `libm` `floor@PLT` calls for in-range `int32` JS values.
+#[inline(always)]
+#[allow(clippy::result_unit_err)]
+pub fn fast_u16_from_jsval(
+    cx: &mut JSContext,
+    val: HandleValue,
+    behavior: ConversionBehavior,
+) -> Result<ConversionResult<u16>, ()> {
+    let raw = val.get();
+    if raw.is_int32() {
+        let i = raw.to_int32();
+        match behavior {
+            ConversionBehavior::Default => return Ok(ConversionResult::Success(i as u16)),
+            ConversionBehavior::EnforceRange => {
+                if (0..=u16::MAX as i32).contains(&i) {
+                    return Ok(ConversionResult::Success(i as u16));
+                }
+            },
+            ConversionBehavior::Clamp => {
+                return Ok(ConversionResult::Success(i.clamp(0, u16::MAX as i32) as u16));
+            },
+        }
+    }
+    int_from_jsval_slow(cx, val, behavior)
+}
+
+/// Fast-path WebIDL `long` (`i32`) conversion avoiding out-of-line `FromJSValConvertible` and
+/// `libm` `floor@PLT` calls for `int32` JS values.
+#[inline(always)]
+#[allow(clippy::result_unit_err)]
+pub fn fast_i32_from_jsval(
+    cx: &mut JSContext,
+    val: HandleValue,
+    behavior: ConversionBehavior,
+) -> Result<ConversionResult<i32>, ()> {
+    let raw = val.get();
+    if raw.is_int32() {
+        return Ok(ConversionResult::Success(raw.to_int32()));
+    }
+    int_from_jsval_slow(cx, val, behavior)
+}
+
+/// Fast-path WebIDL `unsigned long` (`u32`) conversion avoiding out-of-line
+/// `FromJSValConvertible` and `libm` `floor@PLT` calls for in-range `int32` JS values.
+#[inline(always)]
+#[allow(clippy::result_unit_err)]
+pub fn fast_u32_from_jsval(
+    cx: &mut JSContext,
+    val: HandleValue,
+    behavior: ConversionBehavior,
+) -> Result<ConversionResult<u32>, ()> {
+    let raw = val.get();
+    if raw.is_int32() {
+        let i = raw.to_int32();
+        match behavior {
+            ConversionBehavior::Default => return Ok(ConversionResult::Success(i as u32)),
+            ConversionBehavior::EnforceRange => {
+                if i >= 0 {
+                    return Ok(ConversionResult::Success(i as u32));
+                }
+            },
+            ConversionBehavior::Clamp => return Ok(ConversionResult::Success(i.max(0) as u32)),
+        }
+    }
+    int_from_jsval_slow(cx, val, behavior)
+}
+
+/// Fast-path WebIDL `long long` (`i64`) conversion avoiding out-of-line `FromJSValConvertible` and
+/// `libm` `floor@PLT` calls for `int32` JS values.
+#[inline(always)]
+#[allow(clippy::result_unit_err)]
+pub fn fast_i64_from_jsval(
+    cx: &mut JSContext,
+    val: HandleValue,
+    behavior: ConversionBehavior,
+) -> Result<ConversionResult<i64>, ()> {
+    let raw = val.get();
+    if raw.is_int32() {
+        return Ok(ConversionResult::Success(raw.to_int32() as i64));
+    }
+    int_from_jsval_slow(cx, val, behavior)
+}
+
+/// Fast-path WebIDL `unsigned long long` (`u64`) conversion avoiding out-of-line
+/// `FromJSValConvertible` and `libm` `floor@PLT` calls for non-negative `int32` JS values.
+#[inline(always)]
+#[allow(clippy::result_unit_err)]
+pub fn fast_u64_from_jsval(
+    cx: &mut JSContext,
+    val: HandleValue,
+    behavior: ConversionBehavior,
+) -> Result<ConversionResult<u64>, ()> {
+    let raw = val.get();
+    if raw.is_int32() {
+        let i = raw.to_int32();
+        match behavior {
+            ConversionBehavior::Default | ConversionBehavior::EnforceRange => {
+                if i >= 0 {
+                    return Ok(ConversionResult::Success(i as u64));
+                }
+            },
+            ConversionBehavior::Clamp => return Ok(ConversionResult::Success(i.max(0) as u64)),
+        }
+    }
+    int_from_jsval_slow(cx, val, behavior)
 }

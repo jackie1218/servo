@@ -50,6 +50,48 @@ use crate::gputexture::GPUTexture;
 use crate::gputextureview::GPUTextureView;
 use crate::traits::{Equivalence, WebGPUGlobalTrait, WebGPUPromise};
 
+/// Fixed-size zero-allocation direct-mapped pointer cache used to filter duplicate
+/// `retain_*` calls on hot render/compute pass bindings without heap allocation or rehashing.
+///
+/// Soundness: a direct-mapped cache can only produce false misses (causing a duplicate `Dom<T>`
+/// push), never false hits, because slots store exact non-zero DOM addresses and are zeroed
+/// whenever `retained_resources` is cleared.
+const RETAIN_CACHE_BITS: u32 = 6;
+const RETAIN_CACHE_LEN: usize = 1 << RETAIN_CACHE_BITS;
+#[cfg(target_pointer_width = "64")]
+const RETAIN_HASH_MUL: usize = 0x9e37_79b9_7f4a_7c15;
+#[cfg(not(target_pointer_width = "64"))]
+const RETAIN_HASH_MUL: usize = 0x9e37_79b9;
+
+struct RetainedPtrCache([Cell<usize>; RETAIN_CACHE_LEN]);
+
+impl Default for RetainedPtrCache {
+    #[inline]
+    fn default() -> Self {
+        Self([const { Cell::new(0) }; RETAIN_CACHE_LEN])
+    }
+}
+
+impl RetainedPtrCache {
+    #[inline(always)]
+    fn insert(&self, addr: usize) -> bool {
+        let slot = ((addr >> 4).wrapping_mul(RETAIN_HASH_MUL)) >> (usize::BITS - RETAIN_CACHE_BITS);
+        let entry = &self.0[slot & (RETAIN_CACHE_LEN - 1)];
+        if entry.get() == addr {
+            return false;
+        }
+        entry.set(addr);
+        true
+    }
+
+    #[inline]
+    fn clear(&self) {
+        for slot in &self.0 {
+            slot.set(0);
+        }
+    }
+}
+
 /// WebGPU command encoder state mirrored on the script thread so commands and
 /// passes can be batched locally until `finish()` without losing validation semantics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, MallocSizeOf)]
@@ -110,6 +152,12 @@ pub struct GPUCommandEncoder<D: DomTypes> {
     #[no_trace]
     state: Cell<EncoderState>,
     retained_resources: DomRefCell<Vec<RetainedWebGPUResource<D>>>,
+    /// Raw DOM object addresses already present in `retained_resources`, avoiding duplicate
+    /// GC-traced `Dom<T>` entries when the same buffers/bind groups/pipelines are bound
+    /// thousands of times per encoder. Always cleared alongside `retained_resources`.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Inline pointer deduplication cache"]
+    retained_resource_ptrs: RetainedPtrCache,
 }
 
 impl<D: Equivalence> GPUCommandEncoder<D> {
@@ -128,6 +176,7 @@ impl<D: Equivalence> GPUCommandEncoder<D> {
             ops: RefCell::new(Vec::new()),
             state: Cell::new(EncoderState::Open),
             retained_resources: DomRefCell::new(Vec::new()),
+            retained_resource_ptrs: RetainedPtrCache::default(),
         }
     }
 
@@ -187,10 +236,21 @@ where
         }
     }
 
+    fn clear_retained_resources(&self) {
+        self.retained_resources.borrow_mut().clear();
+        self.retained_resource_ptrs.clear();
+    }
+
+    #[inline(always)]
+    fn mark_retained<T>(&self, resource: &T) -> bool {
+        self.retained_resource_ptrs
+            .insert(std::ptr::from_ref(resource) as usize)
+    }
+
     fn invalidate_locked(&self) {
         self.state.set(EncoderState::Invalid);
         self.ops.borrow_mut().clear();
-        self.retained_resources.borrow_mut().clear();
+        self.clear_retained_resources();
     }
 
     fn begin_pass(&self) -> PassState {
@@ -324,21 +384,27 @@ where
     }
 
     pub(crate) fn retain_buffer(&self, buffer: &GPUBuffer<D>) {
-        self.retained_resources
-            .borrow_mut()
-            .push(RetainedWebGPUResource::Buffer(Dom::from_ref(buffer)));
+        if self.mark_retained(buffer) {
+            self.retained_resources
+                .borrow_mut()
+                .push(RetainedWebGPUResource::Buffer(Dom::from_ref(buffer)));
+        }
     }
 
     pub(crate) fn retain_texture(&self, texture: &GPUTexture<D>) {
-        self.retained_resources
-            .borrow_mut()
-            .push(RetainedWebGPUResource::Texture(Dom::from_ref(texture)));
+        if self.mark_retained(texture) {
+            self.retained_resources
+                .borrow_mut()
+                .push(RetainedWebGPUResource::Texture(Dom::from_ref(texture)));
+        }
     }
 
     pub(crate) fn retain_texture_view(&self, view: &GPUTextureView<D>) {
-        self.retained_resources
-            .borrow_mut()
-            .push(RetainedWebGPUResource::TextureView(Dom::from_ref(view)));
+        if self.mark_retained(view) {
+            self.retained_resources
+                .borrow_mut()
+                .push(RetainedWebGPUResource::TextureView(Dom::from_ref(view)));
+        }
     }
 
     fn retain_texture_or_view(&self, texture_or_view: &GPUTextureOrGPUTextureView<D>) {
@@ -349,37 +415,47 @@ where
     }
 
     pub(crate) fn retain_bind_group(&self, bind_group: &GPUBindGroup<D>) {
-        self.retained_resources
-            .borrow_mut()
-            .push(RetainedWebGPUResource::BindGroup(Dom::from_ref(bind_group)));
+        if self.mark_retained(bind_group) {
+            self.retained_resources
+                .borrow_mut()
+                .push(RetainedWebGPUResource::BindGroup(Dom::from_ref(bind_group)));
+        }
     }
 
     pub(crate) fn retain_render_pipeline(&self, pipeline: &GPURenderPipeline<D>) {
-        self.retained_resources
-            .borrow_mut()
-            .push(RetainedWebGPUResource::RenderPipeline(Dom::from_ref(
-                pipeline,
-            )));
+        if self.mark_retained(pipeline) {
+            self.retained_resources
+                .borrow_mut()
+                .push(RetainedWebGPUResource::RenderPipeline(Dom::from_ref(
+                    pipeline,
+                )));
+        }
     }
 
     pub(crate) fn retain_compute_pipeline(&self, pipeline: &GPUComputePipeline<D>) {
-        self.retained_resources
-            .borrow_mut()
-            .push(RetainedWebGPUResource::ComputePipeline(Dom::from_ref(
-                pipeline,
-            )));
+        if self.mark_retained(pipeline) {
+            self.retained_resources
+                .borrow_mut()
+                .push(RetainedWebGPUResource::ComputePipeline(Dom::from_ref(
+                    pipeline,
+                )));
+        }
     }
 
     pub(crate) fn retain_render_bundle(&self, bundle: &GPURenderBundle<D>) {
-        self.retained_resources
-            .borrow_mut()
-            .push(RetainedWebGPUResource::RenderBundle(Dom::from_ref(bundle)));
+        if self.mark_retained(bundle) {
+            self.retained_resources
+                .borrow_mut()
+                .push(RetainedWebGPUResource::RenderBundle(Dom::from_ref(bundle)));
+        }
     }
 
     pub(crate) fn retain_query_set(&self, query_set: &GPUQuerySet<D>) {
-        self.retained_resources
-            .borrow_mut()
-            .push(RetainedWebGPUResource::QuerySet(Dom::from_ref(query_set)));
+        if self.mark_retained(query_set) {
+            self.retained_resources
+                .borrow_mut()
+                .push(RetainedWebGPUResource::QuerySet(Dom::from_ref(query_set)));
+        }
     }
 }
 
@@ -660,7 +736,7 @@ where
 
         // Safe to release retained DOM references now: `EncodeAndFinishCommandBuffer`
         // is already enqueued ahead of any subsequent GC `Drop*` messages on `self.channel`.
-        self.retained_resources.borrow_mut().clear();
+        self.clear_retained_resources();
 
         let buffer = WebGPUCommandBuffer(command_buffer_id);
         GPUCommandBuffer::new(

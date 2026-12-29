@@ -503,6 +503,22 @@ impl EventTarget {
         }
     }
 
+    /// Fast check for whether this target has any non-removed listeners for `type_` in `phase`.
+    #[inline]
+    pub(crate) fn has_listeners_for_phase(&self, type_: &Atom, phase: ListenerPhase) -> bool {
+        let handlers = self.handlers.borrow();
+        let Some(handlers) = handlers.as_ref() else {
+            return false;
+        };
+        let Some(listeners) = handlers.get(type_) else {
+            return false;
+        };
+        listeners.iter().any(|entry| {
+            let entry = entry.borrow();
+            !entry.removed() && entry.phase() == phase
+        })
+    }
+
     pub(crate) fn get_listeners_for(&self, type_: &Atom) -> EventListeners {
         self.handlers
             .borrow()

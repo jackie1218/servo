@@ -31,7 +31,7 @@ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
-use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::str::{BorrowedDOMString, DOMString};
 use crate::dom::element::Element;
 use crate::dom::htmloptgroupelement::HTMLOptGroupElement;
 use crate::dom::htmloptionelement::HTMLOptionElement;
@@ -496,6 +496,118 @@ impl CSSStyleDeclaration {
 
         Ok(())
     }
+
+    fn set_property_borrowed(
+        &self,
+        cx: &mut JSContext,
+        id: PropertyId,
+        value: &BorrowedDOMString<'_>,
+        priority: &BorrowedDOMString<'_>,
+    ) -> ErrorResult {
+        // Step 1. If the readonly flag is set, then throw a NoModificationAllowedError exception.
+        if self.readonly {
+            return Err(Error::NoModificationAllowed(Some(
+                "This CSS style declaration is read-only".into(),
+            )));
+        }
+
+        // Ignore properties that are not allowed in the specific rule type
+        if !id.allowed_in_rule(self.rule_type().into()) {
+            return Ok(());
+        }
+
+        // Step 3. If value is the empty string, invoke removeProperty()
+        // with property as argument and return.
+        if value.as_str(cx.no_gc()).is_empty() {
+            self.owner.mutate_associated_block(cx, |pdb, changed| {
+                *changed = remove_property(pdb, &id);
+            });
+            return Ok(());
+        }
+
+        // Step 4. If priority is not the empty string and is not an ASCII case-insensitive
+        // match for the string "important", then return.
+        let importance = {
+            let priority_str = priority.as_str(cx.no_gc());
+            if priority_str.is_empty() {
+                Importance::Normal
+            } else if priority_str.eq_ignore_ascii_case("important") {
+                Importance::Important
+            } else {
+                return Ok(());
+            }
+        };
+
+        // Step 5.
+        let window = self.owner.window();
+        let quirks_mode = window.Document().quirks_mode();
+        let base_url = UrlExtraData(self.owner.base_url().get_arc());
+        let mut declarations = SourcePropertyDeclaration::default();
+        let result = parse_one_declaration_into(
+            &mut declarations,
+            id,
+            value.as_str(cx.no_gc()),
+            Origin::Author,
+            &base_url,
+            Some(window.css_error_reporter()),
+            ParsingMode::DEFAULT,
+            quirks_mode,
+            self.rule_type(),
+        );
+
+        // Step 6.
+        if result.is_err() {
+            return Ok(());
+        }
+
+        self.owner.mutate_associated_block(cx, |pdb, changed| {
+            let mut updates = Default::default();
+            *changed = pdb.prepare_for_update(&declarations, importance, &mut updates);
+
+            if !*changed {
+                return;
+            }
+
+            // Step 7
+            // Step 8
+            pdb.update(declarations.drain(), importance, &mut updates);
+        });
+
+        Ok(())
+    }
+
+    fn get_property_priority_str(&self, property: &str) -> DOMString {
+        if self.is::<CSSFontFaceDescriptors>() {
+            // Font face descriptors do not have priorities.
+            // https://searchfox.org/firefox-main/rev/91c8ca3faa6ccbb72d65d89401fd31fd3313afc4/layout/style/CSSFontFaceRule.cpp#84-89
+            return DOMString::new();
+        }
+
+        if self.readonly {
+            // Readonly style declarations are used for getComputedStyle.
+            return DOMString::new();
+        }
+        let id = match PropertyId::parse_enabled_for_all_content(property) {
+            Ok(id) => id,
+            Err(..) => return DOMString::new(),
+        };
+
+        self.owner.with_block(|pdb| {
+            if let CSSPropertyDeclarationBlockRef::PropertyDeclarationBlock(pdb_inner) = pdb {
+                // Step 2. If property is a case-sensitive match for a property name
+                // of a CSS declaration in the declarations that has the important flag set,
+                // return the string "important".
+                if pdb_inner.property_priority(&id).important() {
+                    DOMString::from_static("important")
+                } else {
+                    // Step 3. Return the empty string.
+                    DOMString::new()
+                }
+            } else {
+                unreachable!("CSSFontFaceDescriptors do not have priority")
+            }
+        })
+    }
 }
 
 pub(crate) static ENABLED_LONGHAND_PROPERTIES: LazyLock<Vec<LonghandId>> = LazyLock::new(|| {
@@ -574,38 +686,35 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         }
     }
 
+    /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-getpropertyvalue>
+    fn GetPropertyValueBorrowed(
+        &self,
+        cx: &mut JSContext,
+        property: BorrowedDOMString<'_>,
+    ) -> DOMString {
+        if let Some(css_font_face_descriptors) = self.downcast::<CSSFontFaceDescriptors>() {
+            css_font_face_descriptors.get_property_value(property.as_str(cx.no_gc()))
+        } else {
+            let Ok(id) = PropertyId::parse_enabled_for_all_content(property.as_str(cx.no_gc()))
+            else {
+                return DOMString::new();
+            };
+            self.get_property_value(cx, id)
+        }
+    }
+
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-getpropertypriority>
     fn GetPropertyPriority(&self, property: DOMString) -> DOMString {
-        if self.is::<CSSFontFaceDescriptors>() {
-            // Font face descriptors do not have priorities.
-            // https://searchfox.org/firefox-main/rev/91c8ca3faa6ccbb72d65d89401fd31fd3313afc4/layout/style/CSSFontFaceRule.cpp#84-89
-            return DOMString::new();
-        }
+        self.get_property_priority_str(&property.str())
+    }
 
-        if self.readonly {
-            // Readonly style declarations are used for getComputedStyle.
-            return DOMString::new();
-        }
-        let id = match PropertyId::parse_enabled_for_all_content(&property.str()) {
-            Ok(id) => id,
-            Err(..) => return DOMString::new(),
-        };
-
-        self.owner.with_block(|pdb| {
-            if let CSSPropertyDeclarationBlockRef::PropertyDeclarationBlock(pdb_inner) = pdb {
-                // Step 2. If property is a case-sensitive match for a property name
-                // of a CSS declaration in the declarations that has the important flag set,
-                // return the string "important".
-                if pdb_inner.property_priority(&id).important() {
-                    DOMString::from_static("important")
-                } else {
-                    // Step 3. Return the empty string.
-                    DOMString::new()
-                }
-            } else {
-                unreachable!("CSSFontFaceDescriptors do not have priority")
-            }
-        })
+    /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-getpropertypriority>
+    fn GetPropertyPriorityBorrowed(
+        &self,
+        no_gc: &NoGC,
+        property: BorrowedDOMString<'_>,
+    ) -> DOMString {
+        self.get_property_priority_str(property.as_str(no_gc))
     }
 
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-setproperty>
@@ -624,6 +733,25 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         )
     }
 
+    /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-setproperty>
+    fn SetPropertyBorrowed(
+        &self,
+        cx: &mut JSContext,
+        property: BorrowedDOMString<'_>,
+        value: BorrowedDOMString<'_>,
+        priority: BorrowedDOMString<'_>,
+    ) -> ErrorResult {
+        if self.readonly {
+            return Err(Error::NoModificationAllowed(Some(
+                "This CSS style declaration is read-only".into(),
+            )));
+        }
+        let Ok(id) = PropertyId::parse_enabled_for_all_content(property.as_str(cx.no_gc())) else {
+            return Ok(());
+        };
+        self.set_property_borrowed(cx, id, &value, &priority)
+    }
+
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-removeproperty>
     fn RemoveProperty(&self, cx: &mut JSContext, property: DOMString) -> Fallible<DOMString> {
         // Step 1
@@ -636,6 +764,34 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         let id = match with_domstring_str(&property, cx.no_gc(), |s| {
             PropertyId::parse_enabled_for_all_content(s)
         }) {
+            Ok(id) => id,
+            Err(..) => return Ok(DOMString::new()),
+        };
+
+        let mut string = String::new();
+        self.owner.mutate_associated_block(cx, |pdb, changed| {
+            pdb.property_value_to_css(&id, &mut string).unwrap();
+            *changed = remove_property(pdb, &id);
+        });
+
+        // Step 6
+        Ok(DOMString::from(string))
+    }
+
+    /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-removeproperty>
+    fn RemovePropertyBorrowed(
+        &self,
+        cx: &mut JSContext,
+        property: BorrowedDOMString<'_>,
+    ) -> Fallible<DOMString> {
+        // Step 1
+        if self.readonly {
+            return Err(Error::NoModificationAllowed(Some(
+                "This CSS style declaration is read-only".into(),
+            )));
+        }
+
+        let id = match PropertyId::parse_enabled_for_all_content(property.as_str(cx.no_gc())) {
             Ok(id) => id,
             Err(..) => return Ok(DOMString::new()),
         };
@@ -706,7 +862,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-csstext>
-    fn SetCssText(&self, cx: &mut JSContext, value: DOMString) -> ErrorResult {
+    fn SetCssText(&self, cx: &mut JSContext, value: BorrowedDOMString<'_>) -> ErrorResult {
         // Step 1. If the readonly flag is set, then throw a NoModificationAllowedError exception.
         if self.readonly {
             return Err(Error::NoModificationAllowed(Some(
@@ -717,15 +873,13 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         let window = self.owner.window();
         let quirks_mode = window.Document().quirks_mode();
         let base_url = UrlExtraData(self.owner.base_url().get_arc());
-        let parsed = with_domstring_str(&value, cx.no_gc(), |value_str| {
-            parse_style_attribute(
-                value_str,
-                &base_url,
-                Some(window.css_error_reporter()),
-                quirks_mode,
-                self.rule_type(),
-            )
-        });
+        let parsed = parse_style_attribute(
+            value.as_str(cx.no_gc()),
+            &base_url,
+            Some(window.css_error_reporter()),
+            quirks_mode,
+            self.rule_type(),
+        );
         self.owner.mutate_associated_block(cx, |pdb, _changed| {
             // Step 3
             *pdb = parsed;

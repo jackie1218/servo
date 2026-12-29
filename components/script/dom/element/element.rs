@@ -65,7 +65,7 @@ use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
 use style::selector_parser::{RestyleDamage, SelectorImpl, SelectorParser, Snapshot};
 use style::servo::selector_parser::SnapshotFlags;
 use style::shared_lock::Locked;
-use style::str::string_as_ascii_lowercase;
+use style::str::{split_html_space_chars, string_as_ascii_lowercase};
 use style::stylesheets::layer_rule::LayerOrder;
 use style::stylesheets::{CssRuleType, UrlExtraData};
 use style::values::computed::{Overflow, UserSelect};
@@ -125,6 +125,7 @@ use crate::dom::bindings::inheritance::{
 };
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout};
 use crate::dom::bindings::str::{BorrowedDOMString, DOMString};
 use crate::dom::bindings::weakref::WeakRef;
@@ -1911,6 +1912,54 @@ impl Element {
         LocalName::from(name)
     }
 
+    #[inline]
+    fn attr_name_matches_query(attr_name: &str, query: &str, lowercase_query: bool) -> bool {
+        if !lowercase_query {
+            return attr_name == query;
+        }
+        let a = attr_name.as_bytes();
+        let q = query.as_bytes();
+        if a.len() != q.len() {
+            return false;
+        }
+        a.iter()
+            .zip(q.iter())
+            .all(|(&ab, &qb)| ab == qb.to_ascii_lowercase())
+    }
+
+    fn parsed_name_str(&self, name: &str) -> LocalName {
+        if self.html_element_in_html_document() && name.bytes().any(|b| b.is_ascii_uppercase()) {
+            if name.len() <= 64 {
+                let mut buf = [0u8; 64];
+                let bytes = name.as_bytes();
+                buf[..bytes.len()].copy_from_slice(bytes);
+                buf[..bytes.len()].make_ascii_lowercase();
+                let lowered = std::str::from_utf8(&buf[..bytes.len()])
+                    .expect("ASCII lowercasing preserves UTF-8");
+                return LocalName::from(lowered);
+            }
+            return LocalName::from(name.to_ascii_lowercase());
+        }
+        LocalName::from(name)
+    }
+
+    /// Resolve a DOM attribute name to a `LocalName`, reusing an already-present attribute's
+    /// `LocalName` when possible to avoid a global `string_cache` hash-table lookup on
+    /// repeated `setAttribute` updates of the same key.
+    fn parsed_name_str_reuse_existing(&self, name: &str) -> LocalName {
+        let lowercase = self.html_element_in_html_document();
+        if let Some(existing) = self
+            .attrs
+            .borrow()
+            .iter()
+            .find(|attr| Self::attr_name_matches_query(attr.name().as_ref(), name, lowercase))
+            .map(|attr| attr.name().clone())
+        {
+            return existing;
+        }
+        self.parsed_name_str(name)
+    }
+
     pub(crate) fn namespace(&self) -> &Namespace {
         &self.namespace
     }
@@ -2271,6 +2320,49 @@ impl Element {
             .is_some_and(HTMLElement::is_form_associated_custom_element)
     }
 
+    /// Returns `true` when mutating a `Raw` attribute with `(namespace, local_name)` can safely
+    /// skip `handle_attribute_changes` / `vtable_for(self).attribute_mutated` (and avoid cloning
+    /// `old_value`/`new_value`), performing only `Element::attribute_mutated`'s universal
+    /// `explicitly_set_attr_elements` / `USES_ATTR_IN_CONTENT_ATTRIBUTE` / `rev_version` steps.
+    #[inline]
+    fn is_plain_raw_attribute_without_observers(
+        &self,
+        cx: &JSContext,
+        namespace: &Namespace,
+        local_name: &LocalName,
+    ) -> bool {
+        if *namespace != ns!() {
+            return false;
+        }
+        if *local_name != local_name!("class") && !local_name.starts_with("data-") {
+            return false;
+        }
+        if self.is_custom() || self.node.global().as_window().get_exists_mut_observer() {
+            return false;
+        }
+        #[cfg(feature = "devtools")]
+        if self
+            .owner_window_unrooted(cx.no_gc())
+            .live_devtools_updates()
+        {
+            return false;
+        }
+        let _ = cx;
+        true
+    }
+
+    #[inline]
+    fn finish_plain_raw_attribute_mutation(&self, cx: &mut JSContext, local_name: &LocalName) {
+        if let Some(rare_data) = self.rare_data_mut().as_mut() {
+            rare_data.explicitly_set_attr_elements.remove(local_name);
+        }
+        let node = self.upcast::<Node>();
+        if node.get_flag(NodeFlags::USES_ATTR_IN_CONTENT_ATTRIBUTE) {
+            node.dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
+        }
+        node.rev_version(cx.no_gc());
+    }
+
     pub(crate) fn push_new_attribute(
         &self,
         cx: &mut JSContext,
@@ -2280,16 +2372,32 @@ impl Element {
         namespace: Namespace,
         prefix: Option<Prefix>,
     ) {
-        // Build ContentAttributeData on the stack. We keep the original on the
-        // stack for the AttrRef (used by handle_attribute_changes / attribute_mutated),
-        // and push a clone into the RefCell. This avoids holding a RefCell borrow
-        // while attribute_mutated callbacks run (they may call get_attribute() etc.).
+        // Build ContentAttributeData on the stack. When no observers, custom element callbacks,
+        // or specialized `attribute_mutated` hooks need a stack copy, move `data` straight into
+        // `self.attrs` with zero `AttrName`/`AttrValue` cloning.
         let data = ContentAttributeData {
             identifier: AttrName::new(local_name, name, namespace, prefix),
             value,
         };
         let attr_ref = AttrRef::Raw(&data);
         self.will_mutate_attr(cx, attr_ref);
+        if !is_relevant_attribute(data.identifier.namespace(), data.identifier.local_name()) &&
+            !self.is_custom() &&
+            !self.node.global().as_window().get_exists_mut_observer()
+        {
+            self.attrs.push_raw(data);
+            return;
+        }
+        if self.is_plain_raw_attribute_without_observers(
+            cx,
+            data.identifier.namespace(),
+            data.identifier.local_name(),
+        ) {
+            let local_name = data.identifier.local_name().clone();
+            self.attrs.push_raw(data);
+            self.finish_plain_raw_attribute_mutation(cx, &local_name);
+            return;
+        }
         // Step 1: Append to attribute list (push clone, keep original on stack).
         self.attrs.push_raw(ContentAttributeData {
             identifier: data.identifier.clone(),
@@ -2394,16 +2502,20 @@ impl Element {
             .map(map_func)
     }
 
-    /// Like [`Self::with_attribute`], for the attribute whose qualified name is `name`, as
-    /// returned by [`Self::parsed_name`].
-    pub(crate) fn with_attribute_by_name<R, F>(&self, name: &LocalName, map_func: F) -> Option<R>
+    /// Like [`Self::with_attribute`], for the attribute whose qualified name matches `name`
+    /// (ASCII-lowercased for HTML elements in HTML documents per DOM spec), without interning a
+    /// `LocalName` in the global `string_cache`.
+    pub(crate) fn with_attribute_by_name_str<R, F>(&self, name: &str, map_func: F) -> Option<R>
     where
         F: FnOnce(AttrRef<'_>) -> R,
     {
+        let lowercase = self.html_element_in_html_document();
         self.attrs
             .borrow()
             .iter()
-            .find(|attribute| attribute.name() == name)
+            .find(|attribute| {
+                Self::attr_name_matches_query(attribute.name().as_ref(), name, lowercase)
+            })
             .map(map_func)
     }
 
@@ -2650,7 +2762,23 @@ impl Element {
                 .position(find)
                 .map(|idx| match attrs.get(idx).unwrap() {
                     AttrRef::Dom(attr) => Ok(DomRoot::from_ref(attr)),
-                    AttrRef::Raw(data) => Err((idx, data.identifier.clone(), data.value.clone())),
+                    AttrRef::Raw(data) => {
+                        let skip_old_clone = (!is_relevant_attribute(
+                            data.identifier.namespace(),
+                            data.identifier.local_name(),
+                        ) && !self.is_custom() &&
+                            !self.node.global().as_window().get_exists_mut_observer()) ||
+                            self.is_plain_raw_attribute_without_observers(
+                                cx,
+                                data.identifier.namespace(),
+                                data.identifier.local_name(),
+                            );
+                        if skip_old_clone {
+                            Err((idx, data.identifier.clone(), None))
+                        } else {
+                            Err((idx, data.identifier.clone(), Some(data.value.clone())))
+                        }
+                    },
                 })
         };
         match found {
@@ -2658,7 +2786,23 @@ impl Element {
                 // Step 3. Change attribute to value.
                 self.change_attribute(cx, &attr, value);
             },
-            Some(Err((idx, identifier, old_value))) => {
+            Some(Err((idx, identifier, None))) => {
+                // Fast zero-clone path for plain/irrelevant Raw entries without observers.
+                // `element_attr_will_change` only inspects `attr.local_name()` and snapshots
+                // `self.attrs` before we mutate `self.attrs` below.
+                let data = ContentAttributeData { identifier, value };
+                self.will_mutate_attr(cx, AttrRef::Raw(&data));
+                let local_name = is_relevant_attribute(
+                    data.identifier.namespace(),
+                    data.identifier.local_name(),
+                )
+                .then(|| data.identifier.local_name().clone());
+                self.attrs.set(idx, AttributeEntry::Raw(data));
+                if let Some(local_name) = local_name {
+                    self.finish_plain_raw_attribute_mutation(cx, &local_name);
+                }
+            },
+            Some(Err((idx, identifier, Some(old_value)))) => {
                 // Step 3. Mutate the Raw entry in place without allocating an Attr node or JS reflector.
                 let mut data = ContentAttributeData {
                     identifier,
@@ -2735,10 +2879,13 @@ impl Element {
         });
     }
 
-    /// Remove an attribute by qualified name without materializing a DOM `Attr` node
-    /// when the caller does not need the removed `Attr`.
-    fn remove_attribute_by_name_without_dom(&self, cx: &mut JSContext, name: &LocalName) {
-        self.remove_first_matching_attribute_without_dom(cx, |attr| attr.name() == name);
+    /// Remove an attribute by qualified name `&str` without interning a `LocalName` or
+    /// materializing a DOM `Attr` node.
+    fn remove_attribute_by_name_str_without_dom(&self, cx: &mut JSContext, name: &str) {
+        let lowercase = self.html_element_in_html_document();
+        self.remove_first_matching_attribute_without_dom(cx, |attr| {
+            Self::attr_name_matches_query(attr.name().as_ref(), name, lowercase)
+        });
     }
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-remove>
@@ -2778,9 +2925,17 @@ impl Element {
                 .position(find)
                 .map(|idx| match attrs.get(idx).unwrap() {
                     AttrRef::Dom(attr) => Ok((idx, DomRoot::from_ref(attr))),
-                    AttrRef::Raw(data) => Err((idx, data.identifier.clone(), data.value.clone())),
+                    AttrRef::Raw(data) => Err((idx, data.identifier.clone())),
                 })
         };
+        self.remove_found_attribute_without_dom(cx, found);
+    }
+
+    fn remove_found_attribute_without_dom(
+        &self,
+        cx: &mut JSContext,
+        found: Option<Result<(usize, DomRoot<Attr>), (usize, AttrName)>>,
+    ) {
         match found {
             Some(Ok((idx, attr))) => {
                 // Step 2. Remove attribute from element’s attribute list.
@@ -2791,13 +2946,52 @@ impl Element {
                 // Step 4. Handle attribute changes for attribute with element, attribute’s value, and null.
                 self.handle_attribute_changes(cx, AttrRef::Dom(&attr), Some(&attr.value()), None);
             },
-            Some(Err((idx, identifier, value))) => {
-                // Remove Raw entry directly without allocating a DOM Attr node or JS reflector.
-                let data = ContentAttributeData { identifier, value };
-                let attr_ref = AttrRef::Raw(&data);
-                self.will_mutate_attr(cx, attr_ref);
-                self.attrs.remove(idx);
-                self.handle_attribute_changes(cx, attr_ref, Some(&data.value), None);
+            Some(Err((idx, identifier))) => {
+                // Remove Raw entry directly without allocating a DOM Attr node, JS reflector,
+                // or cloning the attribute's `AttrValue`.
+                if self.upcast::<Node>().is_connected() {
+                    let probe = ContentAttributeData {
+                        identifier,
+                        value: AttrValue::String(String::new()),
+                    };
+                    self.will_mutate_attr(cx, AttrRef::Raw(&probe));
+                }
+                match self.attrs.remove(idx) {
+                    AttributeEntry::Raw(data) => {
+                        if !is_relevant_attribute(
+                            data.identifier.namespace(),
+                            data.identifier.local_name(),
+                        ) && !self.is_custom() &&
+                            !self.node.global().as_window().get_exists_mut_observer()
+                        {
+                            return;
+                        }
+                        if self.is_plain_raw_attribute_without_observers(
+                            cx,
+                            data.identifier.namespace(),
+                            data.identifier.local_name(),
+                        ) {
+                            self.finish_plain_raw_attribute_mutation(
+                                cx,
+                                data.identifier.local_name(),
+                            );
+                        } else {
+                            let attr_ref = AttrRef::Raw(&data);
+                            self.handle_attribute_changes(cx, attr_ref, Some(&data.value), None);
+                        }
+                    },
+                    AttributeEntry::Dom(attr) => {
+                        // `will_mutate_attr` (e.g. `<table border>`) materialized this entry.
+                        let attr = attr.as_rooted();
+                        attr.set_owner(cx, None);
+                        self.handle_attribute_changes(
+                            cx,
+                            AttrRef::Dom(&attr),
+                            Some(&attr.value()),
+                            None,
+                        );
+                    },
+                }
             },
             None => {},
         }
@@ -2823,9 +3017,11 @@ impl Element {
     }
 
     pub(crate) fn will_mutate_attr(&self, cx: &mut JSContext, attr: AttrRef<'_>) {
-        self.upcast::<Node>()
-            .owner_doc()
-            .element_attr_will_change(cx, self, attr);
+        let node = self.upcast::<Node>();
+        if !node.is_connected() {
+            return;
+        }
+        node.owner_doc().element_attr_will_change(cx, self, attr);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
@@ -3575,8 +3771,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-id>
-    fn SetId(&self, cx: &mut JSContext, id: DOMString) {
-        self.set_atomic_attribute(cx, &local_name!("id"), id);
+    fn SetId(&self, cx: &mut JSContext, id: BorrowedDOMString<'_>) {
+        let attr_value = AttrValue::Atom(Atom::from(id.as_str(cx.no_gc())));
+        self.set_attribute(cx, &local_name!("id"), attr_value);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-classname>
@@ -3587,6 +3784,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     /// <https://dom.spec.whatwg.org/#dom-element-classname>
     fn SetClassName(&self, cx: &mut JSContext, class: DOMString) {
         self.set_tokenlist_attribute(cx, &local_name!("class"), class);
+    }
+
+    /// <https://dom.spec.whatwg.org/#dom-element-classname>
+    fn SetClassNameBorrowed(&self, cx: &mut JSContext, class: BorrowedDOMString<'_>) {
+        let attr_value = parse_tokenlist_str_fast(class.as_str(cx.no_gc()));
+        self.set_attribute(cx, &local_name!("class"), attr_value);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-classlist>
@@ -3623,9 +3826,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-getattribute>
     fn GetAttribute(&self, name: DOMString) -> Option<DOMString> {
-        self.with_attribute_by_name(&self.parsed_name(name), |attribute| {
-            attribute.to_dom_string()
-        })
+        self.with_attribute_by_name_str(&name.str(), |attribute| attribute.to_dom_string())
+    }
+
+    /// <https://dom.spec.whatwg.org/#dom-element-getattribute>
+    fn GetAttributeBorrowed(&self, no_gc: &NoGC, name: BorrowedDOMString<'_>) -> Option<DOMString> {
+        self.with_attribute_by_name_str(name.as_str(no_gc), |attribute| attribute.to_dom_string())
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-getattributens>
@@ -3661,48 +3867,65 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     fn ToggleAttribute(
         &self,
         cx: &mut JSContext,
-        name: DOMString,
+        name: BorrowedDOMString<'_>,
         force: Option<bool>,
     ) -> Fallible<bool> {
-        // Step 1. If qualifiedName is not a valid attribute local name,
-        //      then throw an "InvalidCharacterError" DOMException.
-        if !is_valid_attribute_local_name(&name.str()) {
-            return Err(Error::InvalidCharacter(Some(
-                "Invalid attribute name".into(),
-            )));
-        }
+        let action = {
+            let name_str = name.as_str(cx.no_gc());
+            // Step 1. If qualifiedName is not a valid attribute local name,
+            //      then throw an "InvalidCharacterError" DOMException.
+            if !is_valid_attribute_local_name(name_str) {
+                return Err(Error::InvalidCharacter(Some(
+                    "Invalid attribute name".into(),
+                )));
+            }
 
-        // Step 2.
-        let name = self.parsed_name(name);
-
-        // Step 3.
-        match self.with_attribute_by_name(&name, |_| ()) {
-            // Step 4
-            None => match force {
-                // Step 4.1.
-                None | Some(true) => {
-                    self.set_first_matching_attribute(
-                        cx,
-                        name.clone(),
-                        AttrValue::String(String::new()),
-                        name.clone(),
-                        ns!(),
-                        None,
-                        |attr| *attr.name() == name,
-                    );
-                    Ok(true)
+            // Steps 2–3. Match qualified name without global `LocalName` interning on remove/no-op.
+            let lowercase = self.html_element_in_html_document();
+            let found = {
+                let attrs = self.attrs.borrow();
+                attrs
+                    .iter()
+                    .position(|attr| {
+                        Self::attr_name_matches_query(attr.name().as_ref(), name_str, lowercase)
+                    })
+                    .map(|idx| match attrs.get(idx).unwrap() {
+                        AttrRef::Dom(attr) => Ok((idx, DomRoot::from_ref(attr))),
+                        AttrRef::Raw(data) => Err((idx, data.identifier.clone())),
+                    })
+            };
+            match found {
+                // Step 4
+                None => match force {
+                    // Step 4.1.
+                    None | Some(true) => Ok(self.parsed_name_str(name_str)),
+                    // Step 4.2.
+                    Some(false) => return Ok(false),
                 },
-                // Step 4.2.
-                Some(false) => Ok(false),
+                Some(entry) => match force {
+                    // Step 5.
+                    None | Some(false) => Err(entry),
+                    // Step 6.
+                    Some(true) => return Ok(true),
+                },
+            }
+        };
+
+        match action {
+            Ok(name) => {
+                self.push_new_attribute(
+                    cx,
+                    name.clone(),
+                    AttrValue::String(String::new()),
+                    name,
+                    ns!(),
+                    None,
+                );
+                Ok(true)
             },
-            Some(()) => match force {
-                // Step 5.
-                None | Some(false) => {
-                    self.remove_attribute_by_name_without_dom(cx, &name);
-                    Ok(false)
-                },
-                // Step 6.
-                Some(true) => Ok(true),
+            Err(entry) => {
+                self.remove_found_attribute_without_dom(cx, Some(entry));
+                Ok(false)
             },
         }
     }
@@ -3711,20 +3934,23 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     fn SetAttribute(
         &self,
         cx: &mut JSContext,
-        name: DOMString,
+        name: BorrowedDOMString<'_>,
         value: TrustedTypeOrString,
     ) -> ErrorResult {
-        // Step 1. If qualifiedName does not match the Name production in XML,
-        // then throw an "InvalidCharacterError" DOMException.
-        if !is_valid_attribute_local_name(&name.str()) {
-            return Err(Error::InvalidCharacter(Some(
-                "Invalid attribute name".into(),
-            )));
-        }
+        let name = {
+            let name_str = name.as_str(cx.no_gc());
+            // Step 1. If qualifiedName does not match the Name production in XML,
+            // then throw an "InvalidCharacterError" DOMException.
+            if !is_valid_attribute_local_name(name_str) {
+                return Err(Error::InvalidCharacter(Some(
+                    "Invalid attribute name".into(),
+                )));
+            }
 
-        // Step 2. If this is in the HTML namespace and its node document is an HTML document,
-        // then set qualifiedName to qualifiedName in ASCII lowercase.
-        let name = self.parsed_name(name);
+            // Step 2. If this is in the HTML namespace and its node document is an HTML document,
+            // then set qualifiedName to qualifiedName in ASCII lowercase.
+            self.parsed_name_str_reuse_existing(name_str)
+        };
 
         // Step 3. Let verifiedValue be the result of calling get
         // Trusted Types-compliant attribute value with qualifiedName, null,
@@ -3807,8 +4033,26 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-removeattribute>
     fn RemoveAttribute(&self, cx: &mut JSContext, name: DOMString) {
-        let name = self.parsed_name(name);
-        self.remove_attribute_by_name_without_dom(cx, &name);
+        self.remove_attribute_by_name_str_without_dom(cx, &name.str());
+    }
+
+    /// <https://dom.spec.whatwg.org/#dom-element-removeattribute>
+    fn RemoveAttributeBorrowed(&self, cx: &mut JSContext, name: BorrowedDOMString<'_>) {
+        let lowercase = self.html_element_in_html_document();
+        let found = {
+            let name_str = name.as_str(cx.no_gc());
+            let attrs = self.attrs.borrow();
+            attrs
+                .iter()
+                .position(|attr| {
+                    Self::attr_name_matches_query(attr.name().as_ref(), name_str, lowercase)
+                })
+                .map(|idx| match attrs.get(idx).unwrap() {
+                    AttrRef::Dom(attr) => Ok((idx, DomRoot::from_ref(attr))),
+                    AttrRef::Raw(data) => Err((idx, data.identifier.clone())),
+                })
+        };
+        self.remove_found_attribute_without_dom(cx, found);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-removeattributens>
@@ -3835,7 +4079,13 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-hasattribute>
     fn HasAttribute(&self, name: DOMString) -> bool {
-        self.with_attribute_by_name(&self.parsed_name(name), |_| ())
+        self.with_attribute_by_name_str(&name.str(), |_| ())
+            .is_some()
+    }
+
+    /// <https://dom.spec.whatwg.org/#dom-element-hasattribute>
+    fn HasAttributeBorrowed(&self, no_gc: &NoGC, name: BorrowedDOMString<'_>) -> bool {
+        self.with_attribute_by_name_str(name.as_str(no_gc), |_| ())
             .is_some()
     }
 
@@ -3878,6 +4128,19 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     ) -> DomRoot<HTMLCollection> {
         let window = self.owner_window();
         HTMLCollection::by_class_name(cx, &window, self.upcast(), classes)
+    }
+
+    /// <https://dom.spec.whatwg.org/#dom-element-getelementsbyclassname>
+    fn GetElementsByClassNameBorrowed(
+        &self,
+        cx: &mut JSContext,
+        classes: BorrowedDOMString<'_>,
+    ) -> DomRoot<HTMLCollection> {
+        let window = self.owner_window();
+        let class_atoms = split_html_space_chars(classes.as_str(cx.no_gc()))
+            .map(Atom::from)
+            .collect();
+        HTMLCollection::by_atomic_class_name(cx, &window, self.upcast(), class_atoms)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-getclientrects>

@@ -595,9 +595,14 @@ impl TracedDOMString {
     pub fn str(&self) -> StringView<'_> {
         {
             let inner = self.0.borrow();
-            if matches!(&*inner, DOMStringType::Rust(..)) {
+            if matches!(
+                &*inner,
+                DOMStringType::Rust(..) | DOMStringType::RustStatic(..) | DOMStringType::Atom(..)
+            ) {
                 return StringView(Ref::map(inner, |inner| match inner {
                     DOMStringType::Rust(string) => string.as_str(),
+                    DOMStringType::RustStatic(string) => *string,
+                    DOMStringType::Atom(atom) => atom.as_ref(),
                     _ => unreachable!("Guaranteed by condition above"),
                 }));
             }
@@ -1486,6 +1491,7 @@ enum BorrowedDOMStringType<'a> {
 
 impl<'a> BorrowedDOMString<'a> {
     /// Borrow `string`, which must not be null.
+    #[inline]
     pub fn from_js_string(string: Handle<'a, *mut JSString>) -> Self {
         assert!(!string.get().is_null());
         Self(BorrowedDOMStringType::JSString(string, OnceCell::new()))
@@ -1507,6 +1513,7 @@ impl<'a> BorrowedDOMString<'a> {
 
     /// This string as a Rust string, without converting a JavaScript string of ASCII characters:
     /// those are borrowed instead, as long as no garbage collection can happen.
+    #[inline]
     pub fn as_str<'b>(&'b self, _no_gc: &'b NoGC) -> &'b str {
         if let BorrowedDOMStringType::JSString(string, rust_string) = &self.0 &&
             rust_string.get().is_none() &&
@@ -1525,6 +1532,7 @@ impl<'a> BorrowedDOMString<'a> {
 }
 
 impl<'a> From<&'a str> for BorrowedDOMString<'a> {
+    #[inline]
     fn from(string: &'a str) -> Self {
         Self(BorrowedDOMStringType::Rust(string))
     }

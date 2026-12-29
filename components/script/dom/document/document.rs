@@ -80,6 +80,7 @@ use servo_constellation_traits::{
 };
 use servo_media::{ClientContextId, ServoMedia};
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+use smallvec::SmallVec;
 use style::attr::AttrValue;
 use style::context::QuirksMode;
 use style::dom::OpaqueNode;
@@ -6464,14 +6465,18 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     fn GetElementsByClassName(
         &self,
         cx: &mut JSContext,
-        classes: DOMString,
+        classes: BorrowedDOMString<'_>,
     ) -> DomRoot<HTMLCollection> {
-        let class_atoms: Vec<Atom> = split_html_space_chars(&classes.str())
-            .map(Atom::from)
-            .collect();
-        if let Some(collection) = self.classes_map.borrow().get(&class_atoms) {
+        let class_atoms: SmallVec<[Atom; 4]> = {
+            let classes_str = classes.as_str(cx.no_gc());
+            split_html_space_chars(classes_str)
+                .map(Atom::from)
+                .collect()
+        };
+        if let Some(collection) = self.classes_map.borrow().get(class_atoms.as_slice()) {
             return DomRoot::from_ref(collection);
         }
+        let class_atoms = class_atoms.into_vec();
         let result = HTMLCollection::by_atomic_class_name(
             cx,
             &self.window,
@@ -6493,24 +6498,52 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         self.get_element_by_id(cx, &Atom::from(id))
     }
 
+    /// <https://dom.spec.whatwg.org/#dom-nonelementparentnode-getelementbyid>
+    fn GetElementByIdBorrowed(
+        &self,
+        cx: &js::context::JSContext,
+        id: BorrowedDOMString<'_>,
+    ) -> Option<DomRoot<Element>> {
+        let id = id.as_str(cx.no_gc());
+        if id.is_empty() {
+            return None;
+        }
+        self.get_element_by_id(cx.no_gc(), &Atom::from(id))
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-document-createelement>
     fn CreateElement(
         &self,
         cx: &mut JSContext,
-        mut local_name: DOMString,
+        local_name: BorrowedDOMString<'_>,
         options: StringOrElementCreationOptions,
     ) -> Fallible<DomRoot<Element>> {
-        // Step 1. If localName is not a valid element local name, then throw an "InvalidCharacterError" DOMException.
-        if !is_valid_element_local_name(&local_name.str()) {
-            return Err(Error::InvalidCharacter(Some(
-                "Provided element local name is invalid".into(),
-            )));
-        }
+        let local_name = {
+            let local_name_str = local_name.as_str(cx.no_gc());
+            // Step 1. If localName is not a valid element local name, then throw an "InvalidCharacterError" DOMException.
+            if !is_valid_element_local_name(local_name_str) {
+                return Err(Error::InvalidCharacter(Some(
+                    "Provided element local name is invalid".into(),
+                )));
+            }
 
-        // Step 2. If this is an HTML document, then set localName to localName in ASCII lowercase.
-        if self.is_html_document {
-            local_name.make_ascii_lowercase();
-        }
+            // Step 2. If this is an HTML document, then set localName to localName in ASCII lowercase.
+            if self.is_html_document && local_name_str.bytes().any(|b| b.is_ascii_uppercase()) {
+                if local_name_str.len() <= 64 {
+                    let mut buf = [0u8; 64];
+                    let bytes = local_name_str.as_bytes();
+                    buf[..bytes.len()].copy_from_slice(bytes);
+                    buf[..bytes.len()].make_ascii_lowercase();
+                    let lowered = std::str::from_utf8(&buf[..bytes.len()])
+                        .expect("ASCII lowercasing preserves UTF-8");
+                    LocalName::from(lowered)
+                } else {
+                    LocalName::from(local_name_str.to_ascii_lowercase())
+                }
+            } else {
+                LocalName::from(local_name_str)
+            }
+        };
 
         // Step 4. Let namespace be the HTML namespace, if this is an HTML document or this’s content type is "application/xhtml+xml"; otherwise null.
         let ns = if self.is_html_document || self.is_xhtml_document() {
@@ -6518,7 +6551,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         } else {
             ns!()
         };
-        let name = QualName::new(None, ns, LocalName::from(local_name));
+        let name = QualName::new(None, ns, local_name);
 
         let is = match options {
             StringOrElementCreationOptions::String(_) => None,

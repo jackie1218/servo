@@ -19,7 +19,7 @@ use crate::dom::bindings::codegen::UnionTypes::NodeOrString;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, LayoutDom};
-use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::str::{BorrowedDOMString, DOMString};
 use crate::dom::cdatasection::CDATASection;
 use crate::dom::comment::Comment;
 use crate::dom::document::Document;
@@ -135,19 +135,8 @@ impl CharacterData {
             .as_ref()
             .and_then(|layout_data| layout_data.rendered_text(range))
     }
-}
 
-impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
-    /// <https://dom.spec.whatwg.org/#dom-characterdata-data>
-    fn Data(&self) -> DOMString {
-        DOMString::from(self.data.borrow().clone())
-    }
-
-    /// <https://dom.spec.whatwg.org/#dom-characterdata-data>
-    fn SetData(&self, cx: &mut JSContext, data: DOMString) {
-        self.queue_mutation_record(cx);
-        let old_length = self.Length();
-        *self.data.safe_borrow_mut(cx.no_gc()) = data.into();
+    fn finish_set_data(&self, cx: &mut JSContext, old_length: u32) {
         self.content_changed(cx);
 
         let mut utf16_length = None;
@@ -164,6 +153,39 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
             selection.replace_data_steps(node, 0, old_length, &mut lazy_length);
         }
         document.live_range_replace_data_steps(cx.no_gc(), node, 0, old_length, &mut lazy_length);
+    }
+}
+
+impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
+    /// <https://dom.spec.whatwg.org/#dom-characterdata-data>
+    fn Data(&self) -> DOMString {
+        DOMString::from(self.data.borrow().clone())
+    }
+
+    /// <https://dom.spec.whatwg.org/#dom-characterdata-data>
+    fn SetData(&self, cx: &mut JSContext, data: DOMString) {
+        self.queue_mutation_record(cx);
+        let old_length = self.Length();
+        *self.data.safe_borrow_mut(cx.no_gc()) = data.into();
+        self.finish_set_data(cx, old_length);
+    }
+
+    /// <https://dom.spec.whatwg.org/#dom-characterdata-data>
+    fn SetDataBorrowed(&self, cx: &mut JSContext, data: BorrowedDOMString<'_>) {
+        self.queue_mutation_record(cx);
+        let old_length = self.Length();
+        {
+            let no_gc = cx.no_gc();
+            let data_str = data.as_str(no_gc);
+            let mut stored = self.data.safe_borrow_mut(no_gc);
+            if stored.capacity() > 1024 && data_str.len() < stored.capacity() / 4 {
+                *stored = data_str.to_owned();
+            } else {
+                stored.clear();
+                stored.push_str(data_str);
+            }
+        }
+        self.finish_set_data(cx, old_length);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-characterdata-length>

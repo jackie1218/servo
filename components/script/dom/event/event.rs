@@ -428,7 +428,7 @@ impl Event {
             let mut target_root = target_root_of(&target);
 
             // Step 6.9. While parent is non-null:
-            while let Some(parent) = parent_or_none.clone() {
+            while let Some(parent) = parent_or_none.take() {
                 // Step 6.9.1. If slottable is non-null:
                 if slottable.is_some() {
                     // Step 6.9.1.1. Assert: parent is a slot.
@@ -615,8 +615,21 @@ impl Event {
                 indices
             };
 
+            let event_type = self.type_();
+
             // Step 6.13. For each struct in event’s path, in reverse order:
             for (index, segment) in self.path.borrow().iter().enumerate().rev() {
+                if self.has_flag(EventFlags::StopPropagation) {
+                    break;
+                }
+
+                if !segment
+                    .invocation_target
+                    .has_listeners_for_phase(&event_type, ListenerPhase::Capturing)
+                {
+                    continue;
+                }
+
                 // Step 6.13.1. If struct’s shadow-adjusted target is non-null, then set event’s
                 // eventPhase attribute to AT_TARGET.
                 if segment.shadow_adjusted_target.is_some() {
@@ -633,6 +646,7 @@ impl Event {
                     segment,
                     target_indices[index],
                     self,
+                    &event_type,
                     ListenerPhase::Capturing,
                     timeline_window.as_deref(),
                     legacy_output_did_listeners_throw,
@@ -640,33 +654,70 @@ impl Event {
             }
 
             // Step 6.14. For each struct in event’s path:
-            for (index, segment) in self.path.borrow().iter().enumerate() {
-                // Step 6.14.1. If struct’s shadow-adjusted target is non-null, then set event’s
-                // eventPhase attribute to AT_TARGET.
-                if segment.shadow_adjusted_target.is_some() {
-                    self.phase.set(EventPhase::AtTarget);
-                }
-                // Step 6.14.2. Otherwise:
-                else {
-                    // Step 6.14.2.1. If event’s bubbles attribute is false, then continue.
-                    if !self.bubbles.get() {
+            if !self.has_flag(EventFlags::StopPropagation) {
+                let bubbles = self.bubbles.get();
+                for (index, segment) in self.path.borrow().iter().enumerate() {
+                    if self.has_flag(EventFlags::StopPropagation) {
+                        break;
+                    }
+
+                    let is_at_target = segment.shadow_adjusted_target.is_some();
+                    if !is_at_target && !bubbles {
                         continue;
                     }
 
-                    // Step 6.14.2.2. Set event’s eventPhase attribute to BUBBLING_PHASE.
-                    self.phase.set(EventPhase::Bubbling);
-                }
+                    if !segment
+                        .invocation_target
+                        .has_listeners_for_phase(&event_type, ListenerPhase::Bubbling)
+                    {
+                        continue;
+                    }
 
-                // Step 6.14.3. Invoke with struct, event, "bubbling", and legacyOutputDidListenersThrowFlag if given.
-                invoke(
-                    cx,
-                    segment,
-                    target_indices[index],
-                    self,
-                    ListenerPhase::Bubbling,
-                    timeline_window.as_deref(),
-                    legacy_output_did_listeners_throw,
-                );
+                    // Step 6.14.1. If struct’s shadow-adjusted target is non-null, then set event’s
+                    // eventPhase attribute to AT_TARGET.
+                    if is_at_target {
+                        self.phase.set(EventPhase::AtTarget);
+                    }
+                    // Step 6.14.2. Otherwise, set event’s eventPhase attribute to BUBBLING_PHASE.
+                    else {
+                        self.phase.set(EventPhase::Bubbling);
+                    }
+
+                    // Step 6.14.3. Invoke with struct, event, "bubbling", and legacyOutputDidListenersThrowFlag if given.
+                    invoke(
+                        cx,
+                        segment,
+                        target_indices[index],
+                        self,
+                        &event_type,
+                        ListenerPhase::Bubbling,
+                        timeline_window.as_deref(),
+                        legacy_output_did_listeners_throw,
+                    );
+                }
+            }
+
+            // Segments without matching listeners skipped `invoke()` (whose Steps 1–2 update
+            // `event.target` and `event.relatedTarget` even after propagation stops). Set them
+            // once from the final segment that Steps 6.13–6.14 would have visited so default
+            // actions and post-dispatch readers observe the exact spec values.
+            {
+                let path = self.path.borrow();
+                if let Some(last_index) = path.len().checked_sub(1) {
+                    let final_index = if self.bubbles.get() {
+                        last_index
+                    } else {
+                        target_indices[last_index]
+                    };
+                    let resolved_target_index = target_indices[final_index];
+                    self.target.set(
+                        path[resolved_target_index]
+                            .shadow_adjusted_target
+                            .as_deref(),
+                    );
+                    self.related_target
+                        .set(path[final_index].related_target.as_deref());
+                }
             }
         }
 
@@ -1307,11 +1358,13 @@ impl TaskOnce for SimpleEventTask {
 }
 
 /// <https://dom.spec.whatwg.org/#concept-event-listener-invoke>
+#[expect(clippy::too_many_arguments)]
 fn invoke(
     cx: &mut JSContext,
     segment: &EventPathSegment,
     resolved_target_index: usize,
     event: &Event,
+    event_type: &Atom,
     phase: ListenerPhase,
     timeline_window: Option<&Window>,
     legacy_output_did_listeners_throw: Option<&Cell<bool>>,
@@ -1338,7 +1391,7 @@ fn invoke(
     event.current_target.set(Some(&segment.invocation_target));
 
     // Step 6. Let listeners be a clone of event’s currentTarget attribute value’s event listener list.
-    rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(&event.type_()));
+    rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(event_type));
 
     // Step 7. Let invocationTargetInShadowTree be struct’s invocation-target-in-shadow-tree.
     let invocation_target_in_shadow_tree = segment.invocation_target_in_shadow_tree;
@@ -1357,13 +1410,10 @@ fn invoke(
 
     // Step 9. If found is false and event’s isTrusted attribute is true:
     if !found && event.is_trusted.get() {
-        // Step 9.1 Let originalEventType be event’s type attribute value.
-        let original_type = event.type_();
-
         // Step 9.2 If event’s type attribute value is a match for any of the strings in the first column
         // in the following table, set event’s type attribute value to the string in the second column on
         // the same row as the matching string, and return otherwise.
-        let legacy_type = match event.type_() {
+        let legacy_type = match *event_type {
             atom!("animationend") => atom!("webkitAnimationEnd"),
             atom!("animationiteration") => atom!("webkitAnimationIteration"),
             atom!("animationstart") => atom!("webkitAnimationStart"),
@@ -1386,7 +1436,7 @@ fn invoke(
         );
 
         // Step 9.4 Set event’s type attribute value to originalEventType.
-        *event.type_.borrow_mut() = original_type;
+        *event.type_.borrow_mut() = event_type.clone();
     }
 }
 

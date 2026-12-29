@@ -4,14 +4,14 @@
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, ns};
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::DOMTokenListBinding::DOMTokenListMethods;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::root::{Dom, DomRoot};
-use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::str::{BorrowedDOMString, DOMString};
 use crate::dom::element::Element;
 use crate::dom::node::NodeTraits;
 
@@ -54,6 +54,22 @@ impl DOMTokenList {
             )),
             &*element.owner_window(),
         )
+    }
+
+    #[inline]
+    fn validate_token_str(token: &str) -> ErrorResult {
+        if token.is_empty() {
+            return Err(Error::Syntax(Some("Token is empty".into())));
+        }
+        if token
+            .bytes()
+            .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r'))
+        {
+            return Err(Error::InvalidCharacter(Some(
+                "Token contains whitespace".into(),
+            )));
+        }
+        Ok(())
     }
 
     fn check_token_exceptions(&self, token: DOMString) -> Fallible<Atom> {
@@ -160,6 +176,13 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
             .any_tokenlist_attribute(&self.local_name, |atom| **atom == *token)
     }
 
+    /// <https://dom.spec.whatwg.org/#dom-domtokenlist-contains>
+    fn ContainsBorrowed(&self, no_gc: &NoGC, token: BorrowedDOMString<'_>) -> bool {
+        let token = token.as_str(no_gc);
+        self.element
+            .any_tokenlist_attribute(&self.local_name, |atom| &**atom == token)
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-add>
     fn Add(&self, cx: &mut JSContext, tokens: Vec<DOMString>) -> ErrorResult {
         if tokens.len() == 1 {
@@ -231,25 +254,35 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-domtokenlist-toggle>
-    fn Toggle(&self, cx: &mut JSContext, token: DOMString, force: Option<bool>) -> Fallible<bool> {
-        let token = self.check_token_exceptions(token)?;
+    fn Toggle(
+        &self,
+        cx: &mut JSContext,
+        token: BorrowedDOMString<'_>,
+        force: Option<bool>,
+    ) -> Fallible<bool> {
+        let token = {
+            let token_str = token.as_str(cx.no_gc());
+            Self::validate_token_str(token_str)?;
+            let present = self
+                .element
+                .any_tokenlist_attribute(&self.local_name, |atom| &**atom == token_str);
+            match (present, force) {
+                (true, Some(true)) => return Ok(true),
+                (false, Some(false)) => return Ok(false),
+                _ => Atom::from(token_str),
+            }
+        };
         let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
         match atoms.iter().position(|atom| *atom == token) {
-            Some(index) => match force {
-                Some(true) => Ok(true),
-                _ => {
-                    atoms.remove(index);
-                    self.perform_update_steps(cx, atoms);
-                    Ok(false)
-                },
+            Some(index) => {
+                atoms.remove(index);
+                self.perform_update_steps(cx, atoms);
+                Ok(false)
             },
-            None => match force {
-                Some(false) => Ok(false),
-                _ => {
-                    atoms.push(token);
-                    self.perform_update_steps(cx, atoms);
-                    Ok(true)
-                },
+            None => {
+                atoms.push(token);
+                self.perform_update_steps(cx, atoms);
+                Ok(true)
             },
         }
     }
@@ -269,22 +302,38 @@ impl DOMTokenListMethods<crate::DomTypeHolder> for DOMTokenList {
     fn Replace(
         &self,
         cx: &mut JSContext,
-        token: DOMString,
-        new_token: DOMString,
+        token: BorrowedDOMString<'_>,
+        new_token: BorrowedDOMString<'_>,
     ) -> Fallible<bool> {
-        if token.is_empty() || new_token.is_empty() {
-            // Step 1.
-            return Err(Error::Syntax(Some("Token is empty".into())));
-        }
-        if token.contains_html_space_characters() || new_token.contains_html_space_characters() {
-            // Step 2.
-            return Err(Error::InvalidCharacter(Some(
-                "Token contains whitespace".into(),
-            )));
-        }
-        // Steps 3-4.
-        let token = Atom::from(token);
-        let new_token = Atom::from(new_token);
+        let (token, new_token) = {
+            let no_gc = cx.no_gc();
+            let token_str = token.as_str(no_gc);
+            let new_token_str = new_token.as_str(no_gc);
+            if token_str.is_empty() || new_token_str.is_empty() {
+                // Step 1.
+                return Err(Error::Syntax(Some("Token is empty".into())));
+            }
+            if token_str
+                .bytes()
+                .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')) ||
+                new_token_str
+                    .bytes()
+                    .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r'))
+            {
+                // Step 2.
+                return Err(Error::InvalidCharacter(Some(
+                    "Token contains whitespace".into(),
+                )));
+            }
+            if !self
+                .element
+                .any_tokenlist_attribute(&self.local_name, |atom| &**atom == token_str)
+            {
+                return Ok(false);
+            }
+            // Steps 3-4.
+            (Atom::from(token_str), Atom::from(new_token_str))
+        };
         let mut atoms = self.element.get_tokenlist_attribute(&self.local_name);
         let mut result = false;
         if let Some(pos) = atoms.iter().position(|atom| *atom == token) {

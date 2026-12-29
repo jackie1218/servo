@@ -5,9 +5,9 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::CStr;
+use std::ptr;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::{mem, ptr};
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Namespace, Prefix, ns};
@@ -1292,6 +1292,15 @@ enum BackupElementQueueFlag {
     NotProcessing,
 }
 
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct StackElementQueue {
+    depth: u32,
+    queue: ElementQueue,
+}
+
+impl js::gc::Rootable for StackElementQueue {}
+
 /// <https://html.spec.whatwg.org/multipage/#custom-element-reactions-stack>
 /// # Safety
 /// This can be shared inside an Rc because one of those Rc copies lives
@@ -1300,7 +1309,9 @@ enum BackupElementQueueFlag {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_in_rc)]
 pub(crate) struct CustomElementReactionStack {
-    stack: DomRefCell<Vec<ElementQueue>>,
+    depth: Cell<u32>,
+    top_non_empty_depth: Cell<u32>,
+    non_empty_queues: DomRefCell<Vec<StackElementQueue>>,
     backup_queue: ElementQueue,
     processing_backup_element_queue: Cell<BackupElementQueueFlag>,
 }
@@ -1308,27 +1319,50 @@ pub(crate) struct CustomElementReactionStack {
 impl CustomElementReactionStack {
     pub(crate) fn new() -> CustomElementReactionStack {
         CustomElementReactionStack {
-            stack: DomRefCell::new(Vec::new()),
+            depth: Cell::new(0),
+            top_non_empty_depth: Cell::new(0),
+            non_empty_queues: DomRefCell::new(Vec::new()),
             backup_queue: ElementQueue::new(),
             processing_backup_element_queue: Cell::new(BackupElementQueueFlag::NotProcessing),
         }
     }
 
+    #[inline]
     pub(crate) fn push_new_element_queue(&self) {
-        self.stack.borrow_mut().push(ElementQueue::new());
+        let next = self
+            .depth
+            .get()
+            .checked_add(1)
+            .expect("CustomElementReactionStack depth overflow");
+        self.depth.set(next);
     }
 
+    #[inline]
     pub(crate) fn pop_current_element_queue(&self, cx: &mut JSContext) {
-        rooted_vec!(let mut stack);
-        mem::swap(&mut *stack, &mut *self.stack.safe_borrow_mut(cx.no_gc()));
-
-        if let Some(current_queue) = stack.last() {
-            current_queue.invoke_reactions(cx);
+        let depth = self.depth.get();
+        let Some(next_depth) = depth.checked_sub(1) else {
+            return;
+        };
+        self.depth.set(next_depth);
+        if self.top_non_empty_depth.get() == depth {
+            self.pop_non_empty_element_queue(cx);
         }
-        stack.pop();
+    }
 
-        mem::swap(&mut *self.stack.safe_borrow_mut(cx.no_gc()), &mut *stack);
-        self.stack.safe_borrow_mut(cx.no_gc()).append(&mut *stack);
+    #[cold]
+    fn pop_non_empty_element_queue(&self, cx: &mut JSContext) {
+        rooted!(&in(cx) let popped = self
+            .non_empty_queues
+            .safe_borrow_mut(cx.no_gc())
+            .pop()
+            .expect("non-empty queue at current depth"));
+        self.top_non_empty_depth.set(
+            self.non_empty_queues
+                .borrow()
+                .last()
+                .map_or(0, |entry| entry.depth),
+        );
+        popped.queue.invoke_reactions(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#enqueue-an-element-on-the-appropriate-element-queue>
@@ -1344,9 +1378,22 @@ impl CustomElementReactionStack {
 
     /// <https://html.spec.whatwg.org/multipage/#enqueue-an-element-on-the-appropriate-element-queue>
     pub(crate) fn enqueue_element(&self, cx: &JSContext, element: &Element) {
-        if let Some(current_queue) = self.stack.borrow().last() {
+        let depth = self.depth.get();
+        if depth > 0 {
             // Step 2
-            current_queue.append_element(element);
+            let mut queues = self.non_empty_queues.borrow_mut();
+            if queues.last().is_none_or(|top| top.depth != depth) {
+                queues.push(StackElementQueue {
+                    depth,
+                    queue: ElementQueue::new(),
+                });
+                self.top_non_empty_depth.set(depth);
+            }
+            queues
+                .last()
+                .expect("just pushed queue for current depth")
+                .queue
+                .append_element(element);
         } else {
             // Step 1.1
             self.backup_queue.append_element(element);

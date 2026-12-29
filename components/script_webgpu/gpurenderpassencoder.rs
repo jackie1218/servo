@@ -6,6 +6,8 @@ use std::cell::{Cell, RefCell};
 
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
+use js::gc::CustomAutoRooterGuard;
+use js::typedarray;
 use malloc_size_of_derive::MallocSizeOf;
 use script_bindings::DomTypes;
 use script_bindings::cell::DomRefCell;
@@ -13,7 +15,7 @@ use script_bindings::codegen::GenericBindings::WebGPUBinding::{
     GPUIndexFormat, GPURenderPassEncoderMethods, GPURenderPassEncoderWrap, GPUSize64,
 };
 use script_bindings::codegen::GenericUnionTypes::DoubleSequenceOrGPUColorDict as GPUColor;
-use script_bindings::error::Fallible;
+use script_bindings::error::{Error, Fallible};
 use script_bindings::interfaces::PromiseHelpers;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_wrap};
 use script_bindings::root::DomRoot;
@@ -33,6 +35,9 @@ use crate::gpuconvert::WebGPUTryConvert;
 use crate::gpurenderbundle::GPURenderBundle;
 use crate::gpurenderpipeline::GPURenderPipeline;
 use crate::traits::{Equivalence, WebGPUPromise};
+
+/// Initial command buffer capacity for open render passes to avoid repeated `Vec` growth.
+const INITIAL_RENDER_PASS_COMMANDS_CAPACITY: usize = 64;
 
 #[dom_struct]
 pub struct GPURenderPassEncoder<D: DomTypes> {
@@ -60,12 +65,17 @@ where
         state: PassState,
         label: USVString,
     ) -> Self {
+        let commands = if state == PassState::Open {
+            Vec::with_capacity(INITIAL_RENDER_PASS_COMMANDS_CAPACITY)
+        } else {
+            Vec::new()
+        };
         Self {
             reflector_: Reflector::new(),
             label: DomRefCell::new(label),
             command_encoder: Dom::from_ref(parent),
             descriptor: RefCell::new(descriptor),
-            commands: RefCell::new(Vec::new()),
+            commands: RefCell::new(commands),
             state: Cell::new(state),
         }
     }
@@ -103,6 +113,24 @@ where
             PassState::InvalidLocked | PassState::InvalidEnded | PassState::InvalidParent => false,
         }
     }
+
+    fn record_set_bind_group(
+        &self,
+        index: u32,
+        bind_group: Option<&GPUBindGroup<D>>,
+        dynamic_offsets: Vec<u32>,
+    ) {
+        if self.send_render_command(RenderPassEncoderCommand::BindingCommand(
+            BindingCommand::SetBindGroup {
+                index,
+                bind_group: bind_group.map(|bg| bg.id().0),
+                dynamic_offsets,
+            },
+        )) && let Some(bind_group) = bind_group
+        {
+            self.command_encoder.retain_bind_group(bind_group);
+        }
+    }
 }
 
 impl<D> GPURenderPassEncoderMethods<D> for GPURenderPassEncoder<D>
@@ -121,16 +149,46 @@ where
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpuprogrammablepassencoder-setbindgroup>
-    fn SetBindGroup(&self, index: u32, bind_group: &GPUBindGroup<D>, offsets: Vec<u32>) {
-        if self.send_render_command(RenderPassEncoderCommand::BindingCommand(
-            BindingCommand::SetBindGroup {
-                index,
-                bind_group: Some(bind_group.id().0),
-                dynamic_offsets: offsets,
-            },
-        )) {
-            self.command_encoder.retain_bind_group(bind_group);
+    fn SetBindGroup(
+        &self,
+        index: u32,
+        bind_group: Option<&GPUBindGroup<D>>,
+        offsets: Vec<u32>,
+    ) -> Fallible<()> {
+        self.record_set_bind_group(index, bind_group, offsets);
+        Ok(())
+    }
+
+    /// <https://gpuweb.github.io/gpuweb/#dom-gpuprogrammablepassencoder-setbindgroup>
+    fn SetBindGroup_(
+        &self,
+        index: u32,
+        bind_group: Option<&GPUBindGroup<D>>,
+        dynamic_offsets_data: CustomAutoRooterGuard<typedarray::Uint32Array>,
+        dynamic_offsets_data_start: u64,
+        dynamic_offsets_data_length: u32,
+    ) -> Fallible<()> {
+        // SAFETY: No JS runs while `slice` is borrowed; we immediately copy the subslice
+        // into an owned `Vec<u32>`.
+        #[expect(deprecated)]
+        let slice = unsafe { dynamic_offsets_data.as_slice() }.unwrap_or(&[]);
+        let data_len = slice.len() as u64;
+        let end = dynamic_offsets_data_start
+            .checked_add(u64::from(dynamic_offsets_data_length))
+            .ok_or_else(|| {
+                Error::Range(
+                    c"dynamicOffsetsDataStart + dynamicOffsetsDataLength overflow".to_owned(),
+                )
+            })?;
+        if dynamic_offsets_data_start > data_len || end > data_len {
+            return Err(Error::Range(
+                c"dynamicOffsetsDataStart + dynamicOffsetsDataLength exceeds dynamicOffsetsData length"
+                    .to_owned(),
+            ));
         }
+        let offsets = slice[dynamic_offsets_data_start as usize..end as usize].to_vec();
+        self.record_set_bind_group(index, bind_group, offsets);
+        Ok(())
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderpassencoder-setviewport>

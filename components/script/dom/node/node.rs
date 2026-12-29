@@ -3198,35 +3198,28 @@ impl Node {
     ) {
         debug_assert!(child.is_none_or(|child| Some(parent) == child.GetParentNode().as_deref()));
 
-        // Step 1. Let nodes be node’s children, if node is a DocumentFragment node; otherwise « node ».
-        rooted_vec!(let mut new_nodes);
-        let new_nodes = if let NodeTypeId::DocumentFragment(_) = node.type_id() {
+        if let NodeTypeId::DocumentFragment(_) = node.type_id() {
+            // Step 1. Let nodes be node’s children, if node is a DocumentFragment node.
+            rooted_vec!(let mut new_nodes);
             new_nodes.extend(
                 node.children_unrooted(cx.no_gc())
                     .map(|node| Dom::from_ref(&**node)),
             );
-            new_nodes.as_ref_slice()
-        } else {
-            from_ref(&node)
-        };
+            let new_nodes = new_nodes.as_ref_slice();
 
-        // Step 2. Let count be nodes’s size.
-        let count = new_nodes.len();
+            // Step 2–3. Let count be nodes’s size. If count is 0, then return.
+            if new_nodes.is_empty() {
+                return;
+            }
 
-        // Step 3. If count is 0, then return.
-        if count == 0 {
-            return;
-        }
+            // Script and layout blockers must be added after any early return.
+            // `node.owner_doc()` may change during the algorithm.
+            let parent_document = parent.owner_document();
+            let from_document = node.owner_document();
+            parent_document.add_script_and_layout_blocker();
+            from_document.add_script_and_layout_blocker();
 
-        // Script and layout blockers must be added after any early return.
-        // `node.owner_doc()` may change during the algorithm.
-        let parent_document = parent.owner_document();
-        let from_document = node.owner_document();
-        parent_document.add_script_and_layout_blocker();
-        from_document.add_script_and_layout_blocker();
-
-        // Step 4. If node is a DocumentFragment node:
-        if let NodeTypeId::DocumentFragment(_) = node.type_id() {
+            // Step 4. If node is a DocumentFragment node:
             // Step 4.1. Remove its children with the suppress observers flag set.
             for kid in new_nodes {
                 Node::remove(cx, kid, node, SuppressObserver::Suppressed);
@@ -3241,11 +3234,34 @@ impl Node {
                 next: None,
             });
             MutationObserver::queue_a_mutation_record(cx, node, mutation);
+
+            Self::insert_nodes_into_parent(
+                cx,
+                new_nodes,
+                parent,
+                &parent_document,
+                child,
+                suppress_observers,
+                false,
+            );
+
+            parent_document.remove_script_and_layout_blocker(cx);
+            from_document.remove_script_and_layout_blocker(cx);
+            return;
         }
+
+        // Step 1 (non-DocumentFragment fast path): nodes is « node » (count == 1).
+        // Avoids constructing a `rooted_vec!` C++ auto-rooter on the common single-node path.
+        // Script and layout blockers must be added after any early return.
+        // `node.owner_doc()` may change during the algorithm.
+        let parent_document = parent.owner_document();
+        let from_document = node.owner_document();
+        parent_document.add_script_and_layout_blocker();
+        from_document.add_script_and_layout_blocker();
 
         Self::insert_nodes_into_parent(
             cx,
-            new_nodes,
+            from_ref(&node),
             parent,
             &parent_document,
             child,
@@ -3491,6 +3507,51 @@ impl Node {
         added_nodes: &[&Node],
         parent: &Node,
     ) {
+        let first_child = parent.GetFirstChild();
+        let has_multiple_children = first_child
+            .as_ref()
+            .is_some_and(|first| first.GetNextSibling().is_some());
+        if !has_multiple_children {
+            let document = parent.owner_document();
+            document.add_script_and_layout_blocker();
+
+            if let Some(ref child) = first_child {
+                Node::remove(cx, child, parent, SuppressObserver::Suppressed);
+            }
+
+            if !added_nodes.is_empty() {
+                Self::insert_nodes_into_parent(
+                    cx,
+                    added_nodes,
+                    parent,
+                    &document,
+                    None,
+                    SuppressObserver::Suppressed,
+                    true,
+                );
+            }
+
+            vtable_for(parent).children_changed(cx, &ChildrenMutation::ReplaceAll);
+
+            if first_child.is_some() || !added_nodes.is_empty() {
+                let removed_ref = first_child.as_deref();
+                let removed_slice: &[&Node] = match removed_ref {
+                    Some(ref c) => from_ref(c),
+                    None => &[],
+                };
+                let mutation = LazyCell::new(|| Mutation::ChildList {
+                    added: Some(added_nodes),
+                    removed: Some(removed_slice),
+                    prev: None,
+                    next: None,
+                });
+                MutationObserver::queue_a_mutation_record(cx, parent, mutation);
+            }
+
+            document.remove_script_and_layout_blocker(cx);
+            return;
+        }
+
         let document = parent.owner_document();
         document.add_script_and_layout_blocker();
 
@@ -3575,49 +3636,116 @@ impl Node {
 
     /// <https://dom.spec.whatwg.org/#concept-node-replace-all>
     pub(crate) fn replace_all(cx: &mut JSContext, node: Option<&Node>, parent: &Node) {
+        let is_fragment =
+            node.is_some_and(|n| matches!(n.type_id(), NodeTypeId::DocumentFragment(_)));
+        if !is_fragment {
+            let first_child = parent.GetFirstChild();
+            let has_multiple_children = first_child
+                .as_ref()
+                .is_some_and(|first| first.GetNextSibling().is_some());
+            if !has_multiple_children {
+                // Fast path: 0 or 1 removed child and 0 or 1 non-fragment added node.
+                // Avoids both `rooted_vec!` C++ auto-rooter pushes (`el.textContent = "..."`).
+                let document = parent.owner_document();
+                document.add_script_and_layout_blocker();
+
+                if let Some(ref child) = first_child {
+                    Node::remove(cx, child, parent, SuppressObserver::Suppressed);
+                }
+
+                if let Some(node) = node {
+                    Node::insert(cx, node, parent, None, SuppressObserver::Suppressed);
+                }
+
+                vtable_for(parent).children_changed(cx, &ChildrenMutation::ReplaceAll);
+
+                if first_child.is_some() || node.is_some() {
+                    let added_slice: &[&Node] = match node {
+                        Some(ref n) => from_ref(n),
+                        None => &[],
+                    };
+                    let removed_ref = first_child.as_deref();
+                    let removed_slice: &[&Node] = match removed_ref {
+                        Some(ref c) => from_ref(c),
+                        None => &[],
+                    };
+                    let mutation = LazyCell::new(|| Mutation::ChildList {
+                        added: Some(added_slice),
+                        removed: Some(removed_slice),
+                        prev: None,
+                        next: None,
+                    });
+                    MutationObserver::queue_a_mutation_record(cx, parent, mutation);
+                }
+
+                document.remove_script_and_layout_blocker(cx);
+                return;
+            }
+        }
+
         let document = parent.owner_document();
         document.add_script_and_layout_blocker();
 
         // Step 1. Let removedNodes be parent’s children.
         rooted_vec!(let removed_nodes <- parent.children_unrooted(cx.no_gc()).map(|node| Dom::from_ref(&**node)));
 
-        // Step 2. Let addedNodes be the empty set.
-        // Step 3. If node is a DocumentFragment node, then set addedNodes to node’s children.
-        // Step 4. Otherwise, if node is non-null, set addedNodes to « node ».
-        rooted_vec!(let mut added_nodes);
-        let added_nodes = if let Some(node) = node.as_ref() {
-            if let NodeTypeId::DocumentFragment(_) = node.type_id() {
-                added_nodes.extend(node.children().map(|child| Dom::from_ref(&*child)));
-                added_nodes.as_ref_slice()
-            } else {
-                from_ref(node)
+        // Step 2–4. Collect addedNodes; only create a `rooted_vec!` when `node` is a DocumentFragment.
+        if is_fragment {
+            let fragment = node.expect("is_fragment implies node is Some");
+            rooted_vec!(let mut added_nodes);
+            added_nodes.extend(fragment.children().map(|child| Dom::from_ref(&*child)));
+            let added_nodes = added_nodes.as_ref_slice();
+
+            // Step 5. Remove all parent’s children, in tree order, with suppressObservers set to true.
+            for child in &*removed_nodes {
+                Node::remove(cx, child, parent, SuppressObserver::Suppressed);
+            }
+
+            // Step 6. Insert fragment into parent before null with suppressObservers set to true.
+            Node::insert(cx, fragment, parent, None, SuppressObserver::Suppressed);
+
+            vtable_for(parent).children_changed(cx, &ChildrenMutation::ReplaceAll);
+
+            // Step 7. If either addedNodes or removedNodes is not empty, then queue a tree mutation record
+            // for parent with addedNodes, removedNodes, null, and null.
+            if !removed_nodes.is_empty() || !added_nodes.is_empty() {
+                let mutation = LazyCell::new(|| Mutation::ChildList {
+                    added: Some(added_nodes),
+                    removed: Some(removed_nodes.as_ref_slice()),
+                    prev: None,
+                    next: None,
+                });
+                MutationObserver::queue_a_mutation_record(cx, parent, mutation);
             }
         } else {
-            &[] as &[&Node]
-        };
+            let added_nodes: &[&Node] = match node {
+                Some(ref n) => from_ref(n),
+                None => &[],
+            };
 
-        // Step 5. Remove all parent’s children, in tree order, with suppressObservers set to true.
-        for child in &*removed_nodes {
-            Node::remove(cx, child, parent, SuppressObserver::Suppressed);
-        }
+            // Step 5. Remove all parent’s children, in tree order, with suppressObservers set to true.
+            for child in &*removed_nodes {
+                Node::remove(cx, child, parent, SuppressObserver::Suppressed);
+            }
 
-        // Step 6. If node is non-null, then insert node into parent before null with suppressObservers set to true.
-        if let Some(node) = node {
-            Node::insert(cx, node, parent, None, SuppressObserver::Suppressed);
-        }
+            // Step 6. If node is non-null, then insert node into parent before null with suppressObservers set to true.
+            if let Some(node) = node {
+                Node::insert(cx, node, parent, None, SuppressObserver::Suppressed);
+            }
 
-        vtable_for(parent).children_changed(cx, &ChildrenMutation::ReplaceAll);
+            vtable_for(parent).children_changed(cx, &ChildrenMutation::ReplaceAll);
 
-        // Step 7. If either addedNodes or removedNodes is not empty, then queue a tree mutation record
-        // for parent with addedNodes, removedNodes, null, and null.
-        if !removed_nodes.is_empty() || !added_nodes.is_empty() {
-            let mutation = LazyCell::new(|| Mutation::ChildList {
-                added: Some(added_nodes),
-                removed: Some(removed_nodes.as_ref_slice()),
-                prev: None,
-                next: None,
-            });
-            MutationObserver::queue_a_mutation_record(cx, parent, mutation);
+            // Step 7. If either addedNodes or removedNodes is not empty, then queue a tree mutation record
+            // for parent with addedNodes, removedNodes, null, and null.
+            if !removed_nodes.is_empty() || !added_nodes.is_empty() {
+                let mutation = LazyCell::new(|| Mutation::ChildList {
+                    added: Some(added_nodes),
+                    removed: Some(removed_nodes.as_ref_slice()),
+                    prev: None,
+                    next: None,
+                });
+                MutationObserver::queue_a_mutation_record(cx, parent, mutation);
+            }
         }
         document.remove_script_and_layout_blocker(cx);
     }
