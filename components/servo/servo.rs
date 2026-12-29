@@ -560,6 +560,13 @@ impl ServoInner {
                 self.site_data_manager
                     .handle_cookie_response(operation_id, CookieOperationResponse::Done);
             },
+            NetToEmbedderMsg::NotifyTlsSecurityInfo(webview_id, url, tls_info) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview
+                        .delegate()
+                        .notify_tls_security_info(webview, url.into_url(), tls_info);
+                }
+            },
         }
     }
 

@@ -112,6 +112,9 @@ fn fontfamily_to_singlefontfamily(family: &FontFamily) -> SingleFontFamily {
         FontFamily::Cursive => SingleFontFamily::Generic(GenericFontFamily::Cursive),
         FontFamily::Fantasy => SingleFontFamily::Generic(GenericFontFamily::Fantasy),
         FontFamily::Monospace => SingleFontFamily::Generic(GenericFontFamily::Monospace),
+        FontFamily::Named(name) if name.eq_ignore_ascii_case("system-ui") => {
+            SingleFontFamily::Generic(GenericFontFamily::SystemUi)
+        },
         FontFamily::Named(name) => SingleFontFamily::FamilyName(FamilyName {
             name: name.as_str().into(),
             syntax: FontFamilyNameSyntax::Quoted,
@@ -127,11 +130,18 @@ impl resvg::usvg::FontResolver for SvgFontResolver {
 
         let font_descriptor = font_to_fontdescriptor(font);
 
-        for family in font.families() {
-            let family_descriptor = FontFamilyDescriptor::new(
-                fontfamily_to_singlefontfamily(family),
-                FontSearchScope::Any,
-            );
+        let families = font
+            .families()
+            .iter()
+            .map(fontfamily_to_singlefontfamily)
+            .chain([
+                SingleFontFamily::Generic(GenericFontFamily::Serif),
+                SingleFontFamily::Generic(GenericFontFamily::SansSerif),
+            ]);
+
+        for single_family in families {
+            let family_descriptor =
+                FontFamilyDescriptor::new(single_family, FontSearchScope::Any);
 
             let Some(font_template) = self
                 .context
@@ -140,7 +150,7 @@ impl resvg::usvg::FontResolver for SvgFontResolver {
                 .next()
             else {
                 log::debug!(
-                    "Cannot find matching font_template from font {font:?}, font-descriptor {font_descriptor:?}, family_descriptor: {family_descriptor:?} for this family {family:?}"
+                    "Cannot find matching font_template from font {font:?}, font-descriptor {font_descriptor:?}, family_descriptor: {family_descriptor:?}"
                 );
                 continue;
             };

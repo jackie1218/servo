@@ -55,6 +55,11 @@ where
         layout_element.ensure_presentational_hints();
 
         let mut element_data = dangerous_style_element.mutate_data().unwrap();
+        let old_svg_style = if had_style_data && dangerous_style_element.is_svg_element() {
+            element_data.styles.get_primary().cloned()
+        } else {
+            None
+        };
         if !had_style_data {
             element_data.damage = RestyleDamage::reconstruct();
         }
@@ -66,6 +71,16 @@ where
             &mut element_data,
             note_child,
         );
+
+        if let Some(old_style) = old_svg_style &&
+            let Some(new_style) = element_data.styles.get_primary() &&
+            (old_style.get_inherited_svg() != new_style.get_inherited_svg() ||
+                old_style.get_svg() != new_style.get_svg() ||
+                old_style.get_inherited_box().dominant_baseline !=
+                    new_style.get_inherited_box().dominant_baseline)
+        {
+            element_data.damage.insert(RestyleDamage::REPAINT);
+        }
     }
 
     #[inline]
@@ -143,11 +158,35 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
     //    and fragment caches need to be invalidated.
     // 3. Overflow is dirty, in which case overflow needs to be cleared.
     //
-    // In every other case, just return early.
+    // In every other case, just return early (after ensuring any repaint-only
+    // SVG descendant restyle still queues its enclosing `<svg>` for re-serialization).
     let needs_fragment_tree_rebuild = layout_damage.contains(LayoutDamage::Relayout);
     let needs_overflow_recalculation = layout_damage.contains(LayoutDamage::RecalculateOverflow);
     if !needs_fragment_tree_rebuild && !needs_overflow_recalculation {
         assert!(!layout_damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot));
+        if !layout_damage.is_empty() &&
+            dirty_root
+                .as_element()
+                .is_some_and(|e| unsafe { e.dangerous_style_element().is_svg_element() })
+        {
+            let mut maybe_parent_node = unsafe { dirty_root.dangerous_flat_tree_parent() };
+            while let Some(parent_node) = maybe_parent_node {
+                if let Some(svg_data) = parent_node.as_svg() &&
+                    svg_data.source.is_some()
+                {
+                    layout_context
+                        .image_resolver
+                        .queue_svg_element_for_serialization(parent_node);
+                }
+                if !parent_node
+                    .as_element()
+                    .is_some_and(|e| unsafe { e.dangerous_style_element().is_svg_element() })
+                {
+                    break;
+                }
+                maybe_parent_node = unsafe { parent_node.dangerous_flat_tree_parent() };
+            }
+        }
         return layout_damage;
     }
 

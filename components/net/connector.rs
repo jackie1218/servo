@@ -222,7 +222,7 @@ where
             },
         };
         let connected = connected.extra(self.connection_timing_info.clone());
-        if let Some(info) = self.tls_info.borrow_mut().take() {
+        if let Some(info) = self.tls_info.borrow().clone() {
             connected.extra(info)
         } else {
             connected

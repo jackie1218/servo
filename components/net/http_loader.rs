@@ -2449,7 +2449,20 @@ async fn http_network_fetch(
             // max-age > 0 enables HSTS, max-age = 0 disables it (RFC 6797 Section 6.1.1)
             hsts_enabled = strict_transport_security.max_age().as_secs() > 0;
         }
-        response.tls_security_info = Some(build_tls_security_info(handshake_info, hsts_enabled));
+        let tls_info = build_tls_security_info(handshake_info, hsts_enabled);
+        if matches!(request.destination, Destination::Document) &&
+            let Some(webview_id) = request.target_webview_id
+        {
+            context
+                .state
+                .embedder_proxy
+                .send(NetToEmbedderMsg::NotifyTlsSecurityInfo(
+                    webview_id,
+                    response.url().cloned().unwrap_or_else(|| url.clone()),
+                    tls_info.clone(),
+                ));
+        }
+        response.tls_security_info = Some(tls_info);
     }
 
     let status_text = response_stream

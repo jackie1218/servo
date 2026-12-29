@@ -118,9 +118,11 @@ impl VirtualMethods for SVGElement {
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         matches!(
             attr.local_name(),
-            &local_name!("fill") |
+            &local_name!("color") |
+                &local_name!("fill") |
                 &local_name!("fill-opacity") |
                 &local_name!("fill-rule") |
+                &local_name!("clip-rule") |
                 &local_name!("stroke") |
                 &local_name!("stroke-width") |
                 &local_name!("stroke-linecap") |
@@ -129,6 +131,18 @@ impl VirtualMethods for SVGElement {
                 &local_name!("stroke-dashoffset") |
                 &local_name!("stroke-miterlimit") |
                 &local_name!("stroke-opacity") |
+                &local_name!("stop-color") |
+                &local_name!("stop-opacity") |
+                &local_name!("paint-order") |
+                &local_name!("font-family") |
+                &local_name!("font-size") |
+                &local_name!("font-weight") |
+                &local_name!("font-style") |
+                &local_name!("font-stretch") |
+                &local_name!("dominant-baseline") |
+                &local_name!("text-anchor") |
+                &local_name!("letter-spacing") |
+                &local_name!("word-spacing") |
                 &local_name!("display") |
                 &local_name!("visibility") |
                 &local_name!("opacity") |
@@ -282,6 +296,12 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
 
         self.parse_svg_attribute(
             &parser_context,
+            "color",
+            longhands::color::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
             "fill",
             longhands::fill::parse_declared,
             push,
@@ -296,6 +316,12 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             &parser_context,
             "fill-rule",
             longhands::fill_rule::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "clip-rule",
+            longhands::clip_rule::parse_declared,
             push,
         );
 
@@ -345,6 +371,78 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             &parser_context,
             "stroke-opacity",
             longhands::stroke_opacity::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "stop-color",
+            longhands::stop_color::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "stop-opacity",
+            longhands::stop_opacity::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "paint-order",
+            longhands::paint_order::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "font-family",
+            longhands::font_family::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "font-size",
+            longhands::font_size::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "font-weight",
+            longhands::font_weight::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "font-style",
+            longhands::font_style::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "font-stretch",
+            longhands::font_width::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "dominant-baseline",
+            longhands::dominant_baseline::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "text-anchor",
+            longhands::text_anchor::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "letter-spacing",
+            longhands::letter_spacing::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "word-spacing",
+            longhands::word_spacing::parse_declared,
             push,
         );
         self.parse_svg_attribute(

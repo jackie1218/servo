@@ -14,6 +14,7 @@ use embedder_traits::{
     SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
     WebResourceRequest, WebResourceResponse, WebResourceResponseMsg,
 };
+use net_traits::TlsSecurityInfo;
 use paint_api::rendering_context::RenderingContext;
 use servo_base::generic_channel::{GenericCallback, GenericSender, SendError};
 use servo_base::id::{CursorId, PipelineId};
@@ -1102,6 +1103,10 @@ pub trait WebViewDelegate {
         _tree_update: accesskit::TreeUpdate,
     ) {
     }
+
+    /// Notifies the embedder of TLS connection and certificate details captured for a
+    /// top-level document load in this [`WebView`].
+    fn notify_tls_security_info(&self, _webview: WebView, _url: Url, _info: TlsSecurityInfo) {}
 }
 
 pub(crate) struct DefaultWebViewDelegate;

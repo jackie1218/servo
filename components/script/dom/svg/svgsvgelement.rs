@@ -22,8 +22,11 @@ use style::properties::ComputedValues;
 use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::str::char_is_whitespace;
 use style::stylesheets::Origin;
-use style::values::computed::SVGPaint as ComputedSVGPaint;
 use style::values::computed::length_percentage::Unpacked as UnpackedLengthPercentage;
+use style::values::computed::{
+    DominantBaseline, FontStyle, FontWeight, FontWidth, SVGPaint as ComputedSVGPaint,
+    SVGPaintOrder, TextAnchor,
+};
 use style::values::generics::length::GenericSize;
 use style::values::generics::svg::{
     SVGOpacity, SVGPaintFallback, SVGPaintKind, SVGStrokeDashArray,
@@ -92,6 +95,53 @@ fn format_svg_opacity(opacity: &SVGOpacity<f32>) -> String {
         SVGOpacity::Opacity(value) => format!("{value}"),
         SVGOpacity::ContextFillOpacity => "context-fill-opacity".to_string(),
         SVGOpacity::ContextStrokeOpacity => "context-stroke-opacity".to_string(),
+    }
+}
+
+fn format_svg_font_style(style: FontStyle) -> &'static str {
+    if style == FontStyle::NORMAL {
+        "normal"
+    } else if style == FontStyle::ITALIC {
+        "italic"
+    } else {
+        "oblique"
+    }
+}
+
+fn format_svg_font_stretch(width: FontWidth) -> &'static str {
+    let pct = width.to_percentage().0 * 100.0;
+    if pct <= 56.25 {
+        "ultra-condensed"
+    } else if pct <= 68.75 {
+        "extra-condensed"
+    } else if pct <= 81.25 {
+        "condensed"
+    } else if pct <= 93.75 {
+        "semi-condensed"
+    } else if pct < 106.25 {
+        "normal"
+    } else if pct < 118.75 {
+        "semi-expanded"
+    } else if pct < 137.5 {
+        "expanded"
+    } else if pct < 175.0 {
+        "extra-expanded"
+    } else {
+        "ultra-expanded"
+    }
+}
+
+fn format_svg_dominant_baseline(baseline: DominantBaseline) -> &'static str {
+    match baseline {
+        DominantBaseline::Auto => "auto",
+        DominantBaseline::TextBottom => "text-after-edge",
+        DominantBaseline::Alphabetic => "alphabetic",
+        DominantBaseline::Ideographic => "ideographic",
+        DominantBaseline::Middle => "middle",
+        DominantBaseline::Central => "central",
+        DominantBaseline::Mathematical => "mathematical",
+        DominantBaseline::Hanging => "hanging",
+        DominantBaseline::TextTop => "text-before-edge",
     }
 }
 
@@ -379,6 +429,199 @@ impl SVGSVGElement {
             let _ = write!(decls, "stroke-dashoffset:{};", inherited.stroke_dashoffset.to_css_string());
         }
 
+        // `paint-order`
+        let emit_paint_order = match parent_inherited {
+            Some(p) => {
+                p.paint_order != inherited.paint_order ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("paint-order"))
+            },
+            None => {
+                inherited.paint_order != SVGPaintOrder::normal() ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("paint-order"))
+            },
+        };
+        if emit_paint_order {
+            let _ = write!(decls, "paint-order:{};", inherited.paint_order.to_css_string());
+        }
+
+        // Font & text properties (guarded by `is_root_svg` for root defaults so cross-SVG `<use>`
+        // clones with `is_root_svg = false, parent_style = None` do not stamp host-body defaults).
+        let font = style.get_font();
+        let parent_font = parent_style.map(|p| p.get_font());
+
+        // `font-family`
+        let emit_font_family = is_root_svg ||
+            has_inline_style ||
+            orig_el.has_attribute(&local_name!("font-family")) ||
+            parent_font.is_some_and(|pf| pf.font_family != font.font_family);
+        if emit_font_family {
+            let font_family_css = font.font_family.to_css_string();
+            if !font_family_css.is_empty() {
+                let _ = write!(decls, "font-family:{font_family_css};");
+            }
+        }
+
+        // `font-size`
+        let font_size_px = font.font_size.computed_size().px();
+        let parent_font_size_px = parent_font.map(|pf| pf.font_size.computed_size().px());
+        let emit_font_size = is_root_svg ||
+            has_inline_style ||
+            orig_el.has_attribute(&local_name!("font-size")) ||
+            parent_font_size_px.is_some_and(|ppx| (ppx - font_size_px).abs() > f32::EPSILON);
+        if emit_font_size && font_size_px.is_finite() && font_size_px >= 0.0 {
+            let _ = write!(decls, "font-size:{font_size_px}px;");
+        }
+
+        // `font-weight`
+        let emit_font_weight = match parent_font {
+            Some(pf) => {
+                pf.font_weight != font.font_weight ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("font-weight"))
+            },
+            None => {
+                (is_root_svg && font.font_weight != FontWeight::NORMAL) ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("font-weight"))
+            },
+        };
+        if emit_font_weight {
+            let _ = write!(decls, "font-weight:{};", font.font_weight.value());
+        }
+
+        // `font-style`
+        let font_style_str = format_svg_font_style(font.font_style);
+        let emit_font_style = match parent_font {
+            Some(pf) => {
+                format_svg_font_style(pf.font_style) != font_style_str ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("font-style"))
+            },
+            None => {
+                (is_root_svg && font.font_style != FontStyle::NORMAL) ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("font-style"))
+            },
+        };
+        if emit_font_style {
+            let _ = write!(decls, "font-style:{font_style_str};");
+        }
+
+        // `font-stretch` (Stylo `font_width` mapped to usvg keywords)
+        let font_stretch_str = format_svg_font_stretch(font.font_width);
+        let emit_font_stretch = match parent_font {
+            Some(pf) => {
+                format_svg_font_stretch(pf.font_width) != font_stretch_str ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("font-stretch"))
+            },
+            None => {
+                (is_root_svg && font_stretch_str != "normal") ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("font-stretch"))
+            },
+        };
+        if emit_font_stretch {
+            let _ = write!(decls, "font-stretch:{font_stretch_str};");
+        }
+
+        // `dominant-baseline`
+        let dominant_baseline = style.get_inherited_box().dominant_baseline;
+        let parent_dominant_baseline =
+            parent_style.map(|p| p.get_inherited_box().dominant_baseline);
+        let emit_dominant_baseline = match parent_dominant_baseline {
+            Some(pb) => {
+                pb != dominant_baseline ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("dominant-baseline"))
+            },
+            None => {
+                dominant_baseline != DominantBaseline::Auto ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("dominant-baseline"))
+            },
+        };
+        if emit_dominant_baseline {
+            let _ = write!(
+                decls,
+                "dominant-baseline:{};",
+                format_svg_dominant_baseline(dominant_baseline)
+            );
+        }
+
+        // `text-anchor`
+        let emit_text_anchor = match parent_inherited {
+            Some(p) => {
+                p.text_anchor != inherited.text_anchor ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("text-anchor"))
+            },
+            None => {
+                inherited.text_anchor != TextAnchor::Start ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("text-anchor"))
+            },
+        };
+        if emit_text_anchor {
+            let _ = write!(decls, "text-anchor:{};", inherited.text_anchor.to_css_string());
+        }
+
+        // `letter-spacing` & `word-spacing`
+        let inherited_text = style.get_inherited_text();
+        let parent_inherited_text = parent_style.map(|p| p.get_inherited_text());
+
+        let letter_spacing_px = inherited_text
+            .letter_spacing
+            .0
+            .resolve(font.font_size.computed_size())
+            .px();
+        let parent_letter_spacing_px = parent_inherited_text.zip(parent_font).map(|(pt, pf)| {
+            pt.letter_spacing
+                .0
+                .resolve(pf.font_size.computed_size())
+                .px()
+        });
+        let emit_letter_spacing = match parent_letter_spacing_px {
+            Some(p) => {
+                (p - letter_spacing_px).abs() > f32::EPSILON ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("letter-spacing"))
+            },
+            None => {
+                (is_root_svg && letter_spacing_px.abs() > f32::EPSILON) ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("letter-spacing"))
+            },
+        };
+        if emit_letter_spacing && letter_spacing_px.is_finite() {
+            let _ = write!(decls, "letter-spacing:{letter_spacing_px}px;");
+        }
+
+        let word_spacing_px = inherited_text
+            .word_spacing
+            .resolve(font.font_size.computed_size())
+            .px();
+        let parent_word_spacing_px = parent_inherited_text.zip(parent_font).map(|(pt, pf)| {
+            pt.word_spacing.resolve(pf.font_size.computed_size()).px()
+        });
+        let emit_word_spacing = match parent_word_spacing_px {
+            Some(p) => {
+                (p - word_spacing_px).abs() > f32::EPSILON ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("word-spacing"))
+            },
+            None => {
+                (is_root_svg && word_spacing_px.abs() > f32::EPSILON) ||
+                    has_inline_style ||
+                    orig_el.has_attribute(&local_name!("word-spacing"))
+            },
+        };
+        if emit_word_spacing && word_spacing_px.is_finite() {
+            let _ = write!(decls, "word-spacing:{word_spacing_px}px;");
+        }
+
         if is_root_svg {
             // If the root `<svg>` has no `viewBox` and gets its size from CSS `width`/`height`
             // (e.g. `<svg class="icon"><use href="#id"/></svg>`), propagate definite computed
@@ -422,6 +665,11 @@ impl SVGSVGElement {
                 decls.push_str("opacity:1;");
             }
         } else {
+            if style.get_box().display.is_none() {
+                decls.push_str("display:none;");
+            } else if has_inline_style || orig_el.has_attribute(&local_name!("display")) {
+                decls.push_str("display:inline;");
+            }
             let opacity = style.get_effects().opacity;
             if (opacity - 1.0).abs() > f32::EPSILON || has_inline_style || orig_el.has_attribute(&local_name!("opacity")) {
                 let _ = write!(decls, "opacity:{opacity};");

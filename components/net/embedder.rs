@@ -9,7 +9,7 @@ use embedder_traits::{
     AuthenticationResponse, EmbedderControlId, FilePickerRequest, WebResourceRequest,
     WebResourceResponseMsg,
 };
-use net_traits::CookieOperationId;
+use net_traits::{CookieOperationId, TlsSecurityInfo};
 use servo_base::id::WebViewId;
 use servo_url::ServoUrl;
 use tokio::sync::mpsc::UnboundedSender as TokioSender;
@@ -39,4 +39,6 @@ pub enum NetToEmbedderMsg {
     EmbedderCookieOperationResponseWithCookies(CookieOperationId, Vec<Cookie<'static>>),
     /// Response to an asynchronous request from SiteDataManager.
     EmbedderCookieOperationResponse(CookieOperationId),
+    /// Notify the embedder of TLS security metadata captured for a document load.
+    NotifyTlsSecurityInfo(WebViewId, ServoUrl, TlsSecurityInfo),
 }
