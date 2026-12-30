@@ -182,6 +182,9 @@ pub struct ReferenceFrameNodeInfo {
     pub transform_style: TransformStyle,
     pub transform: FastLayoutTransform,
     pub kind: ReferenceFrameKind,
+    /// Optional WebRender dynamic property key used to update this reference frame's transform
+    /// via `DynamicProperties` without rebuilding or re-sending the display list.
+    pub transform_binding_key: Option<PropertyBindingKey<LayoutTransform>>,
 }
 
 /// Returns the minimum and maximum allowed scroll offsets for a scroll container,
@@ -306,7 +309,7 @@ impl ScrollableNodeInfo {
         self.scroll_to_offset(self.offset + delta, context)
     }
 
-    pub(crate) fn sensitive_to_user_input(&self) -> bool {
+    pub fn sensitive_to_user_input(&self) -> bool {
         let user_input = ScrollType::InputEvents | ScrollType::Touch;
         self.scroll_sensitivity.x.intersects(user_input) ||
             self.scroll_sensitivity.y.intersects(user_input)
@@ -862,6 +865,31 @@ impl ScrollTree {
         root_node.invalidate_cached_transforms(self, false /* ancestors_invalid */);
     }
 
+    /// Update a reference frame node's transform in place and invalidate cached transforms
+    /// for that node and all of its descendants.
+    pub fn update_reference_frame_transform(
+        &mut self,
+        node_id: ScrollTreeNodeId,
+        new_transform: FastLayoutTransform,
+    ) -> bool {
+        let Some(node) = self.nodes.get_mut(node_id.index) else {
+            return false;
+        };
+        let SpatialTreeNodeInfo::ReferenceFrame(ref mut info) = node.info else {
+            return false;
+        };
+        info.transform = new_transform;
+        self.invalidate_cached_transforms_from(node_id);
+        true
+    }
+
+    /// Invalidate cached transforms for `node_id` and its entire subtree.
+    pub fn invalidate_cached_transforms_from(&self, node_id: ScrollTreeNodeId) {
+        if let Some(node) = self.nodes.get(node_id.index) {
+            node.invalidate_cached_transforms(self, true /* ancestors_invalid */);
+        }
+    }
+
     fn external_scroll_id_for_scroll_tree_node(
         &self,
         id: ScrollTreeNodeId,
@@ -1128,6 +1156,7 @@ impl PaintDisplayListInfo {
                 transform_style: TransformStyle::Flat,
                 transform: FastLayoutTransform::identity(),
                 kind: ReferenceFrameKind::default(),
+                transform_binding_key: None,
             }),
         );
         let root_scroll_node_id = scroll_tree.add_scroll_tree_node(

@@ -57,6 +57,10 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_backdrop_filter_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.background-clip.text.enabled",
+        preferences.layout_css_background_clip_text_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.columns.enabled",
         preferences.layout_css_columns_enabled
     );
@@ -362,6 +366,7 @@ pub struct Preferences {
     /// Enable support for `aspect-ratio` on non-replaced boxes.
     pub layout_css_aspect_ratio_enabled: bool,
     pub layout_css_backdrop_filter_enabled: bool,
+    pub layout_css_background_clip_text_enabled: bool,
     // feature: CSS Multicol | #22397 | Web/CSS/Guides/Multicol_layout
     pub layout_css_columns_enabled: bool,
     pub layout_css_container_queries_enabled: bool,
@@ -504,7 +509,7 @@ impl Preferences {
             dom_canvas_capture_enabled: false,
             dom_canvas_text_enabled: true,
             dom_canvas_backend: String::new(),
-            dom_canvas_msg_buffer_size: 256,
+            dom_canvas_msg_buffer_size: 2048,
             dom_composition_event_enabled: false,
             dom_credential_management_enabled: false,
             dom_crypto_subtle_enabled: true,
@@ -611,7 +616,7 @@ impl Preferences {
             // The layout system currently does not work with compacting GC, so it is disabled by default.
             // See https://github.com/servo/servo/issues/47577
             js_mem_gc_compacting_enabled: false,
-            js_mem_gc_empty_chunk_count_min: 1,
+            js_mem_gc_empty_chunk_count_min: 16,
             js_mem_gc_high_frequency_heap_growth_max: 300,
             js_mem_gc_high_frequency_heap_growth_min: 150,
             js_mem_gc_high_frequency_high_limit_mb: 500,
@@ -638,10 +643,11 @@ impl Preferences {
             layout_css_anchor_positioning_enabled: false,
             layout_css_aspect_ratio_enabled: false,
             layout_css_backdrop_filter_enabled: false,
+            layout_css_background_clip_text_enabled: true,
             layout_css_columns_enabled: false,
             layout_css_container_queries_enabled: false,
             layout_css_ellipse_corners_enabled: false,
-            layout_css_font_variations_enabled: false,
+            layout_css_font_variations_enabled: true,
             layout_css_scrollbar_styling_enabled: true,
             layout_css_webkit_text_fill_color_enabled: false,
             layout_css_writing_mode_enabled: false,
@@ -721,6 +727,8 @@ impl Default for Preferences {
         preferences.embedder_name = "unknown-servo-embedder".into();
         if let Ok(parallelism) = std::thread::available_parallelism() {
             preferences.layout_threads = parallelism.get().saturating_sub(1).clamp(2, 6) as u64;
+            preferences.thread_pool_canvas_workers =
+                parallelism.get().saturating_sub(1).clamp(2, 8) as u64;
         }
 
         preferences

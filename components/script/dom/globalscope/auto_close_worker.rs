@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::Sender;
@@ -25,10 +25,10 @@ pub(crate) struct AutoCloseWorker {
     /// A sender of control messages.
     #[no_trace]
     pub(super) control_sender: Sender<DedicatedWorkerControlMsg>,
-    /// The context to request an interrupt on the worker thread.
+    /// The context to request an interrupt on the worker thread once initialized.
     #[ignore_malloc_size_of = "mozjs"]
     #[no_trace]
-    pub(super) context: ThreadSafeJSContext,
+    pub(super) context: Arc<OnceLock<ThreadSafeJSContext>>,
     #[no_trace]
     #[ignore_malloc_size_of = "Shared worker execution control"]
     pub(super) shared_worker_control: Option<Arc<SharedWorkerThreadControl>>,
@@ -51,7 +51,13 @@ impl Drop for AutoCloseWorker {
             warn!("Couldn't send an exit message to a dedicated worker.");
         }
 
-        self.context.request_interrupt_callback();
+        // Synchronize with the worker thread's `context.set(...)` + `fence(SeqCst)` +
+        // `closing.load(SeqCst)` check so either we observe the context and interrupt it,
+        // or the worker observes `closing == true` and exits cleanly.
+        fence(Ordering::SeqCst);
+        if let Some(cx) = self.context.get() {
+            cx.request_interrupt_callback();
+        }
 
         // Step 2. If there are any tasks queued in the `WorkerGlobalScope` object's relevant agent's event loop's task queues, discard them without processing them.
         // Step 3. Abort the script currently running in the worker.

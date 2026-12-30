@@ -26,6 +26,12 @@ pub(crate) trait GenericDrawTarget {
 
     fn new(size: Size2D<u32>) -> Self;
     fn create_similar_draw_target(&self, size: &Size2D<i32>) -> Self;
+    fn resize_and_clear(&mut self, size: Size2D<i32>)
+    where
+        Self: Sized,
+    {
+        *self = self.create_similar_draw_target(&size);
+    }
     fn clear_to_transparent_black(&mut self);
     fn canvas_store_sizes(
         &self,
@@ -111,6 +117,8 @@ pub(crate) trait GenericDrawTarget {
         &mut self,
     ) -> (ImageDescriptor, SerializableImageData);
     fn snapshot(&mut self) -> Snapshot;
+    fn snapshot_rect(&mut self, rect: Option<Rect<u32>>) -> Snapshot;
+    fn put_image_data(&mut self, snapshot: Snapshot, rect: Rect<u32>);
 }
 
 /// A version of the `Into<T>` trait from the standard library that can be used

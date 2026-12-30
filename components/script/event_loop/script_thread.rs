@@ -423,6 +423,12 @@ pub struct ScriptThread {
     #[no_trace]
     scheduled_update_the_rendering: RefCell<Option<TimerId>>,
 
+    /// Whether the renderer (`Paint`) is currently driving the next animation tick for an
+    /// active frame we submitted via `update_the_rendering`. Prevents `ScriptThread` from
+    /// scheduling a duplicate local 60 Hz fallback timer on unrelated IPC messages (which
+    /// otherwise races `Paint`'s `TimerRefreshDriver` and double-fires rAF callbacks).
+    renderer_driving_animations: Cell<bool>,
+
     /// Whether an animation tick or ScriptThread-triggered rendering update is pending. This might
     /// either be because the Servo renderer is managing animations and the [`ScriptThread`] has
     /// received a [`ScriptThreadMessage::TickAllAnimations`] message, because the [`ScriptThread`]
@@ -1036,6 +1042,7 @@ impl ScriptThread {
                     gpu_id_hub,
                     layout_factory,
                     scheduled_update_the_rendering: Default::default(),
+                    renderer_driving_animations: Cell::new(false),
                     needs_rendering_update: Arc::new(AtomicBool::new(false)),
                     #[cfg(feature = "devtools")]
                     debugger_global: debugger_global
@@ -1315,6 +1322,16 @@ impl ScriptThread {
         // Perform a microtask checkpoint as the specifications says that *update the rendering*
         // should be run in a task and a microtask checkpoint is always done when running tasks.
         self.perform_a_microtask_checkpoint(cx);
+
+        let has_running_animations = self.documents.borrow().iter().any(|(_, document)| {
+            document.is_fully_active() &&
+                !document.window().throttled() &&
+                (document.animation_manager().running_animation_count() != 0 ||
+                    document.has_active_request_animation_frame_callbacks())
+        });
+        self.renderer_driving_animations
+            .set(should_generate_frame && has_running_animations);
+
         should_generate_frame
     }
 
@@ -1344,14 +1361,24 @@ impl ScriptThread {
         // If we are not running animations and no rendering update is
         // necessary, just exit early and schedule the next rendering update
         // when it becomes necessary.
+        if !running_animations {
+            self.renderer_driving_animations.set(false);
+        }
         if !needs_rendering_update && !running_animations {
             return;
         }
 
         // If animations are running and a reflow in this event loop iteration
-        // produced a display list, rely on the renderer to inform us of the
-        // next animation tick / rendering opportunity.
-        if running_animations && built_any_display_lists {
+        // produced a display list (or we already submitted a frame to Paint and
+        // are awaiting its `TickAllAnimations` callback), rely on the renderer
+        // to inform us of the next animation tick so our local 60 Hz fallback
+        // timer does not race `TimerRefreshDriver` on unrelated IPC messages.
+        const RENDERER_TICK_WATCHDOG: Duration = Duration::from_millis(250);
+        let awaiting_renderer_tick = self.renderer_driving_animations.get() &&
+            self.last_render_opportunity_time
+                .get()
+                .is_some_and(|t| t.elapsed() < RENDERER_TICK_WATCHDOG);
+        if running_animations && (built_any_display_lists || awaiting_renderer_tick) {
             return;
         }
 
@@ -1363,14 +1390,13 @@ impl ScriptThread {
         //
         // TODO: Should either of these delays be reduced to also reduce update latency?
         let animation_delay = if running_animations && !needs_rendering_update {
-            // 30 milliseconds (33 FPS) is used here as the rendering isn't changing
-            // so it isn't a problem to slow down rAF callback calls. In addition, this allows
-            // renderer-based ticks to arrive first.
-            Duration::from_millis(30)
+            // Pace pure-rAF loops that do not mutate the DOM (e.g. frame-rate probes such as
+            // MotionMark `determineFrameRate()`) at 60 Hz (16.667 ms) so refresh-rate detection
+            // stays accurate while still yielding to renderer-driven VSync ticks when frames paint.
+            Duration::from_nanos(16_666_667)
         } else {
-            // 20 milliseconds (50 FPS) is used here in order to allow any renderer-based
-            // animation ticks to arrive first.
-            Duration::from_millis(20)
+            // 16.667 ms (60 Hz) fallback when rendering updates are pending.
+            Duration::from_nanos(16_666_667)
         };
 
         let time_since_last_rendering_opportunity = self
@@ -2019,6 +2045,7 @@ impl ScriptThread {
                 *self.receivers.webgpu_receiver.borrow_mut() = port.route_preserving_errors();
             },
             ScriptThreadMessage::TickAllAnimations(_webviews) => {
+                self.renderer_driving_animations.set(false);
                 self.set_needs_rendering_update();
             },
             ScriptThreadMessage::NoLongerWaitingOnAsychronousImageUpdates(pipeline_id) => {

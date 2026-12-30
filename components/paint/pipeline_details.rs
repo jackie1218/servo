@@ -11,11 +11,66 @@ use rustc_hash::FxHashMap;
 use servo_base::Epoch;
 use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId, ScrollTreeNodeId};
 use style_traits::CSSPixel;
-use webrender_api::units::{DevicePixel, LayoutRect};
-use webrender_api::{Epoch as WebRenderEpoch, PipelineId as WebRenderPipelineId};
+use webrender_api::units::{DevicePixel, LayoutRect, LayoutTransform};
+use webrender_api::{
+    ColorF, DynamicProperties, Epoch as WebRenderEpoch, PipelineId as WebRenderPipelineId,
+    PropertyBindingId, PropertyBindingKey, PropertyValue,
+};
 
 use crate::painter::PaintMetricState;
 use crate::web_content_animation::PipelineAnimations;
+
+/// Per-pipeline WebRender dynamic property overrides updated via
+/// `PaintMessage::UpdateDynamicProperties` without rebuilding display lists.
+#[derive(Default)]
+pub(crate) struct PipelineDynamicProperties {
+    transforms: FxHashMap<PropertyBindingId, (PropertyBindingKey<LayoutTransform>, LayoutTransform)>,
+    floats: FxHashMap<PropertyBindingId, (PropertyBindingKey<f32>, f32)>,
+    colors: FxHashMap<PropertyBindingId, (PropertyBindingKey<ColorF>, ColorF)>,
+}
+
+impl PipelineDynamicProperties {
+    pub(crate) fn clear(&mut self) {
+        self.transforms.clear();
+        self.floats.clear();
+        self.colors.clear();
+    }
+
+    pub(crate) fn merge(&mut self, updates: DynamicProperties) {
+        for property in updates.transforms {
+            self.transforms
+                .insert(property.key.id, (property.key, property.value));
+        }
+        for property in updates.floats {
+            self.floats
+                .insert(property.key.id, (property.key, property.value));
+        }
+        for property in updates.colors {
+            self.colors
+                .insert(property.key.id, (property.key, property.value));
+        }
+    }
+
+    pub(crate) fn collect_into(
+        &self,
+        transforms: &mut Vec<PropertyValue<LayoutTransform>>,
+        floats: &mut Vec<PropertyValue<f32>>,
+        colors: &mut Vec<PropertyValue<ColorF>>,
+    ) {
+        transforms.reserve(self.transforms.len());
+        for &(key, value) in self.transforms.values() {
+            transforms.push(PropertyValue { key, value });
+        }
+        floats.reserve(self.floats.len());
+        for &(key, value) in self.floats.values() {
+            floats.push(PropertyValue { key, value });
+        }
+        colors.reserve(self.colors.len());
+        for &(key, value) in self.colors.values() {
+            colors.push(PropertyValue { key, value });
+        }
+    }
+}
 
 pub(crate) struct PipelineDetails {
     /// The pipeline associated with this PipelineDetails object.
@@ -79,6 +134,10 @@ pub(crate) struct PipelineDetails {
     /// Note: This does not manage animations and transitions from CSS or for user input
     /// interaction.
     pub animations: PipelineAnimations,
+
+    /// Dynamic property overrides (transform, opacity, background-color) applied on top
+    /// of the latest display list without triggering a display list or scene rebuild.
+    pub dynamic_properties: PipelineDynamicProperties,
 }
 
 impl PipelineDetails {
@@ -111,6 +170,7 @@ impl PipelineDetails {
             exited: PipelineExitSource::empty(),
             display_list_epoch: None,
             animations: Default::default(),
+            dynamic_properties: PipelineDynamicProperties::default(),
         }
     }
 

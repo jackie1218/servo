@@ -6,11 +6,12 @@ use std::borrow::ToOwned;
 use std::cell::Cell;
 
 use dom_struct::dom_struct;
-use encoding_rs::Encoding;
+use encoding_rs::{Encoding, UTF_8};
 use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 
+use crate::dom::bindings::buffer_source::get_buffer_source_slice;
 use crate::dom::bindings::codegen::Bindings::TextDecoderBinding;
 use crate::dom::bindings::codegen::Bindings::TextDecoderBinding::{
     TextDecodeOptions, TextDecoderMethods,
@@ -112,6 +113,31 @@ impl TextDecoderMethods<crate::DomTypeHolder> for TextDecoder {
         input: Option<ArrayBufferViewOrArrayBuffer>,
         options: &TextDecodeOptions,
     ) -> Fallible<USVString> {
+        // Fast path for non-streaming UTF-8 decoding: avoids recreating an
+        // `encoding_rs::Decoder`, replacing `io_queue`, and 3x worst-case output
+        // buffer over-allocation. Because `do_not_flush` is false and stays false,
+        // any later streaming call still resets `decoder` and `io_queue` in Step 1.
+        if !self.do_not_flush.get() && !options.stream && self.decoder.encoding() == UTF_8 {
+            let Some(input) = input.as_ref() else {
+                return Ok(USVString(String::new()));
+            };
+            let mut bytes = get_buffer_source_slice(input, cx.no_gc());
+            if !self.decoder.ignore_bom() && bytes.starts_with(b"\xEF\xBB\xBF") {
+                bytes = &bytes[3..];
+            }
+            if bytes.is_empty() {
+                return Ok(USVString(String::new()));
+            }
+            if let Ok(valid_utf8) = std::str::from_utf8(bytes) {
+                return Ok(USVString(valid_utf8.to_owned()));
+            }
+            if self.decoder.fatal() {
+                return Err(Error::Type(c"Decoding failed".to_owned()));
+            }
+            let (decoded, _) = UTF_8.decode_without_bom_handling(bytes);
+            return Ok(USVString(decoded.into_owned()));
+        }
+
         // Step 1. If this’s do not flush is false, then set this’s decoder to a new
         // instance of this’s encoding’s decoder, this’s I/O queue to the I/O queue
         // of bytes « end-of-queue », and this’s BOM seen to false.

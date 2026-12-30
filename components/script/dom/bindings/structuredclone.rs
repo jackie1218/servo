@@ -9,6 +9,8 @@
 use std::ffi::CStr;
 use std::os::raw;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use js::context::{JSContext, NoGC};
 use js::conversions::ToJSValConvertible;
@@ -23,7 +25,9 @@ use js::jsapi::{
 };
 use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::{JS_ReadStructuredClone, JS_WriteStructuredClone};
+use js::rust::wrappers2::{
+    ContainsSharedArrayBuffer, JS_ReadStructuredClone, JS_WriteStructuredClone,
+};
 use js::rust::{
     CustomAutoRooterGuard, HandleValue, JSAutoStructuredCloneBufferWrapper, MutableHandleValue,
 };
@@ -35,6 +39,7 @@ use script_bindings::structuredclone::{
     StructuredData, StructuredDataReader, StructuredDataWriter,
 };
 use servo_base::id::{Index, NamespaceIndex, PipelineNamespaceId};
+use servo_config::opts;
 use servo_constellation_traits::{
     Serializable as SerializableInterface, StructuredSerializedData,
     Transferrable as TransferrableInterface,
@@ -620,12 +625,38 @@ unsafe extern "C" fn report_error_callback(
     }
 }
 
+/// Wrapper around a SpiderMonkey `SameProcess` structured clone buffer kept alive
+/// in-process until deserialized, preserving `SharedArrayRawBufferRefs`,
+/// `StringBuffer` refs, and `SameProcess` transferables without dangling pointers.
+struct SameProcessCloneBuffer(JSAutoStructuredCloneBufferWrapper);
+
+// SAFETY: `JSAutoStructuredCloneBuffer` holds system-allocated byte chunks,
+// atomically reference-counted `SharedArrayRawBuffer*` and `mozilla::StringBuffer*`
+// pointers, static callbacks, and a null closure, matching SpiderMonkey's cross-thread
+// `SameProcess` structured cloning contract (e.g. Window <-> Worker).
+unsafe impl Send for SameProcessCloneBuffer {}
+
+/// 8-byte sentinel prefix identifying an in-process `SameProcessCloneBuffer` handle
+/// stored in `StructuredSerializedData::serialized`. Cannot collide with SpiderMonkey's
+/// `SCTAG_HEADER` (`0xFFF10000` in bytes 4..8).
+const SAME_PROCESS_BUFFER_MAGIC: [u8; 8] = *b"SRVSPCLN";
+static NEXT_SAME_PROCESS_CLONE_ID: AtomicU64 = AtomicU64::new(1);
+static SAME_PROCESS_CLONE_BUFFERS: LazyLock<Mutex<FxHashMap<u64, SameProcessCloneBuffer>>> =
+    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+
 unsafe extern "C" fn sab_cloned_callback(
-    _cx: *mut RawJSContext,
+    cx: *mut RawJSContext,
     _receiving: bool,
     _closure: *mut ::std::os::raw::c_void,
 ) -> bool {
-    false
+    if opts::get().multiprocess {
+        return false;
+    }
+    // SAFETY: it is safe to construct a JSContext from engine hook.
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+    let mut realm = CurrentRealm::assert(&mut cx);
+    let global = GlobalScope::from_current_realm(&mut realm);
+    global.cross_origin_isolated()
 }
 
 static STRUCTURED_CLONE_CALLBACKS: JSStructuredCloneCallbacks = JSStructuredCloneCallbacks {
@@ -646,6 +677,19 @@ pub(crate) fn write(
     transfer: Option<CustomAutoRooterGuard<Vec<*mut JSObject>>>,
 ) -> Fallible<StructuredSerializedData> {
     unsafe {
+        let allow_same_process_sab = !opts::get().multiprocess &&
+            transfer.is_some() && {
+                let mut realm = CurrentRealm::assert(cx);
+                let global = GlobalScope::from_current_realm(&mut realm);
+                global.cross_origin_isolated()
+            } &&
+            ContainsSharedArrayBuffer(cx);
+        let scope = if allow_same_process_sab {
+            StructuredCloneScope::SameProcess
+        } else {
+            StructuredCloneScope::DifferentProcess
+        };
+
         rooted!(&in(cx) let mut val = UndefinedValue());
         if let Some(transfer) = transfer {
             transfer.to_jsval(cx, val.handle_mut());
@@ -653,20 +697,17 @@ pub(crate) fn write(
         let mut sc_writer = StructuredDataWriter::default();
         let sc_writer_ptr = &mut sc_writer as *mut _;
 
-        let scbuf = JSAutoStructuredCloneBufferWrapper::new(
-            StructuredCloneScope::DifferentProcess,
-            &STRUCTURED_CLONE_CALLBACKS,
-        );
+        let scbuf = JSAutoStructuredCloneBufferWrapper::new(scope, &STRUCTURED_CLONE_CALLBACKS);
         let scdata = &mut ((*scbuf.as_raw_ptr()).data_);
         let policy = CloneDataPolicy {
-            allowIntraClusterClonableSharedObjects_: false,
-            allowSharedMemoryObjects_: false,
+            allowIntraClusterClonableSharedObjects_: allow_same_process_sab,
+            allowSharedMemoryObjects_: allow_same_process_sab,
         };
         let result = JS_WriteStructuredClone(
             cx,
             message,
             scdata,
-            StructuredCloneScope::DifferentProcess,
+            scope,
             &policy,
             &STRUCTURED_CLONE_CALLBACKS,
             sc_writer_ptr as *mut raw::c_void,
@@ -682,10 +723,23 @@ pub(crate) fn write(
             return Err(error);
         }
 
-        let nbytes = GetLengthOfJSStructuredCloneData(scdata);
-        let mut data = Vec::with_capacity(nbytes);
-        CopyJSStructuredCloneData(scdata, data.as_mut_ptr());
-        data.set_len(nbytes);
+        let data = if allow_same_process_sab {
+            let id = NEXT_SAME_PROCESS_CLONE_ID.fetch_add(1, Ordering::Relaxed);
+            SAME_PROCESS_CLONE_BUFFERS
+                .lock()
+                .expect("Same-process clone buffer registry poisoned")
+                .insert(id, SameProcessCloneBuffer(scbuf));
+            let mut serialized = Vec::with_capacity(16);
+            serialized.extend_from_slice(&SAME_PROCESS_BUFFER_MAGIC);
+            serialized.extend_from_slice(&id.to_le_bytes());
+            serialized
+        } else {
+            let nbytes = GetLengthOfJSStructuredCloneData(scdata);
+            let mut data = Vec::with_capacity(nbytes);
+            CopyJSStructuredCloneData(scdata, data.as_mut_ptr());
+            data.set_len(nbytes);
+            data
+        };
 
         let data = StructuredSerializedData {
             serialized: data,
@@ -745,31 +799,61 @@ pub(crate) fn read(
     };
     let sc_reader_ptr = &mut sc_reader as *mut _;
     unsafe {
-        let scbuf = JSAutoStructuredCloneBufferWrapper::new(
-            StructuredCloneScope::DifferentProcess,
-            &STRUCTURED_CLONE_CALLBACKS,
-        );
-        let scdata = &mut ((*scbuf.as_raw_ptr()).data_);
+        let is_same_process_handle = !opts::get().multiprocess &&
+            data.serialized.len() == 16 &&
+            data.serialized[..8] == SAME_PROCESS_BUFFER_MAGIC;
+        let result = if is_same_process_handle {
+            let id = u64::from_le_bytes(data.serialized[8..16].try_into().unwrap());
+            let Some(scbuf) = SAME_PROCESS_CLONE_BUFFERS
+                .lock()
+                .expect("Same-process clone buffer registry poisoned")
+                .remove(&id)
+            else {
+                return Err(Error::DataClone(None));
+            };
+            let scdata = &mut ((*scbuf.0.as_raw_ptr()).data_);
+            let allow_sab = global.cross_origin_isolated();
+            let policy = CloneDataPolicy {
+                allowIntraClusterClonableSharedObjects_: allow_sab,
+                allowSharedMemoryObjects_: allow_sab,
+            };
+            JS_ReadStructuredClone(
+                cx,
+                scdata,
+                JS_STRUCTURED_CLONE_VERSION,
+                StructuredCloneScope::SameProcess,
+                rval,
+                &policy,
+                &STRUCTURED_CLONE_CALLBACKS,
+                sc_reader_ptr as *mut raw::c_void,
+            )
+        } else {
+            let scbuf = JSAutoStructuredCloneBufferWrapper::new(
+                StructuredCloneScope::DifferentProcess,
+                &STRUCTURED_CLONE_CALLBACKS,
+            );
+            let scdata = &mut ((*scbuf.as_raw_ptr()).data_);
 
-        WriteBytesToJSStructuredCloneData(
-            data.serialized.as_mut_ptr() as *const u8,
-            data.serialized.len(),
-            scdata,
-        );
+            WriteBytesToJSStructuredCloneData(
+                data.serialized.as_mut_ptr() as *const u8,
+                data.serialized.len(),
+                scdata,
+            );
 
-        let result = JS_ReadStructuredClone(
-            cx,
-            scdata,
-            JS_STRUCTURED_CLONE_VERSION,
-            StructuredCloneScope::DifferentProcess,
-            rval,
-            &CloneDataPolicy {
-                allowIntraClusterClonableSharedObjects_: false,
-                allowSharedMemoryObjects_: false,
-            },
-            &STRUCTURED_CLONE_CALLBACKS,
-            sc_reader_ptr as *mut raw::c_void,
-        );
+            JS_ReadStructuredClone(
+                cx,
+                scdata,
+                JS_STRUCTURED_CLONE_VERSION,
+                StructuredCloneScope::DifferentProcess,
+                rval,
+                &CloneDataPolicy {
+                    allowIntraClusterClonableSharedObjects_: false,
+                    allowSharedMemoryObjects_: false,
+                },
+                &STRUCTURED_CLONE_CALLBACKS,
+                sc_reader_ptr as *mut raw::c_void,
+            )
+        };
         if !result {
             let error = if JS_IsExceptionPending(cx) {
                 Error::JSFailed

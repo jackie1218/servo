@@ -3,20 +3,29 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use atomic_refcell::AtomicRefCell;
 use base64::Engine as _;
+use bytes::Bytes;
 use cssparser::Parser;
 use dom_struct::dom_struct;
+use euclid::default::Transform3D;
+use flate2::read::GzDecoder;
 use html5ever::{LocalName, Namespace, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use layout_api::SVGElementData;
+use net_traits::request::{Destination, InternalRequest, RequestBuilder, RequestId, RequestMode};
+use net_traits::{FetchMetadata, NetworkError, ResourceFetchTiming};
+use resvg::usvg::roxmltree;
+use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
-use servo_url::ServoUrl;
+use servo_url::{ImmutableOrigin, ServoUrl};
 use style::Atom;
 use style::attr::{AttrValue, parse_double};
 use style::color::{AbsoluteColor, ColorSpace};
@@ -38,22 +47,36 @@ use style::values::specified::LengthPercentage;
 use style_traits::{ParsingMode, ToCss};
 use uuid::Uuid;
 
+use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
+use crate::dom::bindings::codegen::Bindings::SVGSVGElementBinding::SVGSVGElementMethods;
+use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::{Castable, CharacterDataTypeId, NodeTypeId};
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot, DomSlice, LayoutDom};
+use crate::dom::bindings::root::{DomRoot, LayoutDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::console::Console;
+use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::document::Document;
+use crate::dom::dommatrix::DOMMatrix;
+use crate::dom::dommatrixreadonly::dommatrix2dinit_to_matrix;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
+use crate::dom::globalscope::GlobalScope;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
+use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::processinginstruction::ProcessingInstruction;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+use crate::dom::svg::svgtransform::SVGTransform;
+use crate::event_loop::document_loader::LoadType;
+use crate::fetch::fetch::RequestWithGlobalScope;
+use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 const INLINE_COLOR: u32 = 1 << 0;
 const INLINE_FILL: u32 = 1 << 1;
@@ -428,22 +451,365 @@ fn svg_attr_flag(name: &str) -> u32 {
     }
 }
 
+const MAX_EXTERNAL_SVG_CACHE_ENTRIES: usize = 128;
+const MAX_EXTERNAL_SVG_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone)]
+struct CachedExternalFragment {
+    tag_name: String,
+    attrs_without_id: String,
+    inner_xml: String,
+    defs_xml: Option<String>,
+}
+
+struct CachedExternalSvgDoc {
+    xml: String,
+    extracted_fragments: RefCell<FxHashMap<String, Option<CachedExternalFragment>>>,
+}
+
+impl CachedExternalSvgDoc {
+    fn extract_fragment(&self, fragment: &str) -> Option<CachedExternalFragment> {
+        if let Some(cached) = self.extracted_fragments.borrow().get(fragment) {
+            return cached.clone();
+        }
+        let extracted = extract_external_svg_fragment(&self.xml, fragment);
+        self.extracted_fragments
+            .borrow_mut()
+            .insert(fragment.to_owned(), extracted.clone());
+        extracted
+    }
+}
+
+enum ExternalSvgCacheEntry {
+    Pending {
+        waiters: Vec<(Uuid, Trusted<SVGSVGElement>)>,
+    },
+    Loaded(Arc<CachedExternalSvgDoc>),
+    Failed,
+}
+
+thread_local! {
+    static EXTERNAL_SVG_USE_CACHE: RefCell<FxHashMap<(ImmutableOrigin, ServoUrl), ExternalSvgCacheEntry>> =
+        RefCell::new(FxHashMap::default());
+}
+
+fn write_roxml_attr(out: &mut String, attr: roxmltree::Attribute<'_, '_>, skip_id: bool) {
+    let name = attr.name();
+    let ns = attr.namespace();
+    if ns.is_none() && ((skip_id && name == "id") || name == "xmlns") {
+        return;
+    }
+    match ns {
+        Some("http://www.w3.org/2000/xmlns/") => return,
+        Some("http://www.w3.org/1999/xlink") => {
+            out.push_str(" xlink:");
+            out.push_str(name);
+        },
+        Some("http://www.w3.org/XML/1998/namespace") => {
+            out.push_str(" xml:");
+            out.push_str(name);
+        },
+        Some(_) => return,
+        None => {
+            out.push(' ');
+            out.push_str(name);
+        },
+    }
+    out.push_str("=\"");
+    write_xml_escaped_attr(out, attr.value());
+    out.push('"');
+}
+
+fn write_roxml_node(node: roxmltree::Node<'_, '_>, out: &mut String) {
+    if node.is_element() {
+        let tag = node.tag_name().name();
+        out.push('<');
+        out.push_str(tag);
+        for attr in node.attributes() {
+            write_roxml_attr(out, attr, false);
+        }
+        let mut children = node.children().peekable();
+        if children.peek().is_none() {
+            out.push_str("/>");
+            return;
+        }
+        out.push('>');
+        for child in children {
+            write_roxml_node(child, out);
+        }
+        out.push_str("</");
+        out.push_str(tag);
+        out.push('>');
+    } else if node.is_text() &&
+        let Some(text) = node.text()
+    {
+        write_xml_escaped_text(out, text);
+    }
+}
+
+fn extract_external_svg_fragment(xml: &str, fragment: &str) -> Option<CachedExternalFragment> {
+    let xml_opt = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = roxmltree::Document::parse_with_options(xml, xml_opt).ok()?;
+    let target = doc
+        .descendants()
+        .find(|n| n.is_element() && n.attribute("id") == Some(fragment))?;
+
+    let tag_name = target.tag_name().name().to_owned();
+    let mut attrs_without_id = String::new();
+    for attr in target.attributes() {
+        write_roxml_attr(&mut attrs_without_id, attr, true);
+    }
+
+    let mut inner_xml = String::new();
+    for child in target.children() {
+        write_roxml_node(child, &mut inner_xml);
+    }
+
+    // If the extracted fragment references internal IDs (e.g. `url(#grad)` or `#part`), also
+    // pull in `<defs>` children from the external SVG document.
+    let defs_xml = if inner_xml.contains('#') || attrs_without_id.contains('#') {
+        let mut defs_buf = String::new();
+        for node in doc.descendants() {
+            if node.is_element() && node.tag_name().name() == "defs" {
+                for child in node.children() {
+                    if child != target {
+                        write_roxml_node(child, &mut defs_buf);
+                    }
+                }
+            }
+        }
+        if defs_buf.is_empty() {
+            None
+        } else {
+            Some(defs_buf)
+        }
+    } else {
+        None
+    };
+
+    Some(CachedExternalFragment {
+        tag_name,
+        attrs_without_id,
+        inner_xml,
+        defs_xml,
+    })
+}
+
+struct ExternalSvgUseFetchContext {
+    cache_key: (ImmutableOrigin, ServoUrl),
+    doc: Trusted<Document>,
+    url: ServoUrl,
+    bytes: Vec<u8>,
+    ok: bool,
+}
+
+impl FetchResponseListener for ExternalSvgUseFetchContext {
+    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
+
+    fn process_response(
+        &mut self,
+        _: &mut JSContext,
+        _: &GlobalScope,
+        _: RequestId,
+        metadata: Result<FetchMetadata, NetworkError>,
+    ) {
+        match metadata {
+            Ok(fetch_metadata) => {
+                let meta = fetch_metadata.metadata();
+                let same_origin = meta.final_url.origin() == self.cache_key.0 ||
+                    meta.final_url.scheme() == "data";
+                if !meta.status.is_success() || !same_origin {
+                    self.ok = false;
+                }
+            },
+            Err(_) => {
+                self.ok = false;
+            },
+        }
+    }
+
+    fn process_response_chunk(
+        &mut self,
+        _: &mut JSContext,
+        _: &GlobalScope,
+        _: RequestId,
+        payload: Bytes,
+    ) {
+        if !self.ok {
+            return;
+        }
+        if self.bytes.len().saturating_add(payload.len()) > MAX_EXTERNAL_SVG_BYTES {
+            self.ok = false;
+            self.bytes.clear();
+            return;
+        }
+        self.bytes.extend_from_slice(&payload);
+    }
+
+    fn process_response_eof(
+        mut self,
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        _: RequestId,
+        response: Result<(), NetworkError>,
+        timing: ResourceFetchTiming,
+    ) {
+        let raw_bytes = std::mem::take(&mut self.bytes);
+        let parsed_doc = if self.ok && response.is_ok() && !raw_bytes.is_empty() {
+            let decoded_bytes = if raw_bytes.starts_with(&[0x1f, 0x8b]) {
+                let mut decoder = GzDecoder::new(raw_bytes.as_slice());
+                let mut out = Vec::new();
+                decoder.read_to_end(&mut out).ok().map(|_| out)
+            } else {
+                Some(raw_bytes)
+            };
+            decoded_bytes
+                .and_then(|raw| String::from_utf8(raw).ok())
+                .and_then(|text| {
+                    let xml = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
+                    let xml_opt = roxmltree::ParsingOptions {
+                        allow_dtd: true,
+                        ..Default::default()
+                    };
+                    roxmltree::Document::parse_with_options(&xml, xml_opt).ok()?;
+                    Some(Arc::new(CachedExternalSvgDoc {
+                        xml,
+                        extracted_fragments: RefCell::new(FxHashMap::default()),
+                    }))
+                })
+        } else {
+            None
+        };
+
+        let waiters = EXTERNAL_SVG_USE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let new_entry = match parsed_doc {
+                Some(doc) => ExternalSvgCacheEntry::Loaded(doc),
+                None => ExternalSvgCacheEntry::Failed,
+            };
+            match cache.insert(self.cache_key.clone(), new_entry) {
+                Some(ExternalSvgCacheEntry::Pending { waiters }) => waiters,
+                _ => Vec::new(),
+            }
+        });
+
+        let no_gc = cx.no_gc();
+        for (_, waiter) in waiters {
+            let svg = waiter.root();
+            if svg.upcast::<Node>().is_connected() {
+                svg.mark_subtree_dirty(no_gc);
+            }
+        }
+
+        network_listener::submit_timing(cx, global, &self, &response, &timing);
+        self.doc.root().finish_load(LoadType::Image(self.url), cx);
+    }
+
+    fn process_csp_violations(
+        &mut self,
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        _request_id: RequestId,
+        violations: Vec<Violation>,
+    ) {
+        global.report_csp_violations(cx, violations, None, None);
+    }
+
+    fn process_content_length(&mut self, _: RequestId, size: usize) {
+        if size <= MAX_EXTERNAL_SVG_BYTES {
+            self.bytes.reserve(size.saturating_sub(self.bytes.len()));
+        } else {
+            self.ok = false;
+        }
+    }
+}
+
+impl ResourceTimingListener for ExternalSvgUseFetchContext {
+    fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
+        (InitiatorType::LocalName(local_name!("use")), self.url.clone())
+    }
+}
+
+fn start_external_svg_use_fetch(
+    document: &Document,
+    origin: ImmutableOrigin,
+    doc_url: ServoUrl,
+) {
+    let global = document.global();
+    let url_with_claim = ensure_blob_referenced_by_url_is_kept_alive(&global, doc_url.clone());
+    let mut request = RequestBuilder::new(
+        Some(document.webview_id()),
+        url_with_claim,
+        global.get_referrer(),
+    )
+    .destination(Destination::Image)
+    .is_internal_request(InternalRequest::Yes)
+    .with_global_scope(&global);
+
+    if doc_url.scheme() != "data" {
+        request = request.mode(RequestMode::SameOrigin);
+    }
+
+    let context = ExternalSvgUseFetchContext {
+        cache_key: (origin, doc_url.clone()),
+        doc: Trusted::new(document),
+        url: doc_url.clone(),
+        bytes: Vec::new(),
+        ok: true,
+    };
+
+    document.fetch_blocking(LoadType::Image(doc_url), request, context);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UseHrefAttrKind {
+    Href,
+    XlinkHref,
+}
+
+struct ExternalInlineEntry {
+    key: (ServoUrl, String),
+    synthetic_id: String,
+    fragment: CachedExternalFragment,
+}
+
+struct SvgSerializeContext<'a> {
+    root_svg: &'a SVGSVGElement,
+    document: &'a Document,
+    saw_text: bool,
+    use_targets: Vec<DomRoot<Node>>,
+    external_inlines: Vec<ExternalInlineEntry>,
+    decls_buf: String,
+}
+
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
     svggraphicselement: SVGGraphicsElement,
     #[no_trace]
-    uuid: Uuid,
+    uuid: Cell<Uuid>,
     /// Monotonically incremented per distinct serialization to form compact synthetic
     /// `about:servo-inline-svg/<uuid>/<gen>` URLs for direct `ImageCache` insertion.
     serialization_generation: Cell<u64>,
     viewbox_ratio: Cell<Option<f32>>,
+    /// Set when the `<svg>` or any SVG descendant has mutated since the last serialization.
+    /// Kept separate from `cached_serialized_data_url` so layout keeps rendering the previous
+    /// rasterized frame while re-serialization and re-rasterization proceed.
+    dirty_for_serialization: Cell<bool>,
+    /// Tracks whether the subtree may contain `<text>`/`<tspan>`/`<textPath>` elements so
+    /// non-text SVGs skip font property formatting during single-pass serialization.
+    subtree_may_have_text: Cell<bool>,
+    /// Byte length of the most recent serialized XML payload to pre-size the output buffer in O(1).
+    last_serialized_len: Cell<usize>,
     // The serialized source URL for the subtree rooted at this SVG element (either a compact
     // `about:servo-inline-svg/...` URL pre-populated in `ImageCache` or a fallback `data:` URL).
     // This is cached to avoid recomputation on each layout and must be invalidated when the
     // subtree changes.
     #[no_trace]
     cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
-    /// Last serialized raw XML string so unchanged re-serializations skip image eviction
+    /// Last serialized raw XML string so unchanged re-serializations skip image updates
     /// and a second reflow.
     last_serialized_xml: DomRefCell<Option<String>>,
 }
@@ -456,9 +822,12 @@ impl SVGSVGElement {
     ) -> SVGSVGElement {
         SVGSVGElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
-            uuid: Uuid::new_v4(),
+            uuid: Cell::new(Uuid::new_v4()),
             serialization_generation: Cell::new(0),
             viewbox_ratio: Default::default(),
+            dirty_for_serialization: Cell::new(false),
+            subtree_may_have_text: Cell::new(true),
+            last_serialized_len: Cell::new(256),
             cached_serialized_data_url: Default::default(),
             last_serialized_xml: Default::default(),
         }
@@ -480,33 +849,29 @@ impl SVGSVGElement {
         )
     }
 
-    fn resolve_cross_svg_use_target<'a>(
+    /// Mark this `<svg>` dirty for re-serialization on the next rendering pass without evicting
+    /// its currently displayed rasterized image. O(1) when already marked dirty.
+    pub(crate) fn mark_subtree_dirty(&self, no_gc: &NoGC) {
+        if self.dirty_for_serialization.replace(true) {
+            return;
+        }
+        self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+    }
+
+    pub(crate) fn mark_subtree_may_have_text(&self) {
+        self.subtree_may_have_text.set(true);
+    }
+
+    fn resolve_cross_svg_use_target_by_id(
         &self,
-        no_gc: &'a NoGC,
+        no_gc: &NoGC,
         document: &Document,
-        use_element: &Element,
+        id: &str,
     ) -> Option<DomRoot<Node>> {
-        let id_atom = {
-            let attrs = use_element.attrs().borrow();
-            let mut href_id: Option<Atom> = None;
-            let mut xlink_href_id: Option<Atom> = None;
-            for attr in attrs.iter() {
-                if attr.local_name() == &local_name!("href") {
-                    if attr.namespace() == &ns!() {
-                        let attr_val = attr.value();
-                        let v: &str = &**attr_val;
-                        if !v.is_empty() {
-                            href_id = v.strip_prefix('#').map(Atom::from);
-                            break;
-                        }
-                    } else if attr.namespace() == &ns!(xlink) {
-                        let attr_val = attr.value();
-                        xlink_href_id = (**attr_val).strip_prefix('#').map(Atom::from);
-                    }
-                }
-            }
-            href_id.or(xlink_href_id)?
-        };
+        if id.is_empty() {
+            return None;
+        }
+        let id_atom = Atom::from(id);
         let referenced_element = document
             .id_map()
             .get(no_gc, document.upcast(), &id_atom)?;
@@ -531,114 +896,173 @@ impl SVGSVGElement {
         Some(DomRoot::from_ref(referenced_node))
     }
 
+    fn resolve_use_reference(
+        &self,
+        no_gc: &NoGC,
+        use_element: &Element,
+        ctx: &mut SvgSerializeContext<'_>,
+    ) -> Option<(UseHrefAttrKind, String)> {
+        let (attr_kind, raw_href) = {
+            let attrs = use_element.attrs().borrow();
+            let mut null_ns_href: Option<String> = None;
+            let mut xlink_href: Option<String> = None;
+            for attr in attrs.iter() {
+                if attr.local_name() == &local_name!("href") {
+                    if attr.namespace() == &ns!() {
+                        let attr_val = attr.value();
+                        let v: &str = &**attr_val;
+                        if !v.is_empty() {
+                            null_ns_href = Some(v.to_owned());
+                            break;
+                        }
+                    } else if attr.namespace() == &ns!(xlink) {
+                        let attr_val = attr.value();
+                        let v: &str = &**attr_val;
+                        if !v.is_empty() {
+                            xlink_href = Some(v.to_owned());
+                        }
+                    }
+                }
+            }
+            if let Some(v) = null_ns_href {
+                (UseHrefAttrKind::Href, v)
+            } else if let Some(v) = xlink_href {
+                (UseHrefAttrKind::XlinkHref, v)
+            } else {
+                return None;
+            }
+        };
+
+        // Case 1: Same-document fragment `#id`.
+        if let Some(fragment) = raw_href.strip_prefix('#') {
+            if let Some(target) = self.resolve_cross_svg_use_target_by_id(no_gc, ctx.document, fragment) {
+                let target_ref: &Node = &target;
+                if !ctx.use_targets.iter().any(|existing| &**existing == target_ref) {
+                    ctx.use_targets.push(target);
+                }
+            }
+            return None;
+        }
+
+        // Case 2: External (or explicit same-document URL) `url#fragment`.
+        let (url_part, fragment) = raw_href.split_once('#')?;
+        if url_part.is_empty() || fragment.is_empty() {
+            return None;
+        }
+
+        let resolved_url = ctx.document.base_url().join(url_part).ok()?;
+        let doc_url_current = ctx.document.url();
+        if resolved_url.is_equal_excluding_fragments(&doc_url_current) {
+            if let Some(target) =
+                self.resolve_cross_svg_use_target_by_id(no_gc, ctx.document, fragment)
+            {
+                let target_ref: &Node = &target;
+                if !ctx.use_targets.iter().any(|existing| &**existing == target_ref) {
+                    ctx.use_targets.push(target);
+                }
+            }
+            return Some((attr_kind, format!("#{fragment}")));
+        }
+
+        let mut doc_url = resolved_url;
+        doc_url.set_fragment(None);
+        let doc_origin = ctx.document.origin().immutable().clone();
+        if doc_url.origin() != doc_origin && doc_url.scheme() != "data" {
+            return None;
+        }
+
+        enum LookupOutcome {
+            Ready(Arc<CachedExternalSvgDoc>),
+            NeedFetch,
+            WaitingOrFailed,
+        }
+
+        let cache_key = (doc_origin.clone(), doc_url.clone());
+        let outcome = EXTERNAL_SVG_USE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(entry) = cache.get_mut(&cache_key) {
+                match entry {
+                    ExternalSvgCacheEntry::Loaded(doc) => LookupOutcome::Ready(doc.clone()),
+                    ExternalSvgCacheEntry::Pending { waiters } => {
+                        let svg_id = self.uuid.get();
+                        if !waiters.iter().any(|(id, _)| *id == svg_id) {
+                            waiters.push((svg_id, Trusted::new(self)));
+                        }
+                        LookupOutcome::WaitingOrFailed
+                    },
+                    ExternalSvgCacheEntry::Failed => LookupOutcome::WaitingOrFailed,
+                }
+            } else {
+                if cache.len() >= MAX_EXTERNAL_SVG_CACHE_ENTRIES {
+                    cache.retain(|_, v| matches!(v, ExternalSvgCacheEntry::Pending { .. }));
+                }
+                cache.insert(
+                    cache_key.clone(),
+                    ExternalSvgCacheEntry::Pending {
+                        waiters: vec![(self.uuid.get(), Trusted::new(self))],
+                    },
+                );
+                LookupOutcome::NeedFetch
+            }
+        });
+
+        match outcome {
+            LookupOutcome::NeedFetch => {
+                start_external_svg_use_fetch(ctx.document, doc_origin, doc_url);
+                None
+            },
+            LookupOutcome::WaitingOrFailed => None,
+            LookupOutcome::Ready(cached_doc) => {
+                if let Some(existing) = ctx
+                    .external_inlines
+                    .iter()
+                    .find(|entry| entry.key.0 == doc_url && entry.key.1 == fragment)
+                {
+                    return Some((attr_kind, format!("#{}", existing.synthetic_id)));
+                }
+                let frag = cached_doc.extract_fragment(fragment)?;
+                let synthetic_id = format!("__servo_ext_use_{}", ctx.external_inlines.len());
+                let href_out = format!("#{synthetic_id}");
+                ctx.external_inlines.push(ExternalInlineEntry {
+                    key: (doc_url, fragment.to_owned()),
+                    synthetic_id,
+                    fragment: frag,
+                });
+                Some((attr_kind, href_out))
+            },
+        }
+    }
+
     /// Serialize the live SVG subtree directly into XML in a single pass, register it directly
     /// with `ImageCache::insert_inline_svg` under a compact synthetic URL (falling back to a
     /// base64 `data:image/svg+xml` URL only if `insert_inline_svg` returns `false`), and cache
     /// the resulting URL.
     /// Returns `true` if the cached URL changed and layout needs to be dirtied.
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) -> bool {
+        self.dirty_for_serialization.set(false);
+
         let no_gc = cx.no_gc();
         let root_node = self.upcast::<Node>();
         let root_el = self.upcast::<Element>();
         let document = root_node.owner_doc_unrooted(no_gc);
 
-        // Single unrooted pre-scan over the live subtree: detect `<text>`/`<tspan>`/`<textPath>`,
-        // detect `xlink:*` attribute usage, count nodes to pre-size the XML buffer, and collect
-        // any cross-SVG `<use href="#id">` targets.
-        let mut has_text = false;
-        let mut uses_xlink = false;
-        let mut node_count = 0usize;
         let root_has_xlink_ns = root_el.attrs().borrow().iter().any(|attr| {
             attr.namespace() == &ns!(xmlns) && attr.local_name() == &local_name!("xlink")
         });
+        let add_xlink_ns = !root_has_xlink_ns;
+        let has_text = self.subtree_may_have_text.get();
 
-        rooted_vec!(let mut use_targets);
-        let mut use_target_has_text: Vec<bool> = Vec::new();
-
-        for node in root_node.traverse_preorder_unrooted(no_gc, ShadowIncluding::No) {
-            node_count += 1;
-            if let Some(el) = node.downcast::<Element>() {
-                let is_svg = el.namespace() == &ns!(svg);
-                if is_svg && !has_text {
-                    if matches!(el.local_name().as_ref(), "text" | "tspan" | "textPath") {
-                        has_text = true;
-                    }
-                }
-                if !uses_xlink && !root_has_xlink_ns {
-                    if el
-                        .attrs()
-                        .borrow()
-                        .iter()
-                        .any(|attr| attr.namespace() == &ns!(xlink))
-                    {
-                        uses_xlink = true;
-                    }
-                }
-                if el.local_name() == &local_name!("use") &&
-                    let Some(target) = self.resolve_cross_svg_use_target(no_gc, &document, &el)
-                {
-                    let target_ref: &Node = &target;
-                    if !use_targets
-                        .iter()
-                        .any(|existing: &Dom<Node>| &**existing == target_ref)
-                    {
-                        use_targets.push(Dom::from_ref(target_ref));
-                    }
-                }
-            }
-        }
-
-        // Scan any cross-SVG `<use>` targets (including nested `<use>` references) for text,
-        // `xlink:*` usage, and node count.
-        let mut idx = 0usize;
-        while idx < use_targets.len() {
-            let target_has_text;
-            {
-                let target: &Node = &use_targets[idx];
-                let mut local_has_text = false;
-                let mut nested: Vec<DomRoot<Node>> = Vec::new();
-                for node in target.traverse_preorder_unrooted(no_gc, ShadowIncluding::No) {
-                    node_count += 1;
-                    if let Some(el) = node.downcast::<Element>() {
-                        if el.namespace() == &ns!(svg) &&
-                            !local_has_text &&
-                            matches!(el.local_name().as_ref(), "text" | "tspan" | "textPath")
-                        {
-                            local_has_text = true;
-                        }
-                        if !uses_xlink && !root_has_xlink_ns {
-                            if el
-                                .attrs()
-                                .borrow()
-                                .iter()
-                                .any(|attr| attr.namespace() == &ns!(xlink))
-                            {
-                                uses_xlink = true;
-                            }
-                        }
-                        if el.local_name() == &local_name!("use") &&
-                            let Some(next_target) =
-                                self.resolve_cross_svg_use_target(no_gc, &document, &el)
-                        {
-                            nested.push(next_target);
-                        }
-                    }
-                }
-                for next_target in nested {
-                    let target_ref: &Node = &next_target;
-                    if !use_targets.iter().any(|existing| &**existing == target_ref) {
-                        use_targets.push(Dom::from_ref(target_ref));
-                    }
-                }
-                target_has_text = local_has_text;
-            }
-            use_target_has_text.push(target_has_text);
-            idx += 1;
-        }
-
-        let add_xlink_ns = uses_xlink && !root_has_xlink_ns;
-        let mut xml_source = String::with_capacity(node_count.saturating_mul(64).max(256));
-        let mut decls_buf = String::with_capacity(128);
+        let prev_len = self.last_serialized_len.get();
+        let mut xml_source =
+            String::with_capacity(prev_len.saturating_add(prev_len / 8).saturating_add(256));
+        let mut ctx = SvgSerializeContext {
+            root_svg: self,
+            document: &document,
+            saw_text: false,
+            use_targets: Vec::new(),
+            external_inlines: Vec::new(),
+            decls_buf: String::with_capacity(128),
+        };
 
         Self::write_svg_node_xml(
             no_gc,
@@ -648,11 +1072,12 @@ impl SVGSVGElement {
             has_text,
             &ns!(),
             add_xlink_ns,
-            use_targets.as_ref_slice(),
-            &use_target_has_text,
-            &mut decls_buf,
+            &mut ctx,
             &mut xml_source,
         );
+
+        self.subtree_may_have_text.set(ctx.saw_text);
+        self.last_serialized_len.set(xml_source.len());
 
         if self
             .cached_serialized_data_url
@@ -666,23 +1091,52 @@ impl SVGSVGElement {
 
         let generation = self.serialization_generation.get().wrapping_add(1);
         self.serialization_generation.set(generation);
-        let inline_url_str = format!("about:servo-inline-svg/{}/{generation}", self.uuid);
+        let svg_uuid = self.uuid.get();
+        let inline_url_str = format!("about:servo-inline-svg/{svg_uuid}/{generation}");
 
         let owner_window = self.owner_window();
         let origin = owner_window.origin().immutable().clone();
+        let prev_url = self
+            .cached_serialized_data_url
+            .borrow()
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .cloned();
 
-        // Evict previous cached/rasterized entries before inserting the new inline SVG so
-        // `evict_rasterized_image(&self.uuid)` does not immediately clear the new entry.
-        self.evict_cached_image_entries();
+        // Fast path for animated / repeatedly-mutated inline `<svg>` elements that already
+        // have an established persistent WebRender `ImageKey`: offload both `usvg` XML parsing
+        // and `resvg` rasterization to the ImageCache background pool and update the texture in
+        // place without blocking `ScriptThread`, churning URLs, or triggering extra reflows.
+        if prev_url
+            .as_ref()
+            .is_some_and(|url| url.scheme() == "about") &&
+            owner_window
+                .image_cache()
+                .update_inline_svg_in_place(svg_uuid, xml_source.as_bytes().to_vec())
+        {
+            *self.last_serialized_xml.borrow_mut() = Some(xml_source);
+            return false;
+        }
 
+        // Insert the new inline SVG payload WITHOUT evicting the persistent WebRender ImageKey
+        // for `svg_uuid` so animated SVGs keep displaying the previous rasterized frame while
+        // the new generation rasterizes in place.
         if let Ok(inline_url) = ServoUrl::parse(&inline_url_str) &&
             owner_window.image_cache().insert_inline_svg(
                 inline_url.clone(),
-                origin,
-                self.uuid,
+                origin.clone(),
+                svg_uuid,
                 xml_source.as_bytes().to_vec(),
             )
         {
+            if let Some(old_url) = prev_url &&
+                old_url != inline_url
+            {
+                owner_window.layout_mut().remove_cached_image(&old_url);
+                owner_window
+                    .image_cache()
+                    .evict_completed_image(&old_url, &origin, &None);
+            }
             *self.cached_serialized_data_url.borrow_mut() = Some(Ok(inline_url));
             *self.last_serialized_xml.borrow_mut() = Some(xml_source);
             return true;
@@ -690,6 +1144,7 @@ impl SVGSVGElement {
 
         // Fallback to `data:image/svg+xml;base64,...` if direct `ImageCache::insert_inline_svg`
         // declined the SVG (e.g., stub cache or unparseable markup).
+        self.evict_cached_image_entries();
         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(&xml_source);
         let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
         match ServoUrl::parse(&data_url) {
@@ -716,15 +1171,22 @@ impl SVGSVGElement {
         has_text: bool,
         current_default_ns: &Namespace,
         add_xlink_ns: bool,
-        use_targets: &[&Node],
-        use_target_has_text: &[bool],
-        decls: &mut String,
+        ctx: &mut SvgSerializeContext<'_>,
         out: &mut String,
     ) {
         match node.type_id() {
             NodeTypeId::Element(_) => {
                 let el = node.downcast::<Element>().unwrap();
                 let is_svg = el.namespace() == &ns!(svg);
+                if is_svg && matches!(el.local_name().as_ref(), "text" | "tspan" | "textPath") {
+                    ctx.saw_text = true;
+                }
+                let rewritten_use_href = if is_svg && el.local_name() == &local_name!("use") {
+                    ctx.root_svg.resolve_use_reference(no_gc, el, ctx)
+                } else {
+                    None
+                };
+
                 let current_style = if is_svg {
                     el.style_without_reflow()
                 } else {
@@ -761,7 +1223,7 @@ impl SVGSVGElement {
 
                 // Compute style declarations and optional synthetic root width/height in a single
                 // borrow of `el.attrs()`.
-                decls.clear();
+                ctx.decls_buf.clear();
                 let mut synthetic_width: Option<f32> = None;
                 let mut synthetic_height: Option<f32> = None;
                 {
@@ -788,7 +1250,7 @@ impl SVGSVGElement {
                             has_text,
                             attr_flags,
                             inline_flags,
-                            decls,
+                            &mut ctx.decls_buf,
                         );
                         synthetic_width = w;
                         synthetic_height = h;
@@ -806,9 +1268,18 @@ impl SVGSVGElement {
                             continue;
                         }
 
-                        out.push(' ');
                         let attr_ns = attr.namespace();
                         let local = attr.local_name();
+                        // If null-ns `href` was rewritten for an external `<use>`, drop any
+                        // superseded `xlink:href` so `usvg` resolves only the rewritten fragment.
+                        if matches!(rewritten_use_href, Some((UseHrefAttrKind::Href, _))) &&
+                            *attr_ns == ns!(xlink) &&
+                            *local == local_name!("href")
+                        {
+                            continue;
+                        }
+
+                        out.push(' ');
                         if *attr_ns == ns!(xmlns) {
                             if let Some(p) = prefix {
                                 out.push_str(p);
@@ -842,20 +1313,26 @@ impl SVGSVGElement {
                         out.push_str("=\"");
                         let attr_val = attr.value();
                         let raw_val: &str = &**attr_val;
-                        if is_svg && *attr_ns == ns!() && *local == local_name!("style") {
+                        if let Some((kind, ref new_href)) = rewritten_use_href &&
+                            *local == local_name!("href") &&
+                            ((kind == UseHrefAttrKind::Href && *attr_ns == ns!()) ||
+                                (kind == UseHrefAttrKind::XlinkHref && *attr_ns == ns!(xlink)))
+                        {
+                            write_xml_escaped_attr(out, new_href);
+                        } else if is_svg && *attr_ns == ns!() && *local == local_name!("style") {
                             wrote_style_attr = true;
                             let normalized = normalize_translate3d_2d(raw_val);
                             let trimmed: &str = normalized.as_ref();
-                            if decls.is_empty() {
+                            if ctx.decls_buf.is_empty() {
                                 write_xml_escaped_attr(out, trimmed);
                             } else if trimmed.is_empty() {
-                                write_xml_escaped_attr(out, decls);
+                                write_xml_escaped_attr(out, &ctx.decls_buf);
                             } else {
                                 write_xml_escaped_attr(out, trimmed);
                                 if !trimmed.trim_end().ends_with(';') {
                                     out.push(';');
                                 }
-                                write_xml_escaped_attr(out, decls);
+                                write_xml_escaped_attr(out, &ctx.decls_buf);
                             }
                         } else if is_svg && *attr_ns == ns!() && *local == local_name!("transform")
                         {
@@ -867,9 +1344,9 @@ impl SVGSVGElement {
                         out.push('"');
                     }
 
-                    if !wrote_style_attr && !decls.is_empty() {
+                    if !wrote_style_attr && !ctx.decls_buf.is_empty() {
                         out.push_str(" style=\"");
-                        write_xml_escaped_attr(out, decls);
+                        write_xml_escaped_attr(out, &ctx.decls_buf);
                         out.push('"');
                     }
                     if let Some(w) = synthetic_width {
@@ -880,8 +1357,7 @@ impl SVGSVGElement {
                     }
                 }
 
-                let has_children = node.get_first_child_unrooted(no_gc).is_some() ||
-                    (is_root_svg && !use_targets.is_empty());
+                let has_children = node.get_first_child_unrooted(no_gc).is_some();
                 if !has_children {
                     out.push_str("/>");
                     return;
@@ -898,30 +1374,58 @@ impl SVGSVGElement {
                         has_text,
                         next_default_ns,
                         false,
-                        &[],
-                        &[],
-                        decls,
+                        ctx,
                         out,
                     );
                 }
 
-                if is_root_svg && !use_targets.is_empty() {
-                    for (target_node, &target_has_text) in
-                        use_targets.iter().zip(use_target_has_text.iter())
-                    {
+                if is_root_svg {
+                    let mut target_idx = 0usize;
+                    while target_idx < ctx.use_targets.len() {
+                        let target_node = DomRoot::from_ref(&*ctx.use_targets[target_idx]);
                         Self::write_svg_node_xml(
                             no_gc,
-                            target_node,
+                            &target_node,
                             false,
                             None,
-                            target_has_text,
+                            true,
                             next_default_ns,
                             false,
-                            &[],
-                            &[],
-                            decls,
+                            ctx,
                             out,
                         );
+                        target_idx += 1;
+                    }
+
+                    if !ctx.external_inlines.is_empty() {
+                        out.push_str("<defs>");
+                        let mut emitted_defs_urls: Vec<&ServoUrl> = Vec::new();
+                        for entry in &ctx.external_inlines {
+                            if let Some(ref defs_xml) = entry.fragment.defs_xml &&
+                                !emitted_defs_urls.contains(&&entry.key.0)
+                            {
+                                emitted_defs_urls.push(&entry.key.0);
+                                out.push_str(defs_xml);
+                            }
+                        }
+                        for entry in &ctx.external_inlines {
+                            out.push('<');
+                            out.push_str(&entry.fragment.tag_name);
+                            out.push_str(" id=\"");
+                            write_xml_escaped_attr(out, &entry.synthetic_id);
+                            out.push('"');
+                            out.push_str(&entry.fragment.attrs_without_id);
+                            if entry.fragment.inner_xml.is_empty() {
+                                out.push_str("/>");
+                            } else {
+                                out.push('>');
+                                out.push_str(&entry.fragment.inner_xml);
+                                out.push_str("</");
+                                out.push_str(&entry.fragment.tag_name);
+                                out.push('>');
+                            }
+                        }
+                        out.push_str("</defs>");
                     }
                 }
 
@@ -1474,7 +1978,7 @@ impl SVGSVGElement {
         owner_window.clear_pending_images_for_node(self.upcast());
         owner_window
             .image_cache()
-            .evict_rasterized_image(&self.uuid);
+            .evict_rasterized_image(&self.uuid.get());
         if let Some(Ok(url)) = &*self.cached_serialized_data_url.borrow() {
             owner_window.layout_mut().remove_cached_image(url);
             owner_window.image_cache().evict_completed_image(
@@ -1486,10 +1990,12 @@ impl SVGSVGElement {
     }
 
     fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
+        self.dirty_for_serialization.set(false);
         if self.cached_serialized_data_url.borrow().is_some() {
             self.evict_cached_image_entries();
             *self.cached_serialized_data_url.borrow_mut() = None;
             *self.last_serialized_xml.borrow_mut() = None;
+            self.uuid.set(Uuid::new_v4());
         }
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
@@ -1529,19 +2035,67 @@ impl SVGSVGElement {
     }
 }
 
+impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGMatrix>
+    fn CreateSVGMatrix(&self) -> DomRoot<DOMMatrix> {
+        #[expect(unsafe_code)]
+        let mut cx = unsafe {
+            JSContext::get_from_thread()
+                .expect("SVGSVGElement::CreateSVGMatrix called without active JSContext")
+        };
+        DOMMatrix::new(&mut cx, &self.global(), true, Transform3D::identity())
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGTransform>
+    fn CreateSVGTransform(&self) -> DomRoot<SVGTransform> {
+        #[expect(unsafe_code)]
+        let mut cx = unsafe {
+            JSContext::get_from_thread()
+                .expect("SVGSVGElement::CreateSVGTransform called without active JSContext")
+        };
+        SVGTransform::new(&mut cx, &self.global())
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGTransformFromMatrix>
+    fn CreateSVGTransformFromMatrix(
+        &self,
+        matrix: &DOMMatrix2DInit,
+    ) -> Fallible<DomRoot<SVGTransform>> {
+        let m = dommatrix2dinit_to_matrix(matrix)?;
+        #[expect(unsafe_code)]
+        let mut cx = unsafe {
+            JSContext::get_from_thread().expect(
+                "SVGSVGElement::CreateSVGTransformFromMatrix called without active JSContext",
+            )
+        };
+        Ok(SVGTransform::new_from_transform_2d(
+            &mut cx,
+            &self.global(),
+            m,
+        ))
+    }
+}
+
 impl<'dom> LayoutDom<'dom, SVGSVGElement> {
     pub(crate) fn data(self) -> SVGElementData<'dom> {
-        let svg_id = self.unsafe_get().uuid;
+        let svg = self.unsafe_get();
+        let svg_id = svg.uuid.get();
         let element = self.upcast::<Element>();
         let width = element.get_attr_for_layout(&ns!(), &local_name!("width"));
         let height = element.get_attr_for_layout(&ns!(), &local_name!("height"));
-        let view_box_ratio = self.unsafe_get().viewbox_ratio.get();
+        let view_box_ratio = svg.viewbox_ratio.get();
+        let mut source = svg.cached_serialized_data_url.borrow().clone();
+        if svg.dirty_for_serialization.get() {
+            source = match source {
+                Some(Ok(mut url)) if url.scheme() == "about" => {
+                    url.set_fragment(Some("dirty"));
+                    Some(Ok(url))
+                },
+                _ => None,
+            };
+        }
         SVGElementData {
-            source: self
-                .unsafe_get()
-                .cached_serialized_data_url
-                .borrow()
-                .clone(),
+            source,
             width,
             height,
             view_box_ratio,
@@ -1565,7 +2119,11 @@ impl VirtualMethods for SVGSVGElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
 
-        if mutation.old_value(attr) == mutation.new_value(attr).map(|value| value.to_string()) {
+        let unchanged = matches!(
+            mutation,
+            AttributeMutation::Set(Some(old_value)) if &**old_value == &**attr.value()
+        );
+        if unchanged {
             return;
         }
 
@@ -1580,7 +2138,7 @@ impl VirtualMethods for SVGSVGElement {
             self.viewbox_ratio.set(ratio);
         }
 
-        self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        self.mark_subtree_dirty(cx.no_gc());
     }
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
@@ -1638,7 +2196,7 @@ impl VirtualMethods for SVGSVGElement {
             super_type.children_changed(cx, mutation);
         }
 
-        self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        self.mark_subtree_dirty(cx.no_gc());
     }
 
     fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext<'_>) {

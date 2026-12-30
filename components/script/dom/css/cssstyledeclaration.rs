@@ -13,17 +13,29 @@ use script_bindings::domstring::EncodedBytes;
 use script_bindings::reflector::Reflector;
 use servo_arc::Arc;
 use servo_url::ServoUrl;
+use style::OwnedSlice;
 use style::attr::AttrValue;
+use style::color::{AbsoluteColor, ColorFlags, ColorSpace};
 use style::font_face::FontFaceRule;
 use style::properties::{
     Importance, LonghandId, PropertyDeclaration, PropertyDeclarationBlock, PropertyDeclarationId,
-    PropertyId, ShorthandId, SourcePropertyDeclaration, parse_one_declaration_into,
+    PropertyId, ShorthandId, SourcePropertyDeclaration, longhands, parse_one_declaration_into,
     parse_style_attribute,
 };
 use style::selector_parser::PseudoElement;
 use style::shared_lock::Locked;
 use style::stylesheets::{CssRuleType, CssRuleTypes, Origin, StylesheetInDocument, UrlExtraData};
-use style::values::specified::Display;
+use style::values::computed::ToComputedValue;
+use style::values::generics::effects::GenericFilter;
+use style::values::generics::transform::{GenericMatrix, GenericTransform};
+use style::values::specified::angle::{Angle, AngleUnit, NoCalcAngle};
+use style::values::specified::color::{Color as SpecifiedColor, ColorPropertyValue};
+use style::values::specified::length::NoCalcLength;
+use style::values::specified::percentage::NoCalcPercentage;
+use style::values::specified::transform::{Transform, TransformOperation};
+use style::values::specified::{
+    Display, Length, LengthPercentage, NonNegativeLength, Number, Opacity,
+};
 use style_traits::{ParsingMode, ToCss};
 
 use super::cssrule::CSSRule;
@@ -95,37 +107,41 @@ impl CSSStyleOwner {
                 "CSSStyleDeclaration should always be read-only when CSSStyleOwner is Null"
             ),
             CSSStyleOwner::Element(ref element) => {
-                let document = element.owner_document();
-                let shared_lock = document.style_shared_author_lock();
-                let mut attribute_pdb =
-                    element.style_attribute().safe_borrow_mut(cx.no_gc()).take();
+                let preserve_existing = element.needs_preserved_style_attribute_after_change();
+                let (attribute_pdb, result, can_finish_in_place) = {
+                    let document = element.owner_document_unrooted(cx.no_gc());
+                    let shared_lock = document.style_shared_author_lock();
+                    let mut attribute_pdb =
+                        element.style_attribute().safe_borrow_mut(cx.no_gc()).take();
+                    let existed_uncloned = attribute_pdb.is_some() && !preserve_existing;
 
-                // When there are mutation observers, the old PDB and the new PDB need to
-                // co-exist so that both attribute values can be serialized and sent to
-                // the observer. In that case, first clone the block and mutate that instead
-                // of mutating the existing one.
-                if element.needs_preserved_style_attribute_after_change() {
-                    attribute_pdb = attribute_pdb.map(|attribute_pdb| {
-                        let new_pdb = attribute_pdb.read_with(&shared_lock.read()).clone();
-                        Arc::new(shared_lock.wrap(new_pdb))
-                    });
-                }
-
-                let (attribute_pdb, result) = if let Some(attribute_pdb) = attribute_pdb {
-                    let mut guard = shared_lock.write();
-                    let writable_pdb = attribute_pdb.write_with(&mut guard);
-                    let result = f(writable_pdb, &mut changed);
-                    (attribute_pdb, result)
-                } else {
-                    let mut new_pdb = PropertyDeclarationBlock::new();
-                    let result = f(&mut new_pdb, &mut changed);
-
-                    changed = !new_pdb.declarations().is_empty();
-                    if !changed {
-                        return result;
+                    // When there are mutation observers, the old PDB and the new PDB need to
+                    // co-exist so that both attribute values can be serialized and sent to
+                    // the observer. In that case, first clone the block and mutate that instead
+                    // of mutating the existing one.
+                    if preserve_existing {
+                        attribute_pdb = attribute_pdb.map(|attribute_pdb| {
+                            let new_pdb = attribute_pdb.read_with(&shared_lock.read()).clone();
+                            Arc::new(shared_lock.wrap(new_pdb))
+                        });
                     }
 
-                    (Arc::new(shared_lock.wrap(new_pdb)), result)
+                    if let Some(attribute_pdb) = attribute_pdb {
+                        let mut guard = shared_lock.write();
+                        let writable_pdb = attribute_pdb.write_with(&mut guard);
+                        let result = f(writable_pdb, &mut changed);
+                        (attribute_pdb, result, existed_uncloned)
+                    } else {
+                        let mut new_pdb = PropertyDeclarationBlock::new();
+                        let result = f(&mut new_pdb, &mut changed);
+
+                        changed = !new_pdb.declarations().is_empty();
+                        if !changed {
+                            return result;
+                        }
+
+                        (Arc::new(shared_lock.wrap(new_pdb)), result, false)
+                    }
                 };
 
                 // If nothing changed, replace the unchanged PDB in the attribute and just
@@ -137,10 +153,23 @@ impl CSSStyleOwner {
                     return result;
                 }
 
+                let attribute_pdb = if can_finish_in_place {
+                    match element.try_finish_in_place_style_mutation(cx, attribute_pdb) {
+                        Ok(()) => return result,
+                        Err(pdb) => pdb,
+                    }
+                } else {
+                    attribute_pdb
+                };
+
+                let shared_lock = element
+                    .owner_document_unrooted(cx.no_gc())
+                    .style_shared_author_lock()
+                    .clone();
                 element.set_attribute(
                     cx,
                     &local_name!("style"),
-                    AttrValue::from_declaration(attribute_pdb, shared_lock.clone()),
+                    AttrValue::from_declaration(attribute_pdb, shared_lock),
                 );
                 result
             },
@@ -428,18 +457,614 @@ fn parse_common_display_keyword(value: &str) -> Option<Display> {
     }
 }
 
+#[inline]
+fn is_css_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
+}
+
+#[inline]
+fn trim_css_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if is_css_ws(first) {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if is_css_ws(last) {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Strictly parse a CSS `<number-token>` prefix from ASCII bytes without invoking `cssparser`.
+#[inline]
+fn parse_css_f32_prefix(bytes: &[u8]) -> Option<(f32, &[u8])> {
+    let len = bytes.len();
+    if len == 0 {
+        return None;
+    }
+
+    let mut i = 0;
+    let neg = match bytes[0] {
+        b'-' => {
+            i = 1;
+            true
+        },
+        b'+' => {
+            i = 1;
+            false
+        },
+        _ => false,
+    };
+
+    let mut int_val: u64 = 0;
+    let mut int_digits: usize = 0;
+    while i < len && bytes[i].is_ascii_digit() {
+        if int_digits < 15 {
+            int_val = int_val * 10 + (bytes[i] - b'0') as u64;
+        }
+        int_digits += 1;
+        i += 1;
+    }
+
+    let mut frac_digits: usize = 0;
+    if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+        i += 1;
+        while i < len && bytes[i].is_ascii_digit() {
+            if int_digits + frac_digits < 15 {
+                int_val = int_val * 10 + (bytes[i] - b'0') as u64;
+            }
+            frac_digits += 1;
+            i += 1;
+        }
+    }
+
+    if int_digits == 0 && frac_digits == 0 {
+        return None;
+    }
+
+    let mut has_exp = false;
+    if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut exp_i = i + 1;
+        if exp_i < len && (bytes[exp_i] == b'+' || bytes[exp_i] == b'-') {
+            exp_i += 1;
+        }
+        if exp_i < len && bytes[exp_i].is_ascii_digit() {
+            has_exp = true;
+            i = exp_i + 1;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+    }
+
+    let value = if !has_exp && int_digits + frac_digits <= 7 {
+        const POW10: [f64; 8] = [1.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6, 1e7];
+        let v = (int_val as f64 / POW10[frac_digits]) as f32;
+        if neg { -v } else { v }
+    } else {
+        let s = std::str::from_utf8(&bytes[..i]).ok()?;
+        s.parse::<f32>().ok()?
+    };
+
+    if !value.is_finite() {
+        return None;
+    }
+    Some((value, &bytes[i..]))
+}
+
+#[inline]
+fn parse_fast_opacity(value: &str) -> Option<Opacity> {
+    let bytes = trim_css_ws(value.as_bytes());
+    let (val, rest) = parse_css_f32_prefix(bytes)?;
+    let num = if rest.is_empty() {
+        val
+    } else if rest == b"%" {
+        let scaled = val / 100.0;
+        if !scaled.is_finite() {
+            return None;
+        }
+        scaled
+    } else {
+        return None;
+    };
+    Some(Opacity::from_computed_value(&num))
+}
+
+#[inline]
+fn parse_fast_px_or_zero(bytes: &[u8]) -> Option<f32> {
+    let (val, rest) = parse_css_f32_prefix(trim_css_ws(bytes))?;
+    if rest.eq_ignore_ascii_case(b"px") || (rest.is_empty() && val == 0.0) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_fast_length_percentage(bytes: &[u8]) -> Option<LengthPercentage> {
+    let (val, rest) = parse_css_f32_prefix(trim_css_ws(bytes))?;
+    if rest.eq_ignore_ascii_case(b"px") || (rest.is_empty() && val == 0.0) {
+        Some(LengthPercentage::Length(NoCalcLength::from_px(val)))
+    } else if rest == b"%" {
+        let frac = val / 100.0;
+        if !frac.is_finite() {
+            return None;
+        }
+        Some(LengthPercentage::Percentage(NoCalcPercentage::new(frac)))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_fast_angle(bytes: &[u8]) -> Option<Angle> {
+    let (val, rest) = parse_css_f32_prefix(trim_css_ws(bytes))?;
+    if rest.is_empty() && val == 0.0 {
+        Some(Angle::from_degrees(0.0))
+    } else if rest.eq_ignore_ascii_case(b"deg") {
+        Some(Angle::new(NoCalcAngle::new(AngleUnit::Deg, val)))
+    } else if rest.eq_ignore_ascii_case(b"rad") {
+        Some(Angle::new(NoCalcAngle::new(AngleUnit::Rad, val)))
+    } else if rest.eq_ignore_ascii_case(b"grad") {
+        Some(Angle::new(NoCalcAngle::new(AngleUnit::Grad, val)))
+    } else if rest.eq_ignore_ascii_case(b"turn") {
+        Some(Angle::new(NoCalcAngle::new(AngleUnit::Turn, val)))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_fast_scale_factor(bytes: &[u8]) -> Option<Number> {
+    let (val, rest) = parse_css_f32_prefix(trim_css_ws(bytes))?;
+    if rest.is_empty() {
+        Some(Number::new(val))
+    } else if rest == b"%" {
+        let scaled = val / 100.0;
+        if !scaled.is_finite() {
+            return None;
+        }
+        Some(Number::new(scaled))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_fast_plain_number(bytes: &[u8]) -> Option<Number> {
+    let (val, rest) = parse_css_f32_prefix(trim_css_ws(bytes))?;
+    if rest.is_empty() {
+        Some(Number::new(val))
+    } else {
+        None
+    }
+}
+
+fn split_comma_args<'a, const N: usize>(
+    args: &'a [u8],
+    out: &mut [&'a [u8]; N],
+) -> Option<usize> {
+    let mut count = 0;
+    let mut start = 0;
+    for (idx, &b) in args.iter().enumerate() {
+        if b == b',' {
+            if count >= N {
+                return None;
+            }
+            out[count] = &args[start..idx];
+            count += 1;
+            start = idx + 1;
+        }
+    }
+    if count >= N {
+        return None;
+    }
+    out[count] = &args[start..];
+    Some(count + 1)
+}
+
+fn parse_fast_transform(value: &str) -> Option<Transform> {
+    let mut bytes = trim_css_ws(value.as_bytes());
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.eq_ignore_ascii_case(b"none") {
+        return Some(GenericTransform(OwnedSlice::default()));
+    }
+
+    let mut ops = Vec::with_capacity(2);
+    while !bytes.is_empty() {
+        let lparen = bytes.iter().position(|&b| b == b'(')?;
+        let func_name = &bytes[..lparen];
+        if func_name.is_empty() || !func_name.iter().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let after_lparen = &bytes[lparen + 1..];
+        let rparen = after_lparen.iter().position(|&b| b == b')')?;
+        let args = &after_lparen[..rparen];
+        // Bail out on nested functions such as `calc(...)` or `var(...)`.
+        if args.contains(&b'(') {
+            return None;
+        }
+
+        let op = if func_name.eq_ignore_ascii_case(b"translate") {
+            let mut parts = [&[][..]; 2];
+            match split_comma_args(args, &mut parts)? {
+                1 => TransformOperation::Translate(
+                    parse_fast_length_percentage(parts[0])?,
+                    LengthPercentage::Length(NoCalcLength::from_px(0.0)),
+                ),
+                2 => TransformOperation::Translate(
+                    parse_fast_length_percentage(parts[0])?,
+                    parse_fast_length_percentage(parts[1])?,
+                ),
+                _ => return None,
+            }
+        } else if func_name.eq_ignore_ascii_case(b"translatex") {
+            if args.contains(&b',') {
+                return None;
+            }
+            TransformOperation::TranslateX(parse_fast_length_percentage(args)?)
+        } else if func_name.eq_ignore_ascii_case(b"translatey") {
+            if args.contains(&b',') {
+                return None;
+            }
+            TransformOperation::TranslateY(parse_fast_length_percentage(args)?)
+        } else if func_name.eq_ignore_ascii_case(b"translatez") {
+            if args.contains(&b',') {
+                return None;
+            }
+            TransformOperation::TranslateZ(Length::from_px(parse_fast_px_or_zero(args)?))
+        } else if func_name.eq_ignore_ascii_case(b"translate3d") {
+            let mut parts = [&[][..]; 3];
+            if split_comma_args(args, &mut parts)? != 3 {
+                return None;
+            }
+            TransformOperation::Translate3D(
+                parse_fast_length_percentage(parts[0])?,
+                parse_fast_length_percentage(parts[1])?,
+                Length::from_px(parse_fast_px_or_zero(parts[2])?),
+            )
+        } else if func_name.eq_ignore_ascii_case(b"rotate") {
+            if args.contains(&b',') {
+                return None;
+            }
+            TransformOperation::Rotate(parse_fast_angle(args)?)
+        } else if func_name.eq_ignore_ascii_case(b"rotatez") {
+            if args.contains(&b',') {
+                return None;
+            }
+            TransformOperation::RotateZ(parse_fast_angle(args)?)
+        } else if func_name.eq_ignore_ascii_case(b"rotatex") {
+            if args.contains(&b',') {
+                return None;
+            }
+            TransformOperation::RotateX(parse_fast_angle(args)?)
+        } else if func_name.eq_ignore_ascii_case(b"rotatey") {
+            if args.contains(&b',') {
+                return None;
+            }
+            TransformOperation::RotateY(parse_fast_angle(args)?)
+        } else if func_name.eq_ignore_ascii_case(b"scale") {
+            let mut parts = [&[][..]; 2];
+            match split_comma_args(args, &mut parts)? {
+                1 => {
+                    let s = parse_fast_scale_factor(parts[0])?;
+                    TransformOperation::Scale(s.clone(), s)
+                },
+                2 => TransformOperation::Scale(
+                    parse_fast_scale_factor(parts[0])?,
+                    parse_fast_scale_factor(parts[1])?,
+                ),
+                _ => return None,
+            }
+        } else if func_name.eq_ignore_ascii_case(b"scalex") {
+            if args.contains(&b',') {
+                return None;
+            }
+            TransformOperation::ScaleX(parse_fast_scale_factor(args)?)
+        } else if func_name.eq_ignore_ascii_case(b"scaley") {
+            if args.contains(&b',') {
+                return None;
+            }
+            TransformOperation::ScaleY(parse_fast_scale_factor(args)?)
+        } else if func_name.eq_ignore_ascii_case(b"scalez") {
+            if args.contains(&b',') {
+                return None;
+            }
+            TransformOperation::ScaleZ(parse_fast_scale_factor(args)?)
+        } else if func_name.eq_ignore_ascii_case(b"scale3d") {
+            let mut parts = [&[][..]; 3];
+            if split_comma_args(args, &mut parts)? != 3 {
+                return None;
+            }
+            TransformOperation::Scale3D(
+                parse_fast_scale_factor(parts[0])?,
+                parse_fast_scale_factor(parts[1])?,
+                parse_fast_scale_factor(parts[2])?,
+            )
+        } else if func_name.eq_ignore_ascii_case(b"matrix") {
+            let mut parts = [&[][..]; 6];
+            if split_comma_args(args, &mut parts)? != 6 {
+                return None;
+            }
+            TransformOperation::Matrix(GenericMatrix {
+                a: parse_fast_plain_number(parts[0])?,
+                b: parse_fast_plain_number(parts[1])?,
+                c: parse_fast_plain_number(parts[2])?,
+                d: parse_fast_plain_number(parts[3])?,
+                e: parse_fast_plain_number(parts[4])?,
+                f: parse_fast_plain_number(parts[5])?,
+            })
+        } else {
+            return None;
+        };
+
+        ops.push(op);
+        bytes = trim_css_ws(&after_lparen[rparen + 1..]);
+    }
+
+    if ops.is_empty() {
+        return None;
+    }
+    Some(GenericTransform(OwnedSlice::from(ops)))
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn clamp_rgb_channel_u8(val: f32) -> u8 {
+    // Matches Stylo / cssparser's `clamp_floor_256_f32` rounding for legacy sRGB channels.
+    (val.clamp(0.0, 255.0) + 0.5).floor().min(255.0) as u8
+}
+
+#[inline]
+fn parse_fast_color_alpha(bytes: &[u8]) -> Option<f32> {
+    let (val, rest) = parse_css_f32_prefix(trim_css_ws(bytes))?;
+    let alpha = if rest.is_empty() {
+        val
+    } else if rest == b"%" {
+        val / 100.0
+    } else {
+        return None;
+    };
+    if !alpha.is_finite() {
+        return None;
+    }
+    Some(alpha.clamp(0.0, 1.0))
+}
+
+#[inline]
+fn parse_fast_rgb_channel(bytes: &[u8]) -> Option<(u8, bool)> {
+    let (val, rest) = parse_css_f32_prefix(trim_css_ws(bytes))?;
+    if rest.is_empty() {
+        Some((clamp_rgb_channel_u8(val), false))
+    } else if rest == b"%" {
+        Some((clamp_rgb_channel_u8(val * 2.55), true))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_fast_hsl_hue(bytes: &[u8]) -> Option<f32> {
+    let (val, rest) = parse_css_f32_prefix(trim_css_ws(bytes))?;
+    let deg = if rest.is_empty() || rest.eq_ignore_ascii_case(b"deg") {
+        val
+    } else if rest.eq_ignore_ascii_case(b"rad") {
+        val * (180.0 / std::f32::consts::PI)
+    } else if rest.eq_ignore_ascii_case(b"grad") {
+        val * 0.9
+    } else if rest.eq_ignore_ascii_case(b"turn") {
+        val * 360.0
+    } else {
+        return None;
+    };
+    if !deg.is_finite() {
+        return None;
+    }
+    let normalized = deg.rem_euclid(360.0);
+    Some(if normalized >= 360.0 || normalized == 0.0 {
+        0.0
+    } else {
+        normalized
+    })
+}
+
+#[inline]
+fn parse_fast_percent_0_100(bytes: &[u8]) -> Option<f32> {
+    let (val, rest) = parse_css_f32_prefix(trim_css_ws(bytes))?;
+    if rest == b"%" {
+        Some(val.clamp(0.0, 100.0))
+    } else {
+        None
+    }
+}
+
+fn parse_fast_color(value: &str) -> Option<SpecifiedColor> {
+    let bytes = trim_css_ws(value.as_bytes());
+    if bytes.is_empty() {
+        return None;
+    }
+
+    if bytes[0] == b'#' {
+        let hex = &bytes[1..];
+        let (r, g, b, a) = match hex.len() {
+            3 => {
+                let r = hex_nibble(hex[0])?;
+                let g = hex_nibble(hex[1])?;
+                let b = hex_nibble(hex[2])?;
+                (r * 17, g * 17, b * 17, 1.0)
+            },
+            4 => {
+                let r = hex_nibble(hex[0])?;
+                let g = hex_nibble(hex[1])?;
+                let b = hex_nibble(hex[2])?;
+                let a = hex_nibble(hex[3])?;
+                (r * 17, g * 17, b * 17, (a * 17) as f32 / 255.0)
+            },
+            6 => {
+                let r = (hex_nibble(hex[0])? << 4) | hex_nibble(hex[1])?;
+                let g = (hex_nibble(hex[2])? << 4) | hex_nibble(hex[3])?;
+                let b = (hex_nibble(hex[4])? << 4) | hex_nibble(hex[5])?;
+                (r, g, b, 1.0)
+            },
+            8 => {
+                let r = (hex_nibble(hex[0])? << 4) | hex_nibble(hex[1])?;
+                let g = (hex_nibble(hex[2])? << 4) | hex_nibble(hex[3])?;
+                let b = (hex_nibble(hex[4])? << 4) | hex_nibble(hex[5])?;
+                let a = (hex_nibble(hex[6])? << 4) | hex_nibble(hex[7])?;
+                (r, g, b, a as f32 / 255.0)
+            },
+            _ => return None,
+        };
+        return Some(SpecifiedColor::from_absolute_color(
+            AbsoluteColor::srgb_legacy(r, g, b, a),
+        ));
+    }
+
+    if bytes.eq_ignore_ascii_case(b"transparent") {
+        return Some(SpecifiedColor::from_absolute_color(
+            AbsoluteColor::srgb_legacy(0, 0, 0, 0.0),
+        ));
+    }
+    if bytes.eq_ignore_ascii_case(b"currentcolor") {
+        return Some(SpecifiedColor::CurrentColor);
+    }
+
+    if bytes[bytes.len() - 1] != b')' {
+        return None;
+    }
+    let lparen = bytes.iter().position(|&b| b == b'(')?;
+    let func_name = &bytes[..lparen];
+    let args = &bytes[lparen + 1..bytes.len() - 1];
+    if args.contains(&b'(') {
+        return None;
+    }
+
+    if func_name.eq_ignore_ascii_case(b"rgb") || func_name.eq_ignore_ascii_case(b"rgba") {
+        let mut parts = [&[][..]; 4];
+        let count = split_comma_args(args, &mut parts)?;
+        if count != 3 && count != 4 {
+            return None;
+        }
+        let (r, r_pct) = parse_fast_rgb_channel(parts[0])?;
+        let (g, g_pct) = parse_fast_rgb_channel(parts[1])?;
+        let (b, b_pct) = parse_fast_rgb_channel(parts[2])?;
+        // Legacy comma-separated `rgb()`/`rgba()` forbids mixing percentages and numbers.
+        if r_pct != g_pct || g_pct != b_pct {
+            return None;
+        }
+        let a = if count == 4 {
+            parse_fast_color_alpha(parts[3])?
+        } else {
+            1.0
+        };
+        return Some(SpecifiedColor::from_absolute_color(
+            AbsoluteColor::srgb_legacy(r, g, b, a),
+        ));
+    }
+
+    if func_name.eq_ignore_ascii_case(b"hsl") || func_name.eq_ignore_ascii_case(b"hsla") {
+        let mut parts = [&[][..]; 4];
+        let count = split_comma_args(args, &mut parts)?;
+        if count != 3 && count != 4 {
+            return None;
+        }
+        let h = parse_fast_hsl_hue(parts[0])?;
+        let s = parse_fast_percent_0_100(parts[1])?;
+        let l = parse_fast_percent_0_100(parts[2])?;
+        let a = if count == 4 {
+            parse_fast_color_alpha(parts[3])?
+        } else {
+            1.0
+        };
+        let mut color = AbsoluteColor::new(ColorSpace::Hsl, h, s, l, a);
+        color.flags.insert(ColorFlags::IS_LEGACY_SRGB);
+        return Some(SpecifiedColor::from_absolute_color(color));
+    }
+
+    None
+}
+
+fn parse_fast_filter(value: &str) -> Option<longhands::filter::SpecifiedValue> {
+    let bytes = trim_css_ws(value.as_bytes());
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.eq_ignore_ascii_case(b"none") {
+        return Some(longhands::filter::SpecifiedValue(Default::default()));
+    }
+    if bytes.len() > 5 &&
+        bytes[bytes.len() - 1] == b')' &&
+        bytes[..5].eq_ignore_ascii_case(b"blur(")
+    {
+        let args = &bytes[5..bytes.len() - 1];
+        if args.contains(&b'(') || args.contains(&b')') || args.contains(&b',') {
+            return None;
+        }
+        let px = parse_fast_px_or_zero(args)?;
+        if px < 0.0 {
+            return None;
+        }
+        return Some(longhands::filter::SpecifiedValue(OwnedSlice::from(vec![
+            GenericFilter::Blur(NonNegativeLength::from_px(px)),
+        ])));
+    }
+    None
+}
+
+#[inline]
+fn try_parse_fast_longhand(longhand: LonghandId, value: &str) -> Option<PropertyDeclaration> {
+    match longhand {
+        LonghandId::Display => {
+            parse_common_display_keyword(value).map(PropertyDeclaration::Display)
+        },
+        LonghandId::Opacity => parse_fast_opacity(value).map(PropertyDeclaration::Opacity),
+        LonghandId::Transform => parse_fast_transform(value).map(PropertyDeclaration::Transform),
+        LonghandId::BackgroundColor => {
+            parse_fast_color(value).map(PropertyDeclaration::BackgroundColor)
+        },
+        LonghandId::Color => {
+            parse_fast_color(value).map(|c| PropertyDeclaration::Color(ColorPropertyValue(c)))
+        },
+        LonghandId::Filter => parse_fast_filter(value).map(PropertyDeclaration::Filter),
+        _ => None,
+    }
+}
+
 impl CSSStyleDeclaration {
-    fn set_display_fast(&self, cx: &mut JSContext, display: Display, importance: Importance) {
+    fn set_declaration_fast(
+        &self,
+        cx: &mut JSContext,
+        longhand: LonghandId,
+        decl: PropertyDeclaration,
+        importance: Importance,
+    ) {
+        let decl_id = PropertyDeclarationId::Longhand(longhand);
         let unchanged = match self.owner {
             CSSStyleOwner::Element(ref element) => {
                 if let Some(ref pdb) = *element.style_attribute().borrow() {
                     let document = element.owner_document_unrooted(cx.no_gc());
                     let guard = document.style_shared_author_lock().read();
                     matches!(
-                        pdb.read_with(&guard)
-                            .get(PropertyDeclarationId::Longhand(LonghandId::Display)),
-                        Some((PropertyDeclaration::Display(existing), existing_importance))
-                            if *existing == display && existing_importance == importance
+                        pdb.read_with(&guard).get(decl_id),
+                        Some((existing, existing_importance))
+                            if *existing == decl && existing_importance == importance
                     )
                 } else {
                     false
@@ -451,10 +1076,9 @@ impl CSSStyleDeclaration {
                 {
                     let guard = rule.shared_lock().read();
                     matches!(
-                        pdb.read_with(&guard)
-                            .get(PropertyDeclarationId::Longhand(LonghandId::Display)),
-                        Some((PropertyDeclaration::Display(existing), existing_importance))
-                            if *existing == display && existing_importance == importance
+                        pdb.read_with(&guard).get(decl_id),
+                        Some((existing, existing_importance))
+                            if *existing == decl && existing_importance == importance
                     )
                 } else {
                     false
@@ -466,8 +1090,7 @@ impl CSSStyleDeclaration {
             return;
         }
 
-        let mut declarations =
-            SourcePropertyDeclaration::with_one(PropertyDeclaration::Display(display));
+        let mut declarations = SourcePropertyDeclaration::with_one(decl);
         self.owner.mutate_associated_block(cx, |pdb, changed| {
             let mut updates = Default::default();
             *changed = pdb.prepare_for_update(&declarations, importance, &mut updates);
@@ -542,11 +1165,12 @@ impl CSSStyleDeclaration {
             return Ok(());
         };
 
-        if id.longhand_id() == Some(LonghandId::Display) {
-            let fast_display =
-                with_domstring_str(&value, cx.no_gc(), parse_common_display_keyword);
-            if let Some(display) = fast_display {
-                self.set_display_fast(cx, display, importance);
+        if let Some(longhand) = id.longhand_id() {
+            let fast_decl = with_domstring_str(&value, cx.no_gc(), |s| {
+                try_parse_fast_longhand(longhand, s)
+            });
+            if let Some(decl) = fast_decl {
+                self.set_declaration_fast(cx, longhand, decl, importance);
                 return Ok(());
             }
         }
@@ -632,10 +1256,9 @@ impl CSSStyleDeclaration {
             }
         };
 
-        if id.longhand_id() == Some(LonghandId::Display) {
-            let fast_display = parse_common_display_keyword(value.as_str(cx.no_gc()));
-            if let Some(display) = fast_display {
-                self.set_display_fast(cx, display, importance);
+        if let Some(longhand) = id.longhand_id() {
+            if let Some(decl) = try_parse_fast_longhand(longhand, value.as_str(cx.no_gc())) {
+                self.set_declaration_fast(cx, longhand, decl, importance);
                 return Ok(());
             }
         }

@@ -106,13 +106,40 @@ impl<'a> BackgroundPainter<'a> {
             Clip::PaddingBox => {
                 fragment_builder.padding_edge_clip(builder, state, force_clip_creation)
             },
-            Clip::BorderBox => {
+            Clip::BorderBox | Clip::BorderArea | Clip::BorderAreaText => {
                 fragment_builder.border_edge_clip(builder, state, force_clip_creation)
             },
-            Clip::BorderArea | Clip::Text | Clip::BorderAreaText => {
-                unreachable!("Should be disabled behind a pref")
+            Clip::Text => {
+                if force_clip_creation {
+                    fragment_builder.border_edge_clip(builder, state, true)
+                } else {
+                    None
+                }
             },
         }
+    }
+
+    pub(super) fn layer_clips_to_text(&self, layer_index: usize) -> bool {
+        if self.painting_area_override.is_some() || self.positioning_area_override.is_some() {
+            return false;
+        }
+        matches!(
+            get_cyclic(&self.style.get_background().background_clip.0, layer_index),
+            Clip::Text | Clip::BorderAreaText
+        )
+    }
+
+    pub(super) fn has_text_clipped_layer(&self) -> bool {
+        if self.painting_area_override.is_some() || self.positioning_area_override.is_some() {
+            return false;
+        }
+        let background = self.style.get_background();
+        (0..background.background_image.0.len()).any(|layer_index| {
+            matches!(
+                get_cyclic(&background.background_clip.0, layer_index),
+                Clip::Text | Clip::BorderAreaText
+            )
+        })
     }
 
     /// Get the [`wr::CommonItemProperties`] for this background. This includes any clipping

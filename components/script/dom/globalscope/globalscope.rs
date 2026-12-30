@@ -10,8 +10,8 @@ use std::ffi::CStr;
 use std::mem;
 use std::ops::{Deref, Index};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -71,7 +71,7 @@ use servo_constellation_traits::{
     PortMessageTask, ScriptToConstellationChan, ScriptToConstellationMessage,
     ScriptToConstellationSender, ServiceWorkerState,
 };
-use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+use servo_url::{Host, ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use strum::VariantArray;
 use timers::{TimerEventRequest, TimerId};
@@ -342,6 +342,9 @@ pub(crate) struct GlobalScope {
     /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
     #[no_trace]
     inherited_upgrade_insecure_navigations_set: DomRefCell<HashSet<UpgradeInsecureNavigations>>,
+
+    /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-cross-origin-isolated-capability>
+    cross_origin_isolated: Cell<bool>,
 }
 
 impl GlobalScope {
@@ -479,6 +482,7 @@ impl GlobalScope {
             inherited_upgrade_insecure_navigations_set: DomRefCell::new(
                 inherited_upgrade_insecure_navigations_set,
             ),
+            cross_origin_isolated: Cell::new(false),
         }
     }
 
@@ -2053,7 +2057,7 @@ impl GlobalScope {
         animation_frame_provider_supported: Arc<AtomicBool>,
         join_handle: JoinHandle<()>,
         control_sender: Sender<DedicatedWorkerControlMsg>,
-        context: ThreadSafeJSContext,
+        context: Arc<OnceLock<ThreadSafeJSContext>>,
     ) {
         self.list_auto_close_worker
             .borrow_mut()
@@ -3061,6 +3065,40 @@ impl GlobalScope {
                 top_level_creation_url.is_potentially_trustworthy()
             },
         }
+    }
+
+    /// Returns `true` if `origin` is a potentially trustworthy tuple origin
+    /// (`https://`, `http://localhost`, `http://127.0.0.1`, `http://[::1]`, etc.)
+    /// eligible for cross-origin isolation.
+    pub(crate) fn is_trustworthy_origin_for_cross_origin_isolation(
+        origin: &ImmutableOrigin,
+    ) -> bool {
+        match origin {
+            ImmutableOrigin::Opaque(_) => false,
+            ImmutableOrigin::Tuple(_, Host::Ipv6(addr), _) if addr.is_loopback() => true,
+            ImmutableOrigin::Tuple(_, Host::Domain(domain), _) => {
+                let trimmed = domain.strip_suffix('.').unwrap_or(domain);
+                trimmed == "localhost" ||
+                    trimmed.ends_with(".localhost") ||
+                    origin.is_potentially_trustworthy()
+            },
+            _ => origin.is_potentially_trustworthy(),
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-cross-origin-isolated-capability>
+    pub(crate) fn cross_origin_isolated(&self) -> bool {
+        self.cross_origin_isolated.get()
+    }
+
+    pub(crate) fn set_cross_origin_isolated(&self, cross_origin_isolated: bool) {
+        self.cross_origin_isolated.set(cross_origin_isolated);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-crossoriginisolated>
+    #[allow(non_snake_case)]
+    pub(crate) fn CrossOriginIsolated(&self) -> bool {
+        self.cross_origin_isolated()
     }
 
     /// <https://www.w3.org/TR/CSP/#get-csp-of-object>

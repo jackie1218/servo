@@ -8,5 +8,9 @@
 mod backend;
 pub mod canvas_data;
 pub mod canvas_paint_thread;
+#[allow(unsafe_code)]
+mod gl_backend;
 mod peniko_conversions;
 mod vello_cpu_backend;
+
+pub use crate::gl_backend::Canvas2DSwapChains;

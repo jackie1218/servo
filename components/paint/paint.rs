@@ -33,15 +33,14 @@ use profile_traits::path;
 use profile_traits::time::{self as profile_time};
 use servo_base::generic_channel::{self, GenericSender, RoutedReceiver};
 use servo_base::id::{PainterId, PipelineId, WebViewId};
+use servo_canvas_traits::canvas::{Canvas2DBusyMap, CanvasId};
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::{WebGLContextId, WebGLThreads};
 use servo_config::pref;
 use servo_constellation_traits::EmbedderToConstellationMessage;
 use servo_geometry::DeviceIndependentPixel;
 use style_traits::CSSPixel;
-#[cfg(feature = "webgl")]
 use surfman::Device;
-#[cfg(feature = "webgl")]
 use surfman::chains::SwapChains;
 #[cfg(feature = "webgl")]
 use webgl::WebGLComm;
@@ -159,6 +158,12 @@ pub struct Paint {
     /// Keeps track of all webgl related elements.
     pub(crate) webgl_paint: WebGLPaint,
 
+    /// Swap chains shared between GPU-accelerated Canvas 2D contexts and `Canvas2DExternalImages`.
+    pub(crate) canvas2d_swap_chains: SwapChains<CanvasId, Device>,
+
+    /// Lock/retire synchronization map for GPU-accelerated Canvas 2D external images.
+    pub(crate) canvas2d_busy_map: Canvas2DBusyMap,
+
     /// The channel on which messages can be sent to the time profiler.
     time_profiler_chan: profile_time::ProfilerChan,
 
@@ -250,6 +255,8 @@ impl Paint {
             webrender_external_image_id_manager,
             #[cfg(feature = "webgl")]
             webgl_paint,
+            canvas2d_swap_chains: SwapChains::new(),
+            canvas2d_busy_map: Default::default(),
             time_profiler_chan: state.time_profiler_chan,
             _mem_profiler_registration: registration,
             painter_surfman_details_map,
@@ -368,6 +375,18 @@ impl Paint {
 
     pub fn webrender_external_image_id_manager(&self) -> WebRenderExternalImageIdManager {
         self.webrender_external_image_id_manager.clone()
+    }
+
+    pub fn painter_surfman_details_map(&self) -> PainterSurfmanDetailsMap {
+        self.painter_surfman_details_map.clone()
+    }
+
+    pub fn canvas2d_swap_chains(&self) -> SwapChains<CanvasId, Device> {
+        self.canvas2d_swap_chains.clone()
+    }
+
+    pub fn canvas2d_busy_map(&self) -> Canvas2DBusyMap {
+        self.canvas2d_busy_map.clone()
     }
 
     pub fn webxr_running(&self) -> bool {
@@ -511,6 +530,11 @@ impl Paint {
                         display_list_info_receiver,
                         display_list_data_receiver,
                     );
+                }
+            },
+            PaintMessage::UpdateDynamicProperties(webview_id, pipeline_id, properties) => {
+                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                    painter.update_dynamic_properties(webview_id, pipeline_id, properties);
                 }
             },
             PaintMessage::GenerateFrame(painter_ids) => {

@@ -8,16 +8,424 @@ use std::sync::atomic::Ordering;
 use layout_api::{
     DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
 };
+use rustc_hash::FxHashMap;
 use script::layout_dom::ServoLayoutNode;
+use servo_arc::Arc as ServoArc;
 use style::context::{SharedStyleContext, StyleContext};
-use style::dom::{NodeInfo, TElement, TNode};
+use style::dom::{NodeInfo, OpaqueNode, TElement, TNode};
+use style::properties::ComputedValues;
 use style::selector_parser::RestyleDamage;
 use style::traversal::{DomTraversal, recalc_style_at};
+use webrender_api as wr;
+use webrender_api::units::LayoutTransform;
 
 use crate::BoxTree;
 use crate::context::LayoutContext;
+use crate::display_list::{self, DynamicNodeBindings};
 use crate::dom::{DOMLayoutData, NodeExt};
+use crate::fragment_tree::FragmentFlags;
 use crate::layout_root::LayoutRoot;
+use crate::style_ext::ComputedValuesExt;
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingDynamicUpdate {
+    pub node: OpaqueNode,
+    pub transform: Option<LayoutTransform>,
+    pub opacity: Option<f32>,
+    pub background_color: Option<wr::ColorF>,
+}
+
+/// Tracks whether a style-only reflow can bypass `StackingContextTree::new` (Level 2:
+/// in-place transform updates, e.g. `Design`/`Focus`) and/or `DisplayListBuilder::build`
+/// (Level 1: pure WebRender `DynamicProperties` updates for `transform`, `opacity`, and
+/// solid `background-color`, e.g. `Leaves`/`Multiply`).
+pub(crate) struct DynamicPropertyTracker<'a> {
+    pub bindings: Option<&'a FxHashMap<OpaqueNode, DynamicNodeBindings>>,
+    pub can_use_dynamic_properties_only: bool,
+    pub can_skip_stacking_context_rebuild: bool,
+    needs_fcp: bool,
+    pub updates: Vec<PendingDynamicUpdate>,
+    pub newly_animated_opacity_nodes: Vec<OpaqueNode>,
+    pub newly_animated_background_color_nodes: Vec<OpaqueNode>,
+}
+
+impl<'a> DynamicPropertyTracker<'a> {
+    pub(crate) fn new(
+        bindings: Option<&'a FxHashMap<OpaqueNode, DynamicNodeBindings>>,
+        allow_dynamic_only: bool,
+        needs_fcp: bool,
+    ) -> Self {
+        let has_bindings = bindings.is_some();
+        Self {
+            bindings,
+            can_use_dynamic_properties_only: has_bindings && allow_dynamic_only,
+            can_skip_stacking_context_rebuild: has_bindings,
+            needs_fcp,
+            updates: Vec::new(),
+            newly_animated_opacity_nodes: Vec::new(),
+            newly_animated_background_color_nodes: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_all(&mut self) {
+        self.can_use_dynamic_properties_only = false;
+        self.can_skip_stacking_context_rebuild = false;
+    }
+
+    #[expect(unsafe_code)]
+    fn classify_repaired_element(
+        &mut self,
+        node: ServoLayoutNode<'_>,
+        style_context: &SharedStyleContext<'_>,
+        on_element: LayoutDamage,
+        old_style: Option<ServoArc<ComputedValues>>,
+        has_pseudo_boxes: bool,
+    ) {
+        let node_opaque = node.opaque();
+        let new_style = node.style(style_context);
+
+        let Some(old_style) = old_style else {
+            self.can_use_dynamic_properties_only = false;
+            if on_element.intersects(
+                LayoutDamage::Relayout |
+                    LayoutDamage::RecalculateOverflow |
+                    LayoutDamage::RebuildStackingContextTree,
+            ) {
+                self.can_skip_stacking_context_rebuild = false;
+            }
+            return;
+        };
+
+        let old_effects = old_style.get_effects();
+        let new_effects = new_style.get_effects();
+        let opacity_changed =
+            !std::ptr::eq(old_effects, new_effects) && old_effects.opacity != new_effects.opacity;
+        if opacity_changed {
+            self.newly_animated_opacity_nodes.push(node_opaque);
+        }
+
+        let old_bg = old_style.get_background();
+        let new_bg = new_style.get_background();
+        let bg_color_changed =
+            !std::ptr::eq(old_bg, new_bg) && old_bg.background_color != new_bg.background_color;
+        if bg_color_changed {
+            self.newly_animated_background_color_nodes.push(node_opaque);
+        }
+
+        if !self.can_skip_stacking_context_rebuild && !self.can_use_dynamic_properties_only {
+            return;
+        }
+
+        let Some(bindings) = self.bindings else {
+            self.invalidate_all();
+            return;
+        };
+
+        let is_root_or_svg = node.as_element().is_some_and(|element| {
+            element.is_root() || unsafe { element.dangerous_style_element().is_svg_element() }
+        });
+        if has_pseudo_boxes ||
+            is_root_or_svg ||
+            on_element.intersects(
+                LayoutDamage::Relayout |
+                    LayoutDamage::DescendantHasBoxDamage |
+                    LayoutDamage::DescendantCollectedAsLayoutRoot,
+            )
+        {
+            self.invalidate_all();
+            return;
+        }
+
+        let old_box = old_style.get_box();
+        let new_box = new_style.get_box();
+        let transform_changed = !std::ptr::eq(old_box, new_box) &&
+            (old_box.transform != new_box.transform ||
+                old_box.translate != new_box.translate ||
+                old_box.rotate != new_box.rotate ||
+                old_box.scale != new_box.scale ||
+                old_box.transform_origin != new_box.transform_origin);
+
+        // Extract the single BoxFragment (and compute the new transform matrix if needed).
+        let fragment_info = node.with_fragments(|fragments| {
+            if fragments.len() != 1 {
+                return None;
+            }
+            let box_fragment = fragments[0].retrieve_box_fragment()?;
+            let flags = box_fragment.base.flags;
+            let new_transform = if transform_changed {
+                box_fragment.calculate_transform_matrix(&box_fragment.border_rect())
+            } else {
+                None
+            };
+            Some((flags, new_transform))
+        });
+
+        let Some((flags, computed_new_transform)) = fragment_info else {
+            self.can_use_dynamic_properties_only = false;
+            if on_element.intersects(
+                LayoutDamage::RecalculateOverflow | LayoutDamage::RebuildStackingContextTree,
+            ) {
+                self.can_skip_stacking_context_rebuild = false;
+            }
+            return;
+        };
+
+        if has_non_transform_overflow_or_sc_change(&old_style, &new_style, flags) {
+            self.invalidate_all();
+            return;
+        }
+
+        let binding = bindings.get(&node_opaque);
+        let pending_transform = if transform_changed {
+            if !old_style.has_effective_transform(flags) ||
+                !new_style.has_effective_transform(flags)
+            {
+                self.invalidate_all();
+                return;
+            }
+            let Some(entry) = binding else {
+                self.invalidate_all();
+                return;
+            };
+            if entry.ambiguous_transform {
+                self.invalidate_all();
+                return;
+            }
+            let Some(tf_binding) = entry.transform else {
+                self.invalidate_all();
+                return;
+            };
+            if tf_binding.has_scrollable_overflow_ancestor {
+                self.invalidate_all();
+                return;
+            }
+            let Some(new_transform) = computed_new_transform else {
+                self.invalidate_all();
+                return;
+            };
+            if !new_transform.is_invertible() {
+                self.invalidate_all();
+                return;
+            }
+            Some(new_transform)
+        } else {
+            None
+        };
+
+        let mut pending_opacity = None;
+        let mut pending_bg_color = None;
+
+        if self.can_use_dynamic_properties_only {
+            if has_non_dynamic_repaint_change(&old_style, &new_style) {
+                self.can_use_dynamic_properties_only = false;
+            } else {
+                if opacity_changed {
+                    if self.needs_fcp && old_effects.opacity <= 0.0 && new_effects.opacity > 0.0 {
+                        // A subtree transitioning from `opacity: 0` to `> 0` before FCP could
+                        // reveal the first contentful text/image.
+                        self.can_use_dynamic_properties_only = false;
+                    } else if let Some(entry) = binding &&
+                        !entry.ambiguous_opacity &&
+                        entry.opacity_key.is_some()
+                    {
+                        pending_opacity = Some(new_effects.opacity);
+                    } else {
+                        self.can_use_dynamic_properties_only = false;
+                    }
+                }
+                if bg_color_changed {
+                    if let Some(entry) = binding &&
+                        !entry.ambiguous_background_color &&
+                        entry.background_color_key.is_some()
+                    {
+                        let resolved = new_style.resolve_color(&new_bg.background_color);
+                        pending_bg_color = Some(display_list::rgba(resolved));
+                    } else {
+                        self.can_use_dynamic_properties_only = false;
+                    }
+                }
+            }
+        }
+
+        if pending_transform.is_some() || pending_opacity.is_some() || pending_bg_color.is_some() {
+            self.updates.push(PendingDynamicUpdate {
+                node: node_opaque,
+                transform: pending_transform,
+                opacity: pending_opacity,
+                background_color: pending_bg_color,
+            });
+        }
+    }
+}
+
+/// Returns `true` if any property affecting scrollable overflow or stacking context tree
+/// structure changed between `old` and `new`, OTHER than in-place transform matrix changes
+/// or opacity changes that preserve `establishes_stacking_context`.
+fn has_non_transform_overflow_or_sc_change(
+    old: &ComputedValues,
+    new: &ComputedValues,
+    flags: FragmentFlags,
+) -> bool {
+    let old_box = old.get_box();
+    let new_box = new.get_box();
+    if !std::ptr::eq(old_box, new_box) &&
+        (old_box.perspective != new_box.perspective ||
+            old_box.perspective_origin != new_box.perspective_origin ||
+            old_box.transform_style != new_box.transform_style ||
+            old_box.isolation != new_box.isolation)
+    {
+        return true;
+    }
+
+    let old_text = old.get_text();
+    let new_text = new.get_text();
+    if !std::ptr::eq(old_text, new_text) &&
+        (old_text.text_decoration_line != new_text.text_decoration_line ||
+            old_text.text_decoration_color != new_text.text_decoration_color ||
+            old_text.text_decoration_style != new_text.text_decoration_style ||
+            old_text.text_decoration_inset != new_text.text_decoration_inset ||
+            old_text.text_decoration_thickness != new_text.text_decoration_thickness)
+    {
+        return true;
+    }
+
+    let old_inherited_text = old.get_inherited_text();
+    let new_inherited_text = new.get_inherited_text();
+    if !std::ptr::eq(old_inherited_text, new_inherited_text) &&
+        (old_inherited_text.text_underline_offset != new_inherited_text.text_underline_offset ||
+            old_inherited_text.text_underline_position !=
+                new_inherited_text.text_underline_position ||
+            (old_inherited_text.color != new_inherited_text.color &&
+                (!old_text.text_decoration_line.is_empty() ||
+                    !new_text.text_decoration_line.is_empty())))
+    {
+        return true;
+    }
+
+    let old_position = old.get_position();
+    let new_position = new.get_position();
+    if !std::ptr::eq(old_position, new_position) && old_position.z_index != new_position.z_index {
+        return true;
+    }
+
+    let old_svg = old.get_svg();
+    let new_svg = new.get_svg();
+    if !std::ptr::eq(old_svg, new_svg) && old_svg.clip_path != new_svg.clip_path {
+        return true;
+    }
+
+    let old_effects = old.get_effects();
+    let new_effects = new.get_effects();
+    if !std::ptr::eq(old_effects, new_effects) &&
+        old_effects.mix_blend_mode != new_effects.mix_blend_mode
+    {
+        return true;
+    }
+
+    old.establishes_stacking_context(flags) != new.establishes_stacking_context(flags)
+}
+
+/// Returns `true` if any repaint-level CSS property changed between `old` and `new` OTHER than
+/// `transform`/`translate`/`rotate`/`scale`/`transform-origin`, `opacity`, and `background-color`.
+fn has_non_dynamic_repaint_change(old: &ComputedValues, new: &ComputedValues) -> bool {
+    if has_paint_worklet(old) || has_paint_worklet(new) {
+        return true;
+    }
+
+    let old_bg = old.get_background();
+    let new_bg = new.get_background();
+    if !std::ptr::eq(old_bg, new_bg) &&
+        (old_bg.background_image != new_bg.background_image ||
+            old_bg.background_position_x != new_bg.background_position_x ||
+            old_bg.background_position_y != new_bg.background_position_y ||
+            old_bg.background_repeat != new_bg.background_repeat ||
+            old_bg.background_size != new_bg.background_size ||
+            old_bg.background_attachment != new_bg.background_attachment ||
+            old_bg.background_clip != new_bg.background_clip ||
+            old_bg.background_origin != new_bg.background_origin ||
+            old_bg.background_blend_mode != new_bg.background_blend_mode)
+    {
+        return true;
+    }
+
+    let old_border = old.get_border();
+    let new_border = new.get_border();
+    if !std::ptr::eq(old_border, new_border) &&
+        (old_border.border_image_outset != new_border.border_image_outset ||
+            old_border.border_image_repeat != new_border.border_image_repeat ||
+            old_border.border_image_slice != new_border.border_image_slice ||
+            old_border.border_image_source != new_border.border_image_source ||
+            old_border.border_image_width != new_border.border_image_width)
+    {
+        return true;
+    }
+
+    let old_box = old.get_box();
+    let new_box = new.get_box();
+    if !std::ptr::eq(old_box, new_box) &&
+        (old_box.isolation != new_box.isolation ||
+            old_box.backface_visibility != new_box.backface_visibility)
+    {
+        return true;
+    }
+
+    let old_column = old.get_column();
+    let new_column = new.get_column();
+    if !std::ptr::eq(old_column, new_column) &&
+        (old_column.column_rule_color != new_column.column_rule_color ||
+            old_column.column_rule_style != new_column.column_rule_style ||
+            old_column.column_rule_width != new_column.column_rule_width)
+    {
+        return true;
+    }
+
+    let old_effects = old.get_effects();
+    let new_effects = new.get_effects();
+    if !std::ptr::eq(old_effects, new_effects) &&
+        (old_effects.filter != new_effects.filter ||
+            old_effects.mix_blend_mode != new_effects.mix_blend_mode)
+    {
+        return true;
+    }
+
+    let old_inherited_text = old.get_inherited_text();
+    let new_inherited_text = new.get_inherited_text();
+    if !std::ptr::eq(old_inherited_text, new_inherited_text) &&
+        (old_inherited_text.color != new_inherited_text.color ||
+            old_inherited_text.text_shadow != new_inherited_text.text_shadow ||
+            old_inherited_text._webkit_text_fill_color !=
+                new_inherited_text._webkit_text_fill_color)
+    {
+        return true;
+    }
+
+    let old_inherited_ui = old.get_inherited_ui();
+    let new_inherited_ui = new.get_inherited_ui();
+    if !std::ptr::eq(old_inherited_ui, new_inherited_ui) &&
+        (old_inherited_ui.caret_color != new_inherited_ui.caret_color ||
+            old_inherited_ui.color_scheme != new_inherited_ui.color_scheme ||
+            old_inherited_ui.cursor != new_inherited_ui.cursor ||
+            old_inherited_ui.pointer_events != new_inherited_ui.pointer_events ||
+            old_inherited_ui._moz_inert != new_inherited_ui._moz_inert ||
+            old_inherited_ui.interactivity != new_inherited_ui.interactivity)
+    {
+        return true;
+    }
+
+    let old_outline = old.get_outline();
+    let new_outline = new.get_outline();
+    if !std::ptr::eq(old_outline, new_outline) &&
+        (old_outline.outline_color != new_outline.outline_color ||
+            old_outline.outline_offset != new_outline.outline_offset ||
+            old_outline.outline_style != new_outline.outline_style ||
+            old_outline.outline_width != new_outline.outline_width)
+    {
+        return true;
+    }
+
+    false
+}
 
 pub struct RecalcStyle<'a> {
     context: &'a LayoutContext<'a>,
@@ -214,6 +622,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
     root_node: ServoLayoutNode<'dom>,
     damage_from_environment: LayoutDamage,
     layout_roots: &mut Vec<LayoutRoot<'dom>>,
+    dynamic_tracker: &mut DynamicPropertyTracker<'_>,
 ) -> LayoutDamage {
     let dirty_root_is_purely_out_of_flow_abspos = dirty_root
         .has_no_box_or_is_out_of_flow_abspos_box() &&
@@ -226,11 +635,13 @@ pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
         dirty_root,
         damage_from_environment,
         layout_roots,
+        dynamic_tracker,
     );
 
     // If there was no box tree at all at this point, a full box tree / fragment
     // tree layout is necessary and there is no point processing any other damage.
     if box_tree.is_none() {
+        dynamic_tracker.invalidate_all();
         *box_tree = Some(Arc::new(BoxTree::construct(layout_context, root_node)));
         return layout_damage;
     }
@@ -244,11 +655,13 @@ pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
         layout_damage,
         dirty_root_is_purely_out_of_flow_abspos,
         layout_roots,
+        dynamic_tracker,
     );
 
     // We could not find a place in the middle of the tree to run box tree reconstruction,
     // so just rebuild the whole tree.
     if layout_damage.contains(LayoutDamage::DescendantHasBoxDamage) {
+        dynamic_tracker.invalidate_all();
         *box_tree = Some(Arc::new(BoxTree::construct(layout_context, root_node)));
     }
 
@@ -263,6 +676,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
     layout_damage: LayoutDamage,
     dirty_root_is_purely_out_of_flow_abspos: bool,
     layout_roots: &mut Vec<LayoutRoot<'dom>>,
+    dynamic_tracker: &mut DynamicPropertyTracker<'_>,
 ) -> LayoutDamage {
     // Cases where propagating damage up the tree is necessary:
     //
@@ -271,12 +685,14 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
     //    all fragments and fragment caches to the root.
     // 2. Fragment tree layout needs to run again, in which case fragments
     //    and fragment caches need to be invalidated.
-    // 3. Overflow is dirty, in which case overflow needs to be cleared.
+    // 3. Overflow is dirty and cannot be handled via in-place dynamic transform updates,
+    //    in which case overflow needs to be cleared.
     //
     // In every other case, just return early (after ensuring any repaint-only
     // SVG descendant restyle still queues its enclosing `<svg>` for re-serialization).
     let needs_fragment_tree_rebuild = layout_damage.contains(LayoutDamage::Relayout);
-    let needs_overflow_recalculation = layout_damage.contains(LayoutDamage::RecalculateOverflow);
+    let needs_overflow_recalculation = layout_damage.contains(LayoutDamage::RecalculateOverflow) &&
+        !dynamic_tracker.can_skip_stacking_context_rebuild;
     if !needs_fragment_tree_rebuild && !needs_overflow_recalculation {
         assert!(!layout_damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot));
         if !layout_damage.is_empty() &&
@@ -284,6 +700,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
                 .as_element()
                 .is_some_and(|e| unsafe { e.dangerous_style_element().is_svg_element() })
         {
+            dynamic_tracker.invalidate_all();
             let mut maybe_parent_node = unsafe { dirty_root.dangerous_flat_tree_parent() };
             while let Some(parent_node) = maybe_parent_node {
                 if let Some(svg_data) = parent_node.as_svg() &&
@@ -322,7 +739,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
         };
         direct_child_is_purely_out_of_flow_abspos = false;
 
-        damage_for_parent = damage_set.apply_damage(layout_context, layout_roots);
+        damage_for_parent = damage_set.apply_damage(layout_context, layout_roots, dynamic_tracker);
         maybe_parent_node = unsafe { parent_node.dangerous_flat_tree_parent() };
     }
 
@@ -334,6 +751,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
     node: ServoLayoutNode<'dom>,
     damage_from_parent: LayoutDamage,
     layout_roots: &mut Vec<LayoutRoot<'dom>>,
+    dynamic_tracker: &mut DynamicPropertyTracker<'_>,
 ) -> LayoutDamage {
     // Don't do any kind of damage propagation or box tree construction for non-Element
     // nodes, such as text and comments.
@@ -358,8 +776,12 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
     };
 
     if is_display_none {
+        let combined = element_damage | damage_from_parent;
+        if !combined.is_empty() {
+            dynamic_tracker.invalidate_all();
+        }
         node.unset_all_boxes();
-        return element_damage | damage_from_parent;
+        return combined;
     }
 
     let mut damage_set = ElementDamageSet {
@@ -381,11 +803,12 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         has_dirty_descendants,
         damage_for_children,
         layout_roots,
+        dynamic_tracker,
     );
 
     // Apply the calculated damage to this element (perhaps triggering box tree layout),
     // and propagate resulting damage to ancestors.
-    damage_set.apply_damage(layout_context, layout_roots)
+    damage_set.apply_damage(layout_context, layout_roots, dynamic_tracker)
 }
 
 enum BoxDamageAction<'a> {
@@ -451,6 +874,7 @@ impl<'a> ElementDamageSet<'a> {
         has_dirty_descendants: bool,
         damage_for_children: LayoutDamage,
         layout_roots: &mut Vec<LayoutRoot<'a>>,
+        dynamic_tracker: &mut DynamicPropertyTracker<'_>,
     ) {
         // Propagate damage into children, but only if:
         //  1. There is a descendant that was dirty / possibly restyled.
@@ -475,6 +899,7 @@ impl<'a> ElementDamageSet<'a> {
                         child,
                         damage_for_children,
                         layout_roots,
+                        dynamic_tracker,
                     );
                     if child_damage.contains(LayoutDamage::Relayout) ||
                         child_damage.contains(LayoutDamage::DescendantHasBoxDamage) ||
@@ -499,6 +924,7 @@ impl<'a> ElementDamageSet<'a> {
         self,
         layout_context: &LayoutContext<'_>,
         layout_roots: &mut Vec<LayoutRoot<'a>>,
+        dynamic_tracker: &mut DynamicPropertyTracker<'_>,
     ) -> LayoutDamage {
         let only_layout_mode_damage =
             (self.from_parent | self.on_element | self.from_children).only_layout_modes();
@@ -517,6 +943,7 @@ impl<'a> ElementDamageSet<'a> {
         let will_rebuild_box = action.rebuilds_box();
         let damage_for_parent = match action {
             BoxDamageAction::TryRebuild => {
+                dynamic_tracker.invalidate_all();
                 discard_any_descendant_layout_roots(layout_roots);
 
                 // If this element is already an isolated `LayoutRoot` (or a definite-size /
@@ -583,6 +1010,7 @@ impl<'a> ElementDamageSet<'a> {
                 }
             },
             BoxDamageAction::RebuildAncestor => {
+                dynamic_tracker.invalidate_all();
                 // In this case an ancestor needs to be completely rebuilt.
                 //
                 // This means that this box is no longer valid and also needs to be rebuilt
@@ -593,6 +1021,7 @@ impl<'a> ElementDamageSet<'a> {
                 invalidate_for_rebuild()
             },
             BoxDamageAction::InvalidateFragmentTreeBelowLayoutRoot => {
+                dynamic_tracker.invalidate_all();
                 // In this case, this node's boxes are preserved! It's possible that we still need
                 // to run fragment tree layout in this subtree due to an ancestor, this node, or a
                 // descendant changing style. In that case, we ask the `LayoutBoxBase` to clear
@@ -622,6 +1051,7 @@ impl<'a> ElementDamageSet<'a> {
                 damage_for_parent
             },
             BoxDamageAction::CollectLayoutRoot(layout_root) => {
+                dynamic_tracker.invalidate_all();
                 // A layout root should only be collected if a parent node does not
                 // produce damage requiring a fragment tree layout. This is essential
                 // to ensure the invariant that layout roots are only collected when
@@ -645,6 +1075,7 @@ impl<'a> ElementDamageSet<'a> {
                     LayoutDamage::RecomputeInlineContentSizes
             },
             BoxDamageAction::InvalidateFragmentTreeAboveLayoutRoot => {
+                dynamic_tracker.invalidate_all();
                 // Damage propagation works exactly the same at the point the layout root is collected
                 // and above it. Layout caches are invalidated and damage is adjusted, maybe limited
                 // inline content size recalculation.
@@ -665,11 +1096,15 @@ impl<'a> ElementDamageSet<'a> {
             },
             BoxDamageAction::InvalidateScrollableOverflow => {
                 // In this case the node's fragments are preserved, but it or one of its descendants
-                // had scrollable overflow damage, which means that scrollable overflow should be
-                // cleared. This causes it to be recalculated the next time it's queried.
-                self.node.with_layout_box_base_including_pseudos(|base| {
-                    base.clear_scrollable_overflow_all_on_fragments();
-                });
+                // had scrollable overflow damage. Defer clearing scrollable overflow when all
+                // overflow damage so far is covered by in-place dynamic transform updates; if any
+                // later node falls back, `LayoutThread::restyle_and_build_trees` clears the entire
+                // fragment tree's scrollable overflow.
+                if !dynamic_tracker.can_skip_stacking_context_rebuild {
+                    self.node.with_layout_box_base_including_pseudos(|base| {
+                        base.clear_scrollable_overflow_all_on_fragments();
+                    });
+                }
                 only_layout_mode_damage
             },
             BoxDamageAction::None => only_layout_mode_damage,
@@ -679,7 +1114,16 @@ impl<'a> ElementDamageSet<'a> {
         // we run fragment tree layout, we need to update any preserved layout data
         // structures' style references.
         if !self.on_element.is_empty() && !will_rebuild_box {
+            let old_style = self.node.with_layout_box_base(|base| base.style.clone());
+            let has_pseudo_boxes = self.node.has_pseudo_boxes();
             self.node.repair_style(&layout_context.style_context);
+            dynamic_tracker.classify_repaired_element(
+                self.node,
+                &layout_context.style_context,
+                self.on_element,
+                old_style,
+                has_pseudo_boxes,
+            );
         }
 
         // Inline `<svg>` elements serialize computed CSS properties (such as inherited `fill`,
@@ -690,6 +1134,7 @@ impl<'a> ElementDamageSet<'a> {
             svg_data.source.is_some() &&
             !(self.on_element | self.from_children).is_empty()
         {
+            dynamic_tracker.invalidate_all();
             layout_context
                 .image_resolver
                 .queue_svg_element_for_serialization(self.node);

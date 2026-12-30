@@ -40,9 +40,9 @@ use servo_base::generic_channel::{
 pub use webrender_api::ExternalImageSource;
 use webrender_api::units::{DevicePixel, LayoutVector2D, TexelRect};
 use webrender_api::{
-    BuiltDisplayList, BuiltDisplayListDescriptor, ExternalImage, ExternalImageData,
-    ExternalImageHandler, ExternalImageId, ExternalScrollId, FontInstanceKey, FontInstanceOptions,
-    FontKey, ImageData, ImageDescriptor, ImageKey, NativeFontHandle,
+    BuiltDisplayList, BuiltDisplayListDescriptor, DynamicProperties, ExternalImage,
+    ExternalImageData, ExternalImageHandler, ExternalImageId, ExternalScrollId, FontInstanceKey,
+    FontInstanceOptions, FontKey, ImageData, ImageDescriptor, ImageKey, NativeFontHandle,
     PipelineId as WebRenderPipelineId,
 };
 
@@ -68,6 +68,21 @@ impl OpaqueSender<PaintMessage> for PaintProxy {
 impl PaintProxy {
     pub fn send(&self, msg: PaintMessage) {
         self.route_msg(Ok(msg))
+    }
+
+    /// Update WebRender dynamic properties for the given pipeline without rebuilding
+    /// or re-sending its display list.
+    pub fn update_dynamic_properties(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        properties: DynamicProperties,
+    ) {
+        self.send(PaintMessage::UpdateDynamicProperties(
+            webview_id,
+            pipeline_id,
+            properties,
+        ));
     }
 
     /// Helper method to route a deserialized IPC message to the receiver.
@@ -184,6 +199,9 @@ pub enum PaintMessage {
     /// Let `Paint` know that the given WebView is ready to have a screenshot taken
     /// after the given pipeline's epochs have been rendered.
     ScreenshotReadinessReponse(WebViewId, FxHashMap<PipelineId, Epoch>),
+    /// Update WebRender dynamic properties (transform, opacity, background-color) for a
+    /// pipeline without rebuilding or re-sending its display list.
+    UpdateDynamicProperties(WebViewId, PipelineId, DynamicProperties),
 }
 
 impl Debug for PaintMessage {
@@ -358,6 +376,23 @@ impl CrossProcessPaintApi {
 
         if let Err(error) = display_list_data_sender.send(display_list_data) {
             warn!("Error sending display list: {error}");
+        }
+    }
+
+    /// Update WebRender dynamic properties (transform, opacity, background-color) for a
+    /// pipeline without rebuilding or re-sending its display list.
+    pub fn update_dynamic_properties(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        properties: DynamicProperties,
+    ) {
+        if let Err(error) = self.0.send(PaintMessage::UpdateDynamicProperties(
+            webview_id,
+            pipeline_id,
+            properties,
+        )) {
+            warn!("Error updating dynamic properties for pipeline: {error}");
         }
     }
 
@@ -568,10 +603,11 @@ pub enum WebRenderImageHandlerType {
     WebGl,
     Media,
     WebGpu,
+    Canvas2D,
 }
 
 /// List of WebRender external images to be shared among all external image
-/// consumers (WebGL, Media, WebGPU).
+/// consumers (WebGL, Media, WebGPU, Canvas2D).
 /// It ensures that external image identifiers are unique.
 #[derive(Default)]
 struct WebRenderExternalImageIdManagerInner {
@@ -610,8 +646,10 @@ pub struct WebRenderExternalImageHandlers {
     media_handler: Option<Box<dyn WebRenderExternalImageApi>>,
     /// WebGPU handler.
     webgpu_handler: Option<Box<dyn WebRenderExternalImageApi>>,
+    /// GPU-accelerated Canvas 2D handler.
+    canvas2d_handler: Option<Box<dyn WebRenderExternalImageApi>>,
     /// A [`WebRenderExternalImageIdManager`] responsible for creating new [`ExternalImageId`]s.
-    /// This is shared with the WebGL, WebGPU, and hardware-accelerated media threads and
+    /// This is shared with the WebGL, WebGPU, Canvas 2D, and hardware-accelerated media threads and
     /// all other instances of [`WebRenderExternalImageHandlers`] -- one per WebRender instance.
     id_manager: WebRenderExternalImageIdManager,
 }
@@ -622,6 +660,7 @@ impl WebRenderExternalImageHandlers {
             webgl_handler: Default::default(),
             media_handler: Default::default(),
             webgpu_handler: Default::default(),
+            canvas2d_handler: Default::default(),
             id_manager,
         }
     }
@@ -639,6 +678,7 @@ impl WebRenderExternalImageHandlers {
             WebRenderImageHandlerType::WebGl => self.webgl_handler = Some(handler),
             WebRenderImageHandlerType::Media => self.media_handler = Some(handler),
             WebRenderImageHandlerType::WebGpu => self.webgpu_handler = Some(handler),
+            WebRenderImageHandlerType::Canvas2D => self.canvas2d_handler = Some(handler),
         }
     }
 }
@@ -703,6 +743,23 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
                 };
                 ExternalImage { uv, source }
             },
+            WebRenderImageHandlerType::Canvas2D => {
+                let Some(handler) = self.canvas2d_handler.as_mut() else {
+                    return ExternalImage {
+                        uv: TexelRect::new(0.0, 0.0, 0.0, 0.0),
+                        source: ExternalImageSource::Invalid,
+                    };
+                };
+                let (source, size) = handler.lock(key.0);
+                let uv = match source {
+                    ExternalImageSource::NativeTexture(_) => {
+                        TexelRect::new(0.0, 0.0, size.width as f32, size.height as f32)
+                    },
+                    ExternalImageSource::Invalid => TexelRect::new(0.0, 0.0, 0.0, 0.0),
+                    _ => TexelRect::new(0.0, 0.0, size.width as f32, size.height as f32),
+                };
+                ExternalImage { uv, source }
+            },
         }
     }
 
@@ -721,6 +778,11 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
             },
             WebRenderImageHandlerType::WebGpu => {
                 self.webgpu_handler.as_mut().unwrap().unlock(key.0)
+            },
+            WebRenderImageHandlerType::Canvas2D => {
+                if let Some(handler) = self.canvas2d_handler.as_mut() {
+                    handler.unlock(key.0);
+                }
             },
         };
     }

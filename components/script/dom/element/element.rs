@@ -2918,6 +2918,91 @@ impl Element {
         }
     }
 
+    /// Fast path for `CSSStyleOwner::Element::mutate_associated_block` when updating an
+    /// existing inline `style` `PropertyDeclarationBlock` in place without mutation observers,
+    /// custom elements, devtools live updates, indexed attributes, or `[style]` CSS selectors.
+    ///
+    /// Returns `Ok(())` if handled in place (restoring `attribute_pdb` into
+    /// `self.style_attribute` and avoiding `Snapshot` allocation / attribute cloning), or
+    /// `Err(attribute_pdb)` if the caller should fall back to `self.set_attribute(...)`.
+    pub(crate) fn try_finish_in_place_style_mutation(
+        &self,
+        cx: &mut JSContext,
+        attribute_pdb: ServoArc<Locked<PropertyDeclarationBlock>>,
+    ) -> Result<(), ServoArc<Locked<PropertyDeclarationBlock>>> {
+        if self.namespace != ns!(html) || self.is_custom() {
+            return Err(attribute_pdb);
+        }
+
+        let attribute_pdb = {
+            let no_gc = cx.no_gc();
+            let window = self.owner_window_unrooted(no_gc);
+            if window.has_attribute_mutation_observers() {
+                return Err(attribute_pdb);
+            }
+            #[cfg(feature = "devtools")]
+            if window.live_devtools_updates() {
+                return Err(attribute_pdb);
+            }
+
+            let doc = self.owner_document_unrooted(no_gc);
+            if self.upcast::<Node>().is_in_a_document_tree() && doc.has_indexed_attrs() {
+                return Err(attribute_pdb);
+            }
+
+            // Verify the `style` attribute already exists as a raw `AttrValue::Declaration`
+            // pointing to the exact `attribute_pdb` that was mutated in place.
+            let attr_state = {
+                let attrs = self.attrs.borrow();
+                let mut found = None;
+                for (idx, attr) in attrs.iter().enumerate() {
+                    if *attr.local_name() == local_name!("style") && *attr.namespace() == ns!() {
+                        if let AttrRef::Raw(data) = attr &&
+                            let AttrValue::Declaration {
+                                block,
+                                serialization,
+                                ..
+                            } = &data.value &&
+                            ServoArc::ptr_eq(block, &attribute_pdb)
+                        {
+                            found = Some((idx, serialization.get().is_some()));
+                        }
+                        break;
+                    }
+                }
+                found
+            };
+
+            let Some((idx, needs_reset_serialization)) = attr_state else {
+                return Err(attribute_pdb);
+            };
+
+            if !doc.element_style_attr_will_change_fast(self) {
+                return Err(attribute_pdb);
+            }
+
+            if needs_reset_serialization {
+                let shared_lock = doc.style_shared_author_lock();
+                self.attrs.set(
+                    idx,
+                    AttributeEntry::Raw(ContentAttributeData {
+                        identifier: AttrName::Unqualified(local_name!("style")),
+                        value: AttrValue::from_declaration(
+                            attribute_pdb.clone(),
+                            shared_lock.clone(),
+                        ),
+                    }),
+                );
+            }
+
+            attribute_pdb
+        };
+
+        *self.style_attribute.safe_borrow_mut(cx.no_gc()) = Some(attribute_pdb);
+        self.finish_plain_raw_attribute_mutation(cx, &local_name!("style"));
+        Ok(())
+    }
+
     pub(crate) fn parse_attribute(
         &self,
         namespace: &Namespace,

@@ -4,11 +4,12 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 #[cfg(feature = "devtools")]
@@ -33,6 +34,7 @@ use servo_base::generic_channel::{self, GenericReceiver, GenericSender, RoutedRe
 use servo_base::id::{
     BrowsingContextId, PipelineId, ScriptEventLoopId, ServiceWorkerRegistrationId, WebViewId,
 };
+use servo_config::pref;
 use servo_constellation_traits::{
     ScriptToConstellationMessage, WorkerAnimationFrameTick, WorkerGlobalScopeInit,
     WorkerScriptLoadOrigin,
@@ -223,12 +225,12 @@ pub(crate) struct DedicatedWorkerGlobalScope {
     running_animation_callbacks: Cell<bool>,
     /// Whether Constellation currently treats this worker as having callbacks.
     animation_frame_callbacks_active: Cell<bool>,
-    /// A sender for animation frame ticks.
+    /// A sender for animation frame ticks (lazily initialized on first `requestAnimationFrame`).
     #[no_trace]
-    animation_frame_tick_sender: Option<GenericSender<WorkerAnimationFrameTick>>,
-    /// A receiver for animation frame ticks.
+    animation_frame_tick_sender: OnceCell<GenericSender<WorkerAnimationFrameTick>>,
+    /// A receiver for animation frame ticks (lazily initialized on first `requestAnimationFrame`).
     #[no_trace]
-    animation_frame_tick_receiver: Option<RoutedReceiver<WorkerAnimationFrameTick>>,
+    animation_frame_tick_receiver: OnceCell<RoutedReceiver<WorkerAnimationFrameTick>>,
     /// A receiver of control messages.
     #[no_trace]
     control_receiver: Receiver<DedicatedWorkerControlMsg>,
@@ -279,7 +281,7 @@ impl WorkerEventLoopMethods for DedicatedWorkerGlobalScope {
     }
 
     fn animation_frame_tick_receiver(&self) -> Option<&RoutedReceiver<WorkerAnimationFrameTick>> {
-        self.animation_frame_tick_receiver.as_ref()
+        self.animation_frame_tick_receiver.get()
     }
 
     fn control_receiver(&self) -> &Receiver<DedicatedWorkerControlMsg> {
@@ -304,8 +306,6 @@ impl DedicatedWorkerGlobalScope {
         animation_frame_provider_supported: Arc<AtomicBool>,
         image_cache: Arc<dyn ImageCache>,
         browsing_context_id: BrowsingContextId,
-        animation_frame_tick_sender: Option<GenericSender<WorkerAnimationFrameTick>>,
-        animation_frame_tick_receiver: Option<RoutedReceiver<WorkerAnimationFrameTick>>,
         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
         control_receiver: Receiver<DedicatedWorkerControlMsg>,
         insecure_requests_policy: InsecureRequestsPolicy,
@@ -342,8 +342,8 @@ impl DedicatedWorkerGlobalScope {
             current_animation_frame_list: DomRefCell::new(VecDeque::new()),
             running_animation_callbacks: Cell::new(false),
             animation_frame_callbacks_active: Cell::new(false),
-            animation_frame_tick_sender,
-            animation_frame_tick_receiver,
+            animation_frame_tick_sender: OnceCell::new(),
+            animation_frame_tick_receiver: OnceCell::new(),
             control_receiver,
             queued_worker_tasks: Default::default(),
         }
@@ -365,8 +365,6 @@ impl DedicatedWorkerGlobalScope {
         animation_frame_provider_supported: Arc<AtomicBool>,
         image_cache: Arc<dyn ImageCache>,
         browsing_context_id: BrowsingContextId,
-        animation_frame_tick_sender: Option<GenericSender<WorkerAnimationFrameTick>>,
-        animation_frame_tick_receiver: Option<RoutedReceiver<WorkerAnimationFrameTick>>,
         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
         control_receiver: Receiver<DedicatedWorkerControlMsg>,
         insecure_requests_policy: InsecureRequestsPolicy,
@@ -374,6 +372,7 @@ impl DedicatedWorkerGlobalScope {
         #[cfg(feature = "devtools")] debugger_global: Option<&DebuggerGlobalScope>,
         cx: &mut js::context::JSContext,
         image_codec: Arc<dyn ImageCodec>,
+        cross_origin_isolated: bool,
     ) -> DomRoot<DedicatedWorkerGlobalScope> {
         let scope = Box::new(DedicatedWorkerGlobalScope::new_inherited(
             init,
@@ -390,8 +389,6 @@ impl DedicatedWorkerGlobalScope {
             animation_frame_provider_supported,
             image_cache,
             browsing_context_id,
-            animation_frame_tick_sender,
-            animation_frame_tick_receiver,
             #[cfg(feature = "webgpu")]
             gpu_id_hub,
             control_receiver,
@@ -399,11 +396,15 @@ impl DedicatedWorkerGlobalScope {
             font_context,
             image_codec,
         ));
-        let scope = DedicatedWorkerGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(
+        let scope = DedicatedWorkerGlobalScopeBinding::WrapWithSharedMemory::<crate::DomTypeHolder>(
             cx,
             &scope.origin(),
             scope,
+            cross_origin_isolated,
         );
+        scope
+            .upcast::<GlobalScope>()
+            .set_cross_origin_isolated(cross_origin_isolated);
         #[cfg(feature = "devtools")]
         scope
             .upcast::<WorkerGlobalScope>()
@@ -419,8 +420,8 @@ impl DedicatedWorkerGlobalScope {
         mut init: WorkerGlobalScopeInit,
         webview_id: WebViewId,
         worker_url: UrlWithBlobClaim,
-        #[cfg(feature = "devtools")] from_devtools_receiver: GenericReceiver<
-            DevtoolScriptControlMsg,
+        #[cfg(feature = "devtools")] from_devtools_receiver: Option<
+            GenericReceiver<DevtoolScriptControlMsg>,
         >,
         worker: TrustedWorkerAddress,
         parent_event_loop_sender: ScriptEventLoopSender,
@@ -434,10 +435,10 @@ impl DedicatedWorkerGlobalScope {
         browsing_context_id: BrowsingContextId,
         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
         control_receiver: Receiver<DedicatedWorkerControlMsg>,
-        context_sender: Sender<ThreadSafeJSContext>,
+        context_for_interrupt: Arc<OnceLock<ThreadSafeJSContext>>,
         insecure_requests_policy: InsecureRequestsPolicy,
         policy_container: Arc<PolicyContainer>,
-        font_context: Arc<FontContext>,
+        parent_font_context: Arc<FontContext>,
         image_codec: Arc<dyn ImageCodec>,
     ) -> JoinHandle<()> {
         let event_loop_id = ScriptEventLoopId::installed()
@@ -451,6 +452,7 @@ impl DedicatedWorkerGlobalScope {
         let parent = current_global.runtime_handle();
         let current_global_ancestor_trustworthy = current_global.has_trustworthy_ancestor_origin();
         let is_secure_context = current_global.is_secure_context();
+        let parent_cross_origin_isolated = current_global.cross_origin_isolated();
         let upgrade_insecure_navigations_set =
             current_global.upgrade_insecure_navigations_set().clone();
         let is_nested_browsing_context = current_global.is_nested_browsing_context();
@@ -462,6 +464,10 @@ impl DedicatedWorkerGlobalScope {
         thread::Builder::new()
             .name(format!("WW:{}", worker_url.debug_compact()))
             .spawn(move || {
+                if closing.load(Ordering::SeqCst) {
+                    return;
+                }
+
                 thread_state::initialize(ThreadState::SCRIPT | ThreadState::IN_WORKER);
                 ScriptEventLoopId::install(event_loop_id);
 
@@ -497,6 +503,20 @@ impl DedicatedWorkerGlobalScope {
                 // because it will never outlive it (runtime destruction happens at the end of this function)
                 let mut cx = unsafe { runtime.cx() };
                 let cx = &mut cx;
+                // Workers are permitted to block via Atomics.wait / Wasm memory.atomic.wait.
+                unsafe {
+                    js::rust::wrappers2::JS_SetFutexCanWait(cx);
+                }
+
+                // Publish the interrupt handle without blocking the parent thread's
+                // `Worker::Constructor`, then synchronize with `Worker::Terminate` /
+                // `AutoCloseWorker::drop` via a SeqCst fence so an early termination
+                // before publication always causes clean exit here.
+                let _ = context_for_interrupt.set(runtime.thread_safe_js_context());
+                fence(Ordering::SeqCst);
+                if closing.load(Ordering::SeqCst) {
+                    return;
+                }
 
                 #[cfg(feature = "devtools")]
                 let debugger_global = DebuggerGlobalScope::new_if_needed(
@@ -514,23 +534,11 @@ impl DedicatedWorkerGlobalScope {
                     &gpu_id_hub,
                 );
 
-                let context_for_interrupt = runtime.thread_safe_js_context();
-                let _ = context_sender.send(context_for_interrupt);
-
                 #[cfg(feature = "devtools")]
-                let devtools_mpsc_port = Some(from_devtools_receiver.route_preserving_errors());
+                let devtools_mpsc_port =
+                    from_devtools_receiver.map(|receiver| receiver.route_preserving_errors());
                 #[cfg(not(feature = "devtools"))]
                 let devtools_mpsc_port = None;
-                let animation_frame_channel = init
-                    .animation_frame_provider_supported
-                    .then(|| generic_channel::channel().expect("Failed to create generic channel"));
-                let (animation_frame_tick_sender, animation_frame_tick_receiver) =
-                    match animation_frame_channel {
-                        Some((sender, receiver)) => {
-                            (Some(sender), Some(receiver.route_preserving_errors()))
-                        },
-                        None => (None, None),
-                    };
 
                 // Step 8 "Set up a worker environment settings object [...]"
                 //
@@ -548,6 +556,11 @@ impl DedicatedWorkerGlobalScope {
                     }
                 }
 
+                let cross_origin_isolated = parent_cross_origin_isolated &&
+                    worker_url.scheme() != "data" &&
+                    GlobalScope::is_trustworthy_origin_for_cross_origin_isolation(&init.origin);
+
+                let font_context = Arc::new(parent_font_context.new_for_worker());
                 let worker_id = init.worker_id;
                 #[cfg(feature = "devtools")]
                 let devtools_enabled = init.to_devtools_sender.is_some();
@@ -566,8 +579,6 @@ impl DedicatedWorkerGlobalScope {
                     animation_frame_provider_supported,
                     image_cache,
                     browsing_context_id,
-                    animation_frame_tick_sender,
-                    animation_frame_tick_receiver,
                     #[cfg(feature = "webgpu")]
                     gpu_id_hub,
                     control_receiver,
@@ -577,6 +588,7 @@ impl DedicatedWorkerGlobalScope {
                     debugger_global.as_deref(),
                     cx,
                     image_codec,
+                    cross_origin_isolated,
                 );
 
                 #[cfg(feature = "devtools")]
@@ -632,26 +644,43 @@ impl DedicatedWorkerGlobalScope {
                         },
                     }
 
-                    let reporter_name = format!("dedicated-worker-reporter-{}", worker_id);
-                    global_scope.mem_profiler_chan().run_with_memory_reporting(
-                        || {
-                            // Step 27, Run the responsible event loop specified
-                            // by inside settings until it is destroyed.
-                            // The worker processing model remains on this step
-                            // until the event loop is destroyed,
-                            // which happens after the closing flag is set to true.
-                            while !worker_global_scope.is_closing() {
-                                run_worker_event_loop(
-                                    &*dedicated_worker_global_scope,
-                                    Some(&worker),
-                                    cx,
-                                );
-                            }
-                        },
-                        reporter_name,
-                        event_loop_sender,
-                        CommonScriptMsg::CollectReports,
-                    );
+                    // Defer registering short-lived workers with the memory profiler
+                    // thread to eliminate per-worker callback/IPC registration churn,
+                    // while still registering long-lived workers and explicit
+                    // `expose_servointernals_globally` sessions.
+                    const MEM_PROFILER_REGISTER_DELAY: Duration = Duration::from_millis(250);
+                    let worker_started = Instant::now();
+                    let mut mem_profiler_registration = if pref!(expose_servointernals_globally) {
+                        let reporter_name = format!("dedicated-worker-reporter-{}", worker_id);
+                        Some(global_scope.mem_profiler_chan().prepare_memory_reporting(
+                            reporter_name,
+                            event_loop_sender.clone(),
+                            CommonScriptMsg::CollectReports,
+                        ))
+                    } else {
+                        None
+                    };
+
+                    // Step 27, Run the responsible event loop specified
+                    // by inside settings until it is destroyed.
+                    // The worker processing model remains on this step
+                    // until the event loop is destroyed,
+                    // which happens after the closing flag is set to true.
+                    while !worker_global_scope.is_closing() {
+                        if mem_profiler_registration.is_none() &&
+                            worker_started.elapsed() >= MEM_PROFILER_REGISTER_DELAY
+                        {
+                            let reporter_name = format!("dedicated-worker-reporter-{}", worker_id);
+                            mem_profiler_registration =
+                                Some(global_scope.mem_profiler_chan().prepare_memory_reporting(
+                                    reporter_name,
+                                    event_loop_sender.clone(),
+                                    CommonScriptMsg::CollectReports,
+                                ));
+                        }
+                        run_worker_event_loop(&*dedicated_worker_global_scope, Some(&worker), cx);
+                    }
+                    drop(mem_profiler_registration);
                 }
 
                 // Drop worker rAF state before destroying the JS runtime.
@@ -676,13 +705,21 @@ impl DedicatedWorkerGlobalScope {
             return;
         }
 
-        let Some(sender) = self.animation_frame_tick_sender.clone() else {
-            return;
-        };
-
         if self.animation_frame_provider_registered.replace(true) {
             return;
         }
+
+        let sender = self
+            .animation_frame_tick_sender
+            .get_or_init(|| {
+                let (sender, receiver) =
+                    generic_channel::channel().expect("Failed to create generic channel");
+                let _ = self
+                    .animation_frame_tick_receiver
+                    .set(receiver.route_preserving_errors());
+                sender
+            })
+            .clone();
 
         let worker_id = self.upcast::<WorkerGlobalScope>().worker_id();
         log::debug!(

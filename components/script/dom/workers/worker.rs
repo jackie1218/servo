@@ -5,8 +5,8 @@
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
 use std::cell::Cell;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::{Arc, OnceLock};
 
 use crossbeam_channel::{Sender, unbounded};
 #[cfg(feature = "devtools")]
@@ -17,7 +17,6 @@ use js::jsapi::JSObject;
 use js::jsval::UndefinedValue;
 use js::rust::{CustomAutoRooterGuard, HandleObject, HandleValue};
 use net_traits::request::Referrer;
-use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 #[cfg(feature = "devtools")]
 use servo_base::generic_channel;
@@ -63,17 +62,21 @@ pub(crate) struct Worker {
     terminated: Cell<bool>,
     #[ignore_malloc_size_of = "mozjs"]
     #[no_trace]
-    context_for_interrupt: DomRefCell<Option<ThreadSafeJSContext>>,
+    context_for_interrupt: Arc<OnceLock<ThreadSafeJSContext>>,
 }
 
 impl Worker {
-    fn new_inherited(sender: Sender<DedicatedWorkerScriptMsg>, closing: Arc<AtomicBool>) -> Worker {
+    fn new_inherited(
+        sender: Sender<DedicatedWorkerScriptMsg>,
+        closing: Arc<AtomicBool>,
+        context_for_interrupt: Arc<OnceLock<ThreadSafeJSContext>>,
+    ) -> Worker {
         Worker {
             eventtarget: EventTarget::new_inherited(),
             sender,
             closing,
             terminated: Cell::new(false),
-            context_for_interrupt: Default::default(),
+            context_for_interrupt,
         }
     }
 
@@ -83,10 +86,15 @@ impl Worker {
         proto: Option<HandleObject>,
         sender: Sender<DedicatedWorkerScriptMsg>,
         closing: Arc<AtomicBool>,
+        context_for_interrupt: Arc<OnceLock<ThreadSafeJSContext>>,
     ) -> DomRoot<Worker> {
         reflect_dom_object_with_proto(
             cx,
-            Box::new(Worker::new_inherited(sender, closing)),
+            Box::new(Worker::new_inherited(
+                sender,
+                closing,
+                context_for_interrupt,
+            )),
             global,
             proto,
         )
@@ -94,14 +102,6 @@ impl Worker {
 
     pub(crate) fn is_terminated(&self) -> bool {
         self.terminated.get()
-    }
-
-    pub(crate) fn set_context_for_interrupt(&self, cx: ThreadSafeJSContext) {
-        assert!(
-            self.context_for_interrupt.borrow().is_none(),
-            "Context for interrupt must be set only once"
-        );
-        *self.context_for_interrupt.borrow_mut() = Some(cx);
     }
 
     pub(crate) fn handle_message(
@@ -193,7 +193,15 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
 
         let (sender, receiver) = unbounded();
         let closing = Arc::new(AtomicBool::new(false));
-        let worker = Worker::new(cx, global, proto, sender.clone(), closing.clone());
+        let context_for_interrupt = Arc::new(OnceLock::new());
+        let worker = Worker::new(
+            cx,
+            global,
+            proto,
+            sender.clone(),
+            closing.clone(),
+            context_for_interrupt.clone(),
+        );
         let worker_ref = Trusted::new(&*worker);
 
         let worker_load_origin = WorkerScriptLoadOrigin {
@@ -211,14 +219,11 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             .expect("Global object must have a WebViewId");
         let browsing_context = global.browsing_context_id();
 
-        #[cfg(feature = "devtools")]
-        let (devtools_sender, devtools_receiver) = generic_channel::channel().unwrap();
-
         let worker_id = WorkerId(Uuid::new_v4());
-        // Set the devtools sender to None to disable DebuggerGlobal if not needed.
-        // This allows us to not change the type of devtools_receiver.
+        // Only allocate a devtools IPC channel and router entry when devtools is active.
         #[cfg(feature = "devtools")]
-        let devtools_sender = if let Some(chan) = global.devtools_chan() {
+        let (devtools_sender, devtools_receiver) = if let Some(chan) = global.devtools_chan() {
+            let (devtools_sender, devtools_receiver) = generic_channel::channel().unwrap();
             let pipeline_id = global.pipeline_id();
             let title = format!("Worker for {}", worker_url.url());
             let page_info = DevtoolsPageInfo {
@@ -232,9 +237,9 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
                 devtools_sender.clone(),
                 page_info,
             ));
-            Some(devtools_sender)
+            (Some(devtools_sender), Some(devtools_receiver))
         } else {
-            None
+            (None, None)
         };
 
         #[cfg(feature = "webgl")]
@@ -255,7 +260,6 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             .unwrap_or_else(|| Arc::new(AtomicBool::new(init.animation_frame_provider_supported)));
 
         let (control_sender, control_receiver) = unbounded();
-        let (context_sender, context_receiver) = unbounded();
 
         let event_loop_sender = global
             .event_loop_sender()
@@ -279,24 +283,19 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             #[cfg(feature = "webgpu")]
             global.wgpu_id_hub(),
             control_receiver,
-            context_sender,
+            context_for_interrupt.clone(),
             global.insecure_requests_policy(),
             global.policy_container(),
-            Arc::new(global.font_context().new_for_worker()),
+            global.font_context(),
             global.image_cache().codec(),
         );
 
-        let context = context_receiver
-            .recv()
-            .expect("Couldn't receive a context for worker.");
-
-        worker.set_context_for_interrupt(context.clone());
         global.track_worker(
             closing,
             animation_frame_provider_supported,
             join_handle,
             control_sender,
-            context,
+            context_for_interrupt,
         );
 
         Ok(worker)
@@ -345,8 +344,14 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
         // Step 2
         self.terminated.set(true);
 
+        // Wake the worker event loop if it is parked waiting for messages so it exits promptly.
+        let _ = self.sender.send(DedicatedWorkerScriptMsg::WakeUp);
+
         // Step 3
-        if let Some(cx) = self.context_for_interrupt.borrow().as_ref() {
+        // Synchronize with the worker thread's `context_for_interrupt.set(...)` + `fence(SeqCst)` +
+        // `closing.load(SeqCst)` check so no termination can race past initialization.
+        fence(Ordering::SeqCst);
+        if let Some(cx) = self.context_for_interrupt.get() {
             cx.request_interrupt_callback()
         }
     }

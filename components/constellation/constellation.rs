@@ -131,8 +131,8 @@ use net_traits::pub_domains::registered_domain_name;
 use net_traits::request::UpgradeInsecureNavigations;
 use net_traits::{self, AsyncRuntime, FetchThread, ResourceThreads};
 use paint_api::{
-    PaintMessage, PaintProxy, PinchZoomInfos, PipelineExitSource, SendableFrameTree,
-    WebRenderExternalImageIdManager,
+    PaintMessage, PaintProxy, PainterSurfmanDetailsMap, PinchZoomInfos, PipelineExitSource,
+    SendableFrameTree, WebRenderExternalImageIdManager,
 };
 use pixels::ImageCodec;
 use profile_traits::mem::ProfilerMsg;
@@ -159,9 +159,10 @@ use servo_base::id::{
 use servo_base::threadboost::{BoostAffinity, ThreadPriority};
 #[cfg(feature = "bluetooth")]
 use servo_bluetooth_traits::BluetoothRequest;
+use servo_canvas::Canvas2DSwapChains;
 use servo_canvas::canvas_paint_thread::CanvasPaintThread;
 use servo_canvas_traits::ConstellationCanvasMsg;
-use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
+use servo_canvas_traits::canvas::{Canvas2DBusyMap, CanvasId, CanvasMsg};
 use servo_config::{opts, pref};
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
@@ -512,6 +513,18 @@ pub struct Constellation<STF, SWF> {
     /// Lazily initialized channels for canvas paint thread.
     canvas: OnceCell<(Sender<ConstellationCanvasMsg>, GenericSender<CanvasMsg>)>,
 
+    /// Shared WebRender external image id manager for GPU Canvas 2D surfaces.
+    webrender_external_image_id_manager: WebRenderExternalImageIdManager,
+
+    /// Per-painter Surfman connection/adapter details for GPU Canvas 2D.
+    painter_surfman_details_map: PainterSurfmanDetailsMap,
+
+    /// Shared Surfman swap-chain registry for GPU Canvas 2D surfaces.
+    canvas2d_swap_chains: Canvas2DSwapChains,
+
+    /// Lock/retire tracker coordinating GPU Canvas 2D swap-chain destruction with WebRender.
+    canvas2d_busy_map: Canvas2DBusyMap,
+
     /// Navigation requests from script awaiting approval from the embedder.
     pending_approval_navigations: PendingApprovalNavigations,
 
@@ -615,8 +628,17 @@ pub struct InitialConstellationState {
     /// A channel to the memory profiler thread.
     pub mem_profiler_chan: mem::ProfilerChan,
 
-    /// A [`WebRenderExternalImageIdManager`] used to lazily start up the WebGPU threads.
+    /// A [`WebRenderExternalImageIdManager`] used by WebGPU and GPU Canvas 2D threads.
     pub webrender_external_image_id_manager: WebRenderExternalImageIdManager,
+
+    /// Per-painter Surfman connection/adapter details for GPU Canvas 2D.
+    pub painter_surfman_details_map: PainterSurfmanDetailsMap,
+
+    /// Shared Surfman swap-chain registry for GPU Canvas 2D surfaces.
+    pub canvas2d_swap_chains: Canvas2DSwapChains,
+
+    /// Lock/retire tracker coordinating GPU Canvas 2D swap-chain destruction with WebRender.
+    pub canvas2d_busy_map: Canvas2DBusyMap,
 
     /// Entry point to create and get channels to a WebGLThread.
     #[cfg(feature = "webgl")]
@@ -709,7 +731,9 @@ where
 
                 #[cfg(feature = "webgpu")]
                 let webrender_wgpu = WebRenderWGPU {
-                    webrender_external_image_id_manager: state.webrender_external_image_id_manager,
+                    webrender_external_image_id_manager: state
+                        .webrender_external_image_id_manager
+                        .clone(),
                     wgpu_image_map: state.wgpu_image_map,
                 };
 
@@ -781,6 +805,10 @@ where
                     webgl_threads: state.webgl_threads,
                     webxr_registry: state.webxr_registry,
                     canvas: OnceCell::new(),
+                    webrender_external_image_id_manager: state.webrender_external_image_id_manager,
+                    painter_surfman_details_map: state.painter_surfman_details_map,
+                    canvas2d_swap_chains: state.canvas2d_swap_chains,
+                    canvas2d_busy_map: state.canvas2d_busy_map,
                     pending_approval_navigations: Default::default(),
                     pressed_mouse_buttons: MouseButtons::empty(),
                     active_keyboard_modifiers: Modifiers::empty(),
@@ -2014,7 +2042,7 @@ where
                 }
             },
             ScriptToConstellationMessage::CreateCanvasPaintThread(size, response_sender) => {
-                self.handle_create_canvas_paint_thread_msg(size, response_sender)
+                self.handle_create_canvas_paint_thread_msg(webview_id, size, response_sender)
             },
             ScriptToConstellationMessage::LogEntry(event_loop_id, thread_name, entry) => {
                 self.handle_log_entry(event_loop_id, thread_name, entry);
@@ -5748,6 +5776,7 @@ where
     #[servo_tracing::instrument(skip_all)]
     fn handle_create_canvas_paint_thread_msg(
         &mut self,
+        webview_id: WebViewId,
         size: UntypedSize2D<u64>,
         response_sender: GenericSender<Option<(GenericSender<CanvasMsg>, CanvasId)>>,
     ) {
@@ -5759,6 +5788,7 @@ where
         let response = if let Err(e) = canvas_sender.send(ConstellationCanvasMsg::Create {
             sender: canvas_data_sender,
             size,
+            painter_id: Some(PainterId::from(webview_id)),
         }) {
             warn!("Create canvas paint thread failed ({})", e);
             None
@@ -6880,6 +6910,10 @@ where
         CanvasPaintThread::start(
             self.paint_proxy.cross_process_paint_api.clone(),
             self.mem_profiler_chan.clone(),
+            self.webrender_external_image_id_manager.clone(),
+            self.painter_surfman_details_map.clone(),
+            self.canvas2d_swap_chains.clone(),
+            self.canvas2d_busy_map.clone(),
         )
     }
 

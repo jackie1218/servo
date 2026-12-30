@@ -222,6 +222,7 @@ impl SharedWorkerGlobalScope {
         font_context: Arc<FontContext>,
         debugger_global: Option<&WorkerDebuggerGlobalScope>,
         cx: &mut JSContext,
+        cross_origin_isolated: bool,
     ) -> DomRoot<Self> {
         let scope = Box::new(Self {
             workerglobalscope: WorkerGlobalScope::new_inherited(
@@ -250,7 +251,16 @@ impl SharedWorkerGlobalScope {
             #[cfg(feature = "devtools")]
             debugger_global: debugger_global.map(Dom::from_ref),
         });
-        SharedWorkerGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(cx, &scope.origin(), scope)
+        let scope = SharedWorkerGlobalScopeBinding::WrapWithSharedMemory::<crate::DomTypeHolder>(
+            cx,
+            &scope.origin(),
+            scope,
+            cross_origin_isolated,
+        );
+        scope
+            .upcast::<GlobalScope>()
+            .set_cross_origin_isolated(cross_origin_isolated);
+        scope
     }
 
     /// <https://html.spec.whatwg.org/multipage/#run-a-worker>
@@ -299,10 +309,21 @@ impl SharedWorkerGlobalScope {
                 ImmutableOrigin::new_opaque()
             };
         }
+        let cross_origin_isolated = worker_url.scheme() != "data" &&
+            GlobalScope::is_trustworthy_origin_for_cross_origin_isolation(&init.origin) &&
+            request_client
+                .policy_container
+                .embedder_policy
+                .value
+                .is_cross_origin_isolated_compatible();
         let event_loop_sender = ScriptEventLoopSender::SharedWorker(own_sender.clone());
         let runtime = Runtime::new(Some(event_loop_sender.clone()));
         let mut cx = unsafe { runtime.cx() };
         let cx = &mut cx;
+        // Workers are permitted to block via Atomics.wait / Wasm memory.atomic.wait.
+        unsafe {
+            js::rust::wrappers2::JS_SetFutexCanWait(cx);
+        }
 
         #[cfg(feature = "devtools")]
         let debugger_global = DebuggerGlobalScope::new_if_needed(
@@ -356,6 +377,7 @@ impl SharedWorkerGlobalScope {
             font_context,
             debugger_global_for_scope,
             cx,
+            cross_origin_isolated,
         );
 
         struct ClearJsRuntime<'a> {

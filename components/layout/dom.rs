@@ -580,6 +580,7 @@ pub(crate) trait NodeExt<'dom> {
     /// Returns `None` if there is no such box.
     fn with_layout_box_base<T>(&self, callback: impl FnOnce(&LayoutBoxBase) -> T) -> Option<T>;
     fn with_layout_box_base_including_pseudos(&self, callback: impl FnMut(&LayoutBoxBase));
+    fn has_pseudo_boxes(&self) -> bool;
 
     fn repair_style(&self, context: &SharedStyleContext);
 
@@ -857,6 +858,11 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             || callback(&[]),
             |layout_data| layout_data.with_fragments(&callback),
         )
+    }
+
+    fn has_pseudo_boxes(&self) -> bool {
+        self.inner_layout_data()
+            .is_some_and(|layout_data| !layout_data.pseudo_boxes.is_empty())
     }
 
     fn repair_style(&self, context: &SharedStyleContext) {

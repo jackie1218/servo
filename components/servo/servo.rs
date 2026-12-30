@@ -1592,6 +1592,9 @@ fn create_constellation(
         #[cfg(feature = "webgl")]
         webgl_threads: Some(paint.webgl_threads()),
         webrender_external_image_id_manager: paint.webrender_external_image_id_manager(),
+        painter_surfman_details_map: paint.painter_surfman_details_map(),
+        canvas2d_swap_chains: paint.canvas2d_swap_chains(),
+        canvas2d_busy_map: paint.canvas2d_busy_map(),
         #[cfg(feature = "webgpu")]
         wgpu_image_map: paint.webgpu_image_map(),
         async_runtime,

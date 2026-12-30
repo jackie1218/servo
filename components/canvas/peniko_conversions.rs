@@ -114,13 +114,18 @@ impl Convert<kurbo::Stroke> for LineOptions {
             dash,
             dash_offset,
         } = self;
+        let cap = cap_style.convert();
         kurbo::Stroke {
             width,
             join: join_style.convert(),
             miter_limit,
-            start_cap: cap_style.convert(),
-            end_cap: cap_style.convert(),
-            dash_pattern: dash.iter().map(|x| *x as f64).collect(),
+            start_cap: cap,
+            end_cap: cap,
+            dash_pattern: if dash.is_empty() {
+                Default::default()
+            } else {
+                dash.into_iter().map(f64::from).collect()
+            },
             dash_offset,
         }
     }
@@ -218,9 +223,11 @@ impl Convert<peniko::ColorStops> for Vec<CanvasGradientStop> {
     fn convert(self) -> peniko::ColorStops {
         let mut stops = peniko::ColorStops(self.into_iter().map(|item| item.convert()).collect());
         // https://www.w3.org/html/test/results/2dcontext/annotated-spec/canvas.html#testrefs.2d.gradient.interpolate.overlap
-        stops
-            .0
-            .sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap());
+        if !stops.0.is_sorted_by(|a, b| a.offset <= b.offset) {
+            stops
+                .0
+                .sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap());
+        }
         stops
     }
 }

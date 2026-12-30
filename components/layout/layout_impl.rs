@@ -41,7 +41,7 @@ use profile_traits::time::{
     self as profile_time, TimerMetadata, TimerMetadataFrameType, TimerMetadataReflowType,
 };
 use profile_traits::{path, time_profile};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script::HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE;
 use script::layout_dom::{
     ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
@@ -85,8 +85,11 @@ use style::{Zero, driver};
 use style_traits::{CSSPixel, SpeculativePainter};
 use stylo_atoms::Atom;
 use url::Url;
-use webrender_api::ExternalScrollId;
-use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
+use webrender_api::units::{DevicePixel, LayoutRect, LayoutTransform, LayoutVector2D};
+use webrender_api::{
+    ColorF, DynamicProperties, ExternalScrollId, PropertyBindingId, PropertyBindingKey,
+    PropertyValue,
+};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
@@ -107,8 +110,59 @@ use crate::query::{
     process_scroll_container_query,
 };
 use crate::selection::PositionInInlineFormattingContext;
-use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
+use crate::traversal::{
+    DynamicPropertyTracker, RecalcStyle, compute_damage_and_rebuild_box_tree,
+};
 use crate::{BoxTree, FragmentTree};
+
+/// Maximum number of tracked animated opacity/background-color nodes per `LayoutThread`
+/// to prevent unbounded memory growth on long-lived pages.
+const MAX_TRACKED_DYNAMIC_ANIMATION_NODES: usize = 16_384;
+
+/// Pending WebRender dynamic property updates accumulated across style-only reflows
+/// (e.g. layout queries) until flushed to `Paint` on `UpdateTheRendering`.
+#[derive(Default)]
+struct PendingDynamicPropertiesMap {
+    transforms: FxHashMap<PropertyBindingId, (PropertyBindingKey<LayoutTransform>, LayoutTransform)>,
+    floats: FxHashMap<PropertyBindingId, (PropertyBindingKey<f32>, f32)>,
+    colors: FxHashMap<PropertyBindingId, (PropertyBindingKey<ColorF>, ColorF)>,
+}
+
+impl PendingDynamicPropertiesMap {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.transforms.is_empty() && self.floats.is_empty() && self.colors.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.transforms.clear();
+        self.floats.clear();
+        self.colors.clear();
+    }
+
+    fn take_webrender_properties(&mut self) -> DynamicProperties {
+        let transforms = self
+            .transforms
+            .drain()
+            .map(|(_, (key, value))| PropertyValue { key, value })
+            .collect();
+        let floats = self
+            .floats
+            .drain()
+            .map(|(_, (key, value))| PropertyValue { key, value })
+            .collect();
+        let colors = self
+            .colors
+            .drain()
+            .map(|(_, (key, value))| PropertyValue { key, value })
+            .collect();
+        DynamicProperties {
+            transforms,
+            floats,
+            colors,
+        }
+    }
+}
 
 // This mutex is necessary due to syncronisation issues between two different types of thread-local storage
 // which manifest themselves when the layout thread tries to layout iframes in parallel with the main page
@@ -299,6 +353,22 @@ pub struct LayoutThread {
     /// Flushed immediately after the next `send_display_list` so Paint's scroll tree receives
     /// the script-updated offsets without forcing synchronous display list builds.
     pending_script_scroll_updates: RefCell<FxHashMap<ExternalScrollId, LayoutVector2D>>,
+
+    /// Pending WebRender `DynamicProperties` updates accumulated from style-only reflows
+    /// (transform, opacity, solid background-color) waiting to be flushed on rendering update.
+    pending_dynamic_properties: RefCell<PendingDynamicPropertiesMap>,
+
+    /// Nodes whose `opacity` has mutated at least once, kept bound in WebRender display lists
+    /// even when passing through `opacity: 1.0`.
+    animated_opacity_nodes: RefCell<FxHashSet<OpaqueNode>>,
+
+    /// Nodes whose `background-color` has mutated at least once, kept bound in WebRender
+    /// display lists for zero-display-list color updates.
+    animated_background_color_nodes: RefCell<FxHashSet<OpaqueNode>>,
+
+    /// Set when an in-place dynamic transform update deferred `FragmentTree::clear_scrollable_overflow()`.
+    /// Flushed lazily before `query_scrolling_area`, `hit_test`, or `build_stacking_context_tree`.
+    scrollable_overflow_dirty_from_dynamic_transform: Cell<bool>,
 }
 
 pub struct LayoutFactoryImpl();
@@ -724,6 +794,7 @@ impl Layout for LayoutThread {
     #[servo_tracing::instrument(skip_all)]
     fn query_scrolling_area(&self, node: Option<TrustedNodeAddress>) -> Rect<i32, CSSPixel> {
         with_layout_state(|| {
+            self.flush_dirty_scrollable_overflow_if_needed();
             let node = node.map(|node| unsafe { ServoLayoutNode::new(&node) });
             process_node_scroll_area_request(self, node, self.fragment_tree.borrow().clone())
         })
@@ -771,6 +842,7 @@ impl Layout for LayoutThread {
         point: webrender_api::units::LayoutPoint,
     ) -> HitTestResult {
         with_layout_state(|| {
+            self.flush_dirty_scrollable_overflow_if_needed();
             self.stacking_context_tree
                 .borrow_mut()
                 .as_mut()
@@ -1068,6 +1140,21 @@ impl LayoutThread {
                 as StylesheetWebFontLoadFinishedCallback,
             viewport_details: Cell::new(config.viewport_details),
             pending_script_scroll_updates: Default::default(),
+            pending_dynamic_properties: Default::default(),
+            animated_opacity_nodes: Default::default(),
+            animated_background_color_nodes: Default::default(),
+            scrollable_overflow_dirty_from_dynamic_transform: Cell::new(false),
+        }
+    }
+
+    fn flush_dirty_scrollable_overflow_if_needed(&self) {
+        if self
+            .scrollable_overflow_dirty_from_dynamic_transform
+            .replace(false)
+        {
+            if let Some(fragment_tree) = self.fragment_tree.borrow().as_ref() {
+                fragment_tree.clear_scrollable_overflow();
+            }
         }
     }
 
@@ -1124,12 +1211,12 @@ impl LayoutThread {
         }
 
         // Otherwise, the only interesting thing is whether the current display
-        // list is up-to-date.
+        // list (and any pending dynamic property updates) is up-to-date.
         assert_eq!(
             necessary_phases,
             ReflowPhases::StackingContextTreeConstruction | ReflowPhases::DisplayListConstruction
         );
-        !self.need_new_display_list.get()
+        !self.need_new_display_list.get() && self.pending_dynamic_properties.borrow().is_empty()
     }
 
     fn maybe_print_reflow_event(&self, reflow_request: &ReflowRequest) {
@@ -1634,74 +1721,150 @@ impl LayoutThread {
 
         let viewport_size = self.stylist.device().au_viewport_size();
         let mut box_tree = self.box_tree.borrow_mut();
-        let (damage, pool_outcome) = {
+
+        let (
+            damage,
+            pool_outcome,
+            can_skip_sc_rebuild,
+            can_use_dynamic_only,
+            dynamic_updates,
+            newly_animated_opacity_nodes,
+            newly_animated_bg_nodes,
+        ) = {
+            let stacking_context_tree_borrow = self.stacking_context_tree.borrow();
+            let existing_bindings = if has_existing_box_tree &&
+                !device_has_changed &&
+                !self.need_new_stacking_context_tree.get() &&
+                !self.accessibility_active() &&
+                *self.top_layer.borrow() == reflow_request.new_top_layer
+            {
+                stacking_context_tree_borrow
+                    .as_ref()
+                    .map(|tree| &tree.dynamic_bindings)
+            } else {
+                None
+            };
+            let (is_paintable, needs_fcp) = self
+                .paint_timing_handler
+                .borrow()
+                .as_ref()
+                .map_or((false, true), |h| {
+                    (h.is_document_paintable(), !h.is_document_contentful())
+                });
+            let paint_timing_ready = is_paintable &&
+                !pref!(largest_contentful_paint_enabled) &&
+                !pref!(container_timing_enabled);
+            let allow_dynamic_only = existing_bindings.is_some() &&
+                self.have_ever_generated_display_list.get() &&
+                !self.last_display_list_was_empty.get() &&
+                !self.need_new_display_list.get() &&
+                paint_timing_ready &&
+                self.previously_highlighted_dom_node.get() == reflow_request.highlighted_dom_node;
+
+            let mut dynamic_tracker =
+                DynamicPropertyTracker::new(existing_bindings, allow_dynamic_only, needs_fcp);
+
             let box_tree = &mut *box_tree;
             let layout_context = &layout_context;
-            let mut run_damage_and_layout = || {
-                let mut layout_roots = Vec::new();
-                let damage = compute_damage_and_rebuild_box_tree(
-                    box_tree,
-                    layout_context,
-                    dirty_root_node,
-                    root_node,
-                    damage_from_environment,
-                    &mut layout_roots,
-                );
+            let (damage, pool_outcome) = {
+                let dynamic_tracker = &mut dynamic_tracker;
+                let mut run_damage_and_layout = || {
+                    let mut layout_roots = Vec::new();
+                    let damage = compute_damage_and_rebuild_box_tree(
+                        box_tree,
+                        layout_context,
+                        dirty_root_node,
+                        root_node,
+                        damage_from_environment,
+                        &mut layout_roots,
+                        dynamic_tracker,
+                    );
 
-                let mut failed_layout_root_nodes = Vec::new();
-                if !damage.contains(LayoutDamage::Relayout) {
-                    if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
-                        return (damage, PoolOutcome::NoLayoutNeeded);
+                    let mut failed_layout_root_nodes = Vec::new();
+                    if !damage.contains(LayoutDamage::Relayout) {
+                        if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
+                            return (damage, PoolOutcome::NoLayoutNeeded);
+                        }
+
+                        debug_assert!(!layout_roots.is_empty());
+
+                        let root_results: Result<Vec<_>, ()> = layout_roots
+                            .iter()
+                            .map(|layout_root| layout_root.try_layout(layout_context))
+                            .collect();
+
+                        if let Ok(replacements) = root_results {
+                            return (
+                                damage,
+                                PoolOutcome::SpliceRoots {
+                                    layout_roots,
+                                    replacements,
+                                },
+                            );
+                        }
+
+                        // LayoutRoot layout has failed and now the layout root and descendants may
+                        // have been only partially laid out. As the next step is to do a full
+                        // `FragmentTree` layout, we need to ensure that none of the partial layout
+                        // results corrupt the upcoming full layout.
+                        failed_layout_root_nodes =
+                            layout_roots.iter().map(|root| root.node()).collect();
+                        for layout_root in layout_roots {
+                            layout_root.handle_failed_layout_root_layout();
+                        }
                     }
 
-                    debug_assert!(!layout_roots.is_empty());
+                    let fragment_tree = box_tree
+                        .as_ref()
+                        .unwrap()
+                        .layout(layout_context, viewport_size);
+                    (
+                        damage,
+                        PoolOutcome::LaidOutFullTree {
+                            failed_layout_root_nodes,
+                            fragment_tree,
+                        },
+                    )
+                };
 
-                    let root_results: Result<Vec<_>, ()> = layout_roots
-                        .iter()
-                        .map(|layout_root| layout_root.try_layout(layout_context))
-                        .collect();
-
-                    if let Ok(replacements) = root_results {
-                        return (
-                            damage,
-                            PoolOutcome::SpliceRoots {
-                                layout_roots,
-                                replacements,
-                            },
-                        );
-                    }
-
-                    // LayoutRoot layout has failed and now the layout root and descendants may
-                    // have been only partially laid out. As the next step is to do a full
-                    // `FragmentTree` layout, we need to ensure that none of the partial layout
-                    // results corrupt the upcoming full layout.
-                    failed_layout_root_nodes = layout_roots.iter().map(|root| root.node()).collect();
-                    for layout_root in layout_roots {
-                        layout_root.handle_failed_layout_root_layout();
-                    }
+                if use_parallel_damage_and_layout {
+                    rayon_pool
+                        .expect("Checked rayon_pool.is_some()")
+                        .install(run_damage_and_layout)
+                } else {
+                    run_damage_and_layout()
                 }
-
-                let fragment_tree = box_tree
-                    .as_ref()
-                    .unwrap()
-                    .layout(layout_context, viewport_size);
-                (
-                    damage,
-                    PoolOutcome::LaidOutFullTree {
-                        failed_layout_root_nodes,
-                        fragment_tree,
-                    },
-                )
             };
 
-            if use_parallel_damage_and_layout {
-                rayon_pool
-                    .expect("Checked rayon_pool.is_some()")
-                    .install(run_damage_and_layout)
-            } else {
-                run_damage_and_layout()
-            }
+            (
+                damage,
+                pool_outcome,
+                dynamic_tracker.can_skip_stacking_context_rebuild,
+                dynamic_tracker.can_use_dynamic_properties_only,
+                dynamic_tracker.updates,
+                dynamic_tracker.newly_animated_opacity_nodes,
+                dynamic_tracker.newly_animated_background_color_nodes,
+            )
         };
+
+        if !newly_animated_opacity_nodes.is_empty() {
+            let mut set = self.animated_opacity_nodes.borrow_mut();
+            for node in newly_animated_opacity_nodes {
+                if set.len() >= MAX_TRACKED_DYNAMIC_ANIMATION_NODES {
+                    break;
+                }
+                set.insert(node);
+            }
+        }
+        if !newly_animated_bg_nodes.is_empty() {
+            let mut set = self.animated_background_color_nodes.borrow_mut();
+            for node in newly_animated_bg_nodes {
+                if set.len() >= MAX_TRACKED_DYNAMIC_ANIMATION_NODES {
+                    break;
+                }
+                set.insert(node);
+            }
+        }
 
         let outcome = match pool_outcome {
             PoolOutcome::NoLayoutNeeded => DamageAndLayoutOutcome::NoLayoutNeeded,
@@ -1749,11 +1912,102 @@ impl LayoutThread {
             },
         };
 
-        if damage.contains(LayoutDamage::RebuildStackingContextTree) {
-            self.need_new_stacking_context_tree.set(true);
+        let mut handled_via_dynamic_properties = false;
+        let mut skipped_stacking_context_rebuild = false;
+        if matches!(outcome, DamageAndLayoutOutcome::NoLayoutNeeded) &&
+            !damage.is_empty() &&
+            can_skip_sc_rebuild
+        {
+            if let Some(stacking_context_tree) = self.stacking_context_tree.borrow_mut().as_mut() {
+                let mut all_transforms_applied = true;
+                let mut any_transform_updated = false;
+                for update in &dynamic_updates {
+                    if let Some(new_transform) = update.transform {
+                        let applied = stacking_context_tree
+                            .dynamic_bindings
+                            .get(&update.node)
+                            .and_then(|entry| entry.transform)
+                            .is_some_and(|tf| {
+                                stacking_context_tree
+                                    .paint_info
+                                    .scroll_tree
+                                    .update_reference_frame_transform(
+                                        tf.scroll_tree_node_id,
+                                        new_transform.into(),
+                                    )
+                            });
+                        if applied {
+                            any_transform_updated = true;
+                        } else {
+                            all_transforms_applied = false;
+                            break;
+                        }
+                    }
+                }
+
+                if all_transforms_applied {
+                    skipped_stacking_context_rebuild = true;
+                    if any_transform_updated || damage.contains(LayoutDamage::RecalculateOverflow) {
+                        self.scrollable_overflow_dirty_from_dynamic_transform
+                            .set(true);
+                    }
+
+                    if can_use_dynamic_only {
+                        let mut pending = self.pending_dynamic_properties.borrow_mut();
+                        let mut all_keys_found = true;
+                        for update in &dynamic_updates {
+                            let Some(entry) =
+                                stacking_context_tree.dynamic_bindings.get(&update.node)
+                            else {
+                                all_keys_found = false;
+                                break;
+                            };
+                            if let Some(new_transform) = update.transform {
+                                if let Some(tf) = entry.transform {
+                                    pending
+                                        .transforms
+                                        .insert(tf.key.id, (tf.key, new_transform));
+                                } else {
+                                    all_keys_found = false;
+                                    break;
+                                }
+                            }
+                            if let Some(new_opacity) = update.opacity {
+                                if let Some(key) = entry.opacity_key {
+                                    pending.floats.insert(key.id, (key, new_opacity));
+                                } else {
+                                    all_keys_found = false;
+                                    break;
+                                }
+                            }
+                            if let Some(new_color) = update.background_color {
+                                if let Some(key) = entry.background_color_key {
+                                    pending.colors.insert(key.id, (key, new_color));
+                                } else {
+                                    all_keys_found = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_keys_found {
+                            handled_via_dynamic_properties = true;
+                        } else {
+                            pending.clear();
+                        }
+                    }
+                }
+            }
         }
-        if damage.contains(LayoutDamage::Repaint) {
-            self.need_new_display_list.set(true);
+
+        if !handled_via_dynamic_properties {
+            if !skipped_stacking_context_rebuild &&
+                damage.contains(LayoutDamage::RebuildStackingContextTree)
+            {
+                self.need_new_stacking_context_tree.set(true);
+            }
+            if damage.contains(LayoutDamage::Repaint) {
+                self.need_new_display_list.set(true);
+            }
         }
 
         let mut insert_accessibility_damage_if_necessary = |node: ServoLayoutNode<'dom>| {
@@ -1765,7 +2019,8 @@ impl LayoutThread {
             }
         };
 
-        if !damage.contains(LayoutDamage::Relayout) &&
+        if !skipped_stacking_context_rebuild &&
+            !damage.contains(LayoutDamage::Relayout) &&
             damage.contains(LayoutDamage::RecalculateOverflow)
         {
             assert!(self.need_new_display_list.get());
@@ -1775,6 +2030,8 @@ impl LayoutThread {
                 .as_ref()
                 .expect("Should always have a FragmentTree when layout unnecessary")
                 .clear_scrollable_overflow();
+            self.scrollable_overflow_dirty_from_dynamic_transform
+                .set(false);
         }
 
         match outcome {
@@ -1790,6 +2047,8 @@ impl LayoutThread {
                 );
             },
             DamageAndLayoutOutcome::LaidOutRoots(layout_root_nodes) => {
+                self.scrollable_overflow_dirty_from_dynamic_transform
+                    .set(false);
                 for node in layout_root_nodes {
                     insert_accessibility_damage_if_necessary(node);
                 }
@@ -1804,6 +2063,8 @@ impl LayoutThread {
                 failed_layout_root_nodes,
                 fragment_tree,
             } => {
+                self.scrollable_overflow_dirty_from_dynamic_transform
+                    .set(false);
                 for node in failed_layout_root_nodes {
                     insert_accessibility_damage_if_necessary(node);
                 }
@@ -1856,6 +2117,7 @@ impl LayoutThread {
 
     #[servo_tracing::instrument(name = "Stacking Context Tree Construction", skip_all)]
     fn build_stacking_context_tree(&self, viewport_details: ViewportDetails) -> bool {
+        self.flush_dirty_scrollable_overflow_if_needed();
         let Some(fragment_tree) = &*self.fragment_tree.borrow() else {
             return false;
         };
@@ -1930,10 +2192,23 @@ impl LayoutThread {
 
         // If a non-display-list-generating reflow updated layout in a previous refow, we
         // cannot skip display list generation here the next time a display list is
-        // requested.
+        // requested. When only WebRender dynamic properties changed, flush them without
+        // rebuilding or re-sending the display list.
         if !self.need_new_display_list.get() {
-            return false;
+            let mut pending = self.pending_dynamic_properties.borrow_mut();
+            if pending.is_empty() {
+                return false;
+            }
+            let dynamic_properties = pending.take_webrender_properties();
+            drop(pending);
+            self.paint_api
+                .update_dynamic_properties(self.webview_id, self.id, dynamic_properties);
+            return true;
         }
+
+        // The full display list below embeds all current transform, opacity, and background
+        // color values, superseding any queued incremental dynamic property overrides.
+        self.pending_dynamic_properties.borrow_mut().clear();
 
         // TODO: Eventually this should be set when `paint_info` is created, but that requires
         // ensuring that the Epoch is passed to any method that can creates `StackingContextTree`.
@@ -1954,6 +2229,8 @@ impl LayoutThread {
             },
         };
 
+        let animated_opacity_nodes = self.animated_opacity_nodes.borrow();
+        let animated_background_color_nodes = self.animated_background_color_nodes.borrow();
         let built_display_list = DisplayListBuilder::build(
             stacking_context_tree,
             fragment_tree,
@@ -1965,7 +2242,11 @@ impl LayoutThread {
             paint_timing_handler,
             reflow_statistics,
             reflow_request.frame_focused,
+            &animated_opacity_nodes,
+            &animated_background_color_nodes,
         );
+        drop(animated_background_color_nodes);
+        drop(animated_opacity_nodes);
 
         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
         let (paint_timing_report, lcp_candidate) = paint_timing_handler.mark_paint_timing(
@@ -2112,6 +2393,11 @@ impl LayoutThread {
         self.need_new_stacking_context_tree.set(false);
         self.need_new_display_list.set(false);
         self.pending_script_scroll_updates.borrow_mut().clear();
+        self.pending_dynamic_properties.borrow_mut().clear();
+        self.animated_opacity_nodes.borrow_mut().clear();
+        self.animated_background_color_nodes.borrow_mut().clear();
+        self.scrollable_overflow_dirty_from_dynamic_transform
+            .set(false);
 
         // If the last display list was also empty a new one is not necessary.
         if self.last_display_list_was_empty.get() {

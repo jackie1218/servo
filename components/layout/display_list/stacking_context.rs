@@ -14,6 +14,7 @@ use paint_api::display_list::{
     AxesScrollSensitivity, PaintDisplayListInfo, ReferenceFrameNodeInfo, ScrollType,
     ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction,
 };
+use rustc_hash::FxHashMap;
 use servo_base::id::ScrollTreeNodeId;
 use servo_base::print_tree::PrintTree;
 use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
@@ -54,6 +55,59 @@ use crate::geom::{
 };
 use crate::style_ext::{ComputedValuesExt, TransformExt};
 
+pub(crate) const DYNAMIC_PROP_TAG_TRANSFORM: u8 = 0;
+pub(crate) const DYNAMIC_PROP_TAG_OPACITY: u8 = 1;
+pub(crate) const DYNAMIC_PROP_TAG_BACKGROUND_COLOR: u8 = 2;
+
+/// Allocate a collision-free WebRender [`wr::PropertyBindingKey`] ID for an element's
+/// dynamic property (`transform`, `opacity`, or `background-color`).
+///
+/// Bit layout (64 bits, disjoint from pinch-zoom/caret `00` and scrollbars `10`):
+/// - bits 62..63: `01` (`1 << 62`)
+/// - bits 32..61 (30 bits): `(pipeline_id.0 & 0x7FFF) << 15 | (pipeline_id.1 & 0x7FFF)`
+/// - bits 2..31 (30 bits): `slot_id & 0x3FFF_FFFF`
+/// - bits 0..1 (2 bits): `prop_tag & 0x3`
+#[inline]
+pub(crate) fn dynamic_property_key_id(
+    pipeline_id: wr::PipelineId,
+    slot_id: u32,
+    prop_tag: u8,
+) -> u64 {
+    let pipe_bits =
+        (((pipeline_id.0 as u64) & 0x7FFF) << 15) | ((pipeline_id.1 as u64) & 0x7FFF);
+    let slot_bits = (slot_id as u64) & 0x3FFF_FFFF;
+    let tag_bits = (prop_tag as u64) & 0x3;
+    (1u64 << 62) | (pipe_bits << 32) | (slot_bits << 2) | tag_bits
+}
+
+#[derive(Clone, Copy, Debug, MallocSizeOf)]
+pub(crate) struct DynamicTransformBinding {
+    pub scroll_tree_node_id: ScrollTreeNodeId,
+    pub key: wr::PropertyBindingKey<LayoutTransform>,
+    /// True if the containing block's nearest scrollable ancestor can display scrollbars
+    /// (`overflow: auto | scroll`, or a user-scrollable root viewport), meaning a transform
+    /// change on this element could affect visible scrollbar geometry.
+    pub has_scrollable_overflow_ancestor: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, MallocSizeOf)]
+pub(crate) struct DynamicNodeBindings {
+    /// Stable slot index for this [`OpaqueNode`] within the [`StackingContextTree`].
+    pub slot_id: u32,
+    /// Transform reference frame binding, if this node's primary box established one.
+    pub transform: Option<DynamicTransformBinding>,
+    /// Opacity binding key emitted into the latest WebRender display list, if any.
+    #[ignore_malloc_size_of = "Primitive Copy WebRender PropertyBindingKey<f32>"]
+    pub opacity_key: Option<wr::PropertyBindingKey<f32>>,
+    /// Solid background-color binding key emitted into the latest WebRender display list, if any.
+    pub background_color_key: Option<wr::PropertyBindingKey<wr::ColorF>>,
+    /// Set if multiple primary fragments for the same [`OpaqueNode`] would collide on the
+    /// same property, forcing a conservative fallback to full rebuild.
+    pub ambiguous_transform: bool,
+    pub ambiguous_opacity: bool,
+    pub ambiguous_background_color: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct ContainingBlock {
     /// The SpatialId of the spatial node that contains the children
@@ -80,6 +134,11 @@ pub(crate) struct ContainingBlock {
 
     /// Whether current containing block established a scroll frame.
     established_scroll_frame: bool,
+
+    /// Whether transforming a descendant within this containing block can propagate
+    /// scrollable overflow to a user-scrollable container (`overflow: auto | scroll` or
+    /// scrollable viewport).
+    scroll_container_can_show_scrollbars: bool,
 }
 
 impl ContainingBlock {
@@ -90,6 +149,7 @@ impl ContainingBlock {
         clip_id: ClipId,
         accumulated_reference_frame_offset: PhysicalVec<Au>,
         established_scroll_frame: bool,
+        scroll_container_can_show_scrollbars: bool,
     ) -> Self {
         ContainingBlock {
             scroll_node_id,
@@ -98,6 +158,7 @@ impl ContainingBlock {
             rect,
             accumulated_reference_frame_offset,
             established_scroll_frame,
+            scroll_container_can_show_scrollbars,
         }
     }
 
@@ -194,6 +255,14 @@ pub(crate) struct StackingContextTree {
     /// for things like `overflow`. More clips may be created later during WebRender
     /// display list construction, but they are never added here.
     pub clip_store: StackingContextTreeClipStore,
+
+    /// Per-DOM-node WebRender dynamic property bindings (`transform`, `opacity`,
+    /// `background-color`) registered during stacking context tree and display list
+    /// construction, enabling zero-display-list `DynamicProperties` updates.
+    pub dynamic_bindings: FxHashMap<OpaqueNode, DynamicNodeBindings>,
+
+    /// Monotonic slot allocator for `dynamic_bindings` within this [`StackingContextTree`].
+    pub(crate) next_dynamic_slot_id: u32,
 }
 
 impl StackingContextTree {
@@ -223,6 +292,14 @@ impl StackingContextTree {
         );
 
         let root_scroll_node_id = paint_info.root_scroll_node_id;
+        let viewport_can_show_scrollbars = fragment_tree
+            .viewport_scroll_sensitivity
+            .x
+            .contains(ScrollType::InputEvents) ||
+            fragment_tree
+                .viewport_scroll_sensitivity
+                .y
+                .contains(ScrollType::InputEvents);
         let cb_for_non_fixed_descendants = ContainingBlock::new(
             fragment_tree.initial_containing_block,
             root_scroll_node_id,
@@ -230,6 +307,7 @@ impl StackingContextTree {
             ClipId::INVALID,
             PhysicalVec::zero(),
             true,
+            viewport_can_show_scrollbars,
         );
         let cb_for_fixed_descendants = ContainingBlock::new(
             fragment_tree.initial_containing_block,
@@ -237,6 +315,7 @@ impl StackingContextTree {
             None,
             ClipId::INVALID,
             PhysicalVec::zero(),
+            false,
             false,
         );
 
@@ -258,6 +337,8 @@ impl StackingContextTree {
             root_stacking_context: StackingContext::root(root_scroll_node_id),
             paint_info,
             clip_store: Default::default(),
+            dynamic_bindings: FxHashMap::default(),
+            next_dynamic_slot_id: 0,
         };
 
         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
@@ -289,6 +370,32 @@ impl StackingContextTree {
         stacking_context_tree
     }
 
+    pub(crate) fn alloc_dynamic_slot_for_node(&mut self, node: OpaqueNode) -> u32 {
+        if let Some(entry) = self.dynamic_bindings.get(&node) {
+            return entry.slot_id;
+        }
+        let slot_id = self.next_dynamic_slot_id;
+        self.next_dynamic_slot_id = self.next_dynamic_slot_id.wrapping_add(1);
+        self.dynamic_bindings.insert(
+            node,
+            DynamicNodeBindings {
+                slot_id,
+                ..Default::default()
+            },
+        );
+        slot_id
+    }
+
+    pub(crate) fn clear_display_list_bindings(&mut self) {
+        for entry in self.dynamic_bindings.values_mut() {
+            entry.opacity_key = None;
+            entry.background_color_key = None;
+            entry.ambiguous_opacity = false;
+            entry.ambiguous_background_color = false;
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
     fn push_reference_frame(
         &mut self,
         origin: LayoutPoint,
@@ -297,6 +404,7 @@ impl StackingContextTree {
         transform_style: wr::TransformStyle,
         transform: LayoutTransform,
         kind: wr::ReferenceFrameKind,
+        transform_binding_key: Option<wr::PropertyBindingKey<LayoutTransform>>,
     ) -> ScrollTreeNodeId {
         self.paint_info.scroll_tree.add_scroll_tree_node(
             Some(parent_scroll_node_id),
@@ -306,6 +414,7 @@ impl StackingContextTree {
                 transform_style,
                 transform: transform.into(),
                 kind,
+                transform_binding_key,
             }),
         )
     }
@@ -405,10 +514,20 @@ pub(crate) struct FragmentTextDecoration {
 
 #[derive(Clone, Default, MallocSizeOf, Debug)]
 pub(crate) struct FragmentTextDecorations(
-    #[conditional_malloc_size_of] pub Rc<Vec<FragmentTextDecoration>>,
+    #[conditional_malloc_size_of] pub Option<Rc<Vec<FragmentTextDecoration>>>,
 );
 
 impl FragmentTextDecorations {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.as_ref().is_none_or(|decorations| decorations.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[FragmentTextDecoration] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+
     pub(crate) fn for_child(&self, child: &BoxFragmentWithStyle) -> Self {
         // Text decorations are not propagated to atomic inline-level descendants.
         // From https://drafts.csswg.org/css2/#lining-striking-props:
@@ -443,9 +562,9 @@ impl FragmentTextDecorations {
             }),
         };
 
-        let mut new_vector = (*self.0).clone();
+        let mut new_vector = self.0.as_deref().cloned().unwrap_or_default();
         new_vector.push(new_text_decoration);
-        Self(Rc::new(new_vector))
+        Self(Some(Rc::new(new_vector)))
     }
 }
 
@@ -773,6 +892,21 @@ impl BoxFragment {
             )
             .origin
             .to_webrender();
+
+        let primary_node = self
+            .base
+            .tag
+            .filter(|tag| tag.pseudo_element_chain.is_empty())
+            .map(|tag| tag.node);
+        let transform_binding_key = primary_node.map(|node| {
+            let slot_id = stacking_context_tree.alloc_dynamic_slot_for_node(node);
+            wr::PropertyBindingKey::new(dynamic_property_key_id(
+                stacking_context_tree.paint_info.pipeline_id,
+                slot_id,
+                DYNAMIC_PROP_TAG_TRANSFORM,
+            ))
+        });
+
         let new_spatial_id = stacking_context_tree.push_reference_frame(
             reference_frame_data.origin.to_webrender(),
             frame_origin_for_query,
@@ -782,7 +916,25 @@ impl BoxFragment {
             style.used_transform_style(self.base.flags).to_webrender(),
             reference_frame_data.transform,
             reference_frame_data.kind,
+            transform_binding_key,
         );
+
+        if let (Some(node), Some(key)) = (primary_node, transform_binding_key) {
+            let entry = stacking_context_tree
+                .dynamic_bindings
+                .get_mut(&node)
+                .expect("slot was just allocated");
+            if entry.transform.is_some() {
+                entry.ambiguous_transform = true;
+            } else {
+                entry.transform = Some(DynamicTransformBinding {
+                    scroll_tree_node_id: new_spatial_id,
+                    key,
+                    has_scrollable_overflow_ancestor: containing_block
+                        .scroll_container_can_show_scrollbars,
+                });
+            }
+        }
 
         // WebRender reference frames establish a new coordinate system at their
         // origin (the border box of the fragment). We need to ensure that any
@@ -802,6 +954,7 @@ impl BoxFragment {
             ClipId::INVALID,
             containing_block.accumulated_reference_frame_offset + reference_frame_offset,
             false,
+            containing_block.scroll_container_can_show_scrollbars,
         );
         let new_containing_block_info =
             containing_block_info.new_for_non_absolute_descendants(&adjusted_containing_block);
@@ -980,6 +1133,20 @@ impl BoxFragmentWithStyle<'_> {
             established_scroll_frame,
         );
 
+        let overflow = style.effective_overflow(self.base.flags);
+        let child_scroll_container_can_show_scrollbars =
+            if matches!(overflow.x, ComputedOverflow::Auto | ComputedOverflow::Scroll) ||
+                matches!(overflow.y, ComputedOverflow::Auto | ComputedOverflow::Scroll)
+            {
+                true
+            } else if matches!(overflow.x, ComputedOverflow::Hidden | ComputedOverflow::Clip) &&
+                matches!(overflow.y, ComputedOverflow::Hidden | ComputedOverflow::Clip)
+            {
+                false
+            } else {
+                containing_block.scroll_container_can_show_scrollbars
+            };
+
         let content_rect = self
             .content_rect()
             .translate(containing_block.rect.origin.to_vector());
@@ -990,6 +1157,7 @@ impl BoxFragmentWithStyle<'_> {
             new_clip_id,
             containing_block.accumulated_reference_frame_offset,
             established_scroll_frame,
+            child_scroll_container_can_show_scrollbars,
         );
 
         // Create a new `ContainingBlockInfo` for descendants depending on
@@ -1066,6 +1234,7 @@ impl BoxFragmentWithStyle<'_> {
             wr::ReferenceFrameKind::Perspective {
                 scrolling_relative_to,
             },
+            None, /* transform_binding_key */
         ))
     }
 

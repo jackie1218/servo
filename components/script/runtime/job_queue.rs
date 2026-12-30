@@ -12,9 +12,10 @@ use std::ptr::NonNull;
 use js::context::JSContext;
 use js::glue::{CreateJobQueue, DeleteJobQueue, JobQueueTraps, RustJobQueue};
 use js::jsapi::{
-    GetExecutionGlobalFromJSMicroTask, GetPromiseUserInputEventHandlingState, IsJSMicroTask,
-    JSContext as RawJSContext, JSTracer, MaybeGetPromiseFromJSMicroTask, MutableHandleObject,
-    PromiseUserInputEventHandlingState, ToMaybeWrappedJSMicroTask,
+    GetExecutionGlobalFromJSMicroTask, GetPromiseUserInputEventHandlingState,
+    GetScriptedCallerGlobal, IsJSMicroTask, JSContext as RawJSContext, JSTracer,
+    MaybeGetPromiseFromJSMicroTask, MutableHandleObject, PromiseUserInputEventHandlingState,
+    ToMaybeWrappedJSMicroTask,
 };
 use js::jsval::{JSVal, PrivateValue};
 use js::panic::wrap_panic;
@@ -25,18 +26,17 @@ use js::rust::wrappers2::{
 };
 use malloc_size_of::MallocSizeOf;
 use script_bindings::callback::TracedCallback;
-use script_bindings::reflector::DomObject as _;
 use script_bindings::root::Dom;
-use script_bindings::settings_stack::{run_a_callback, run_a_script};
 
 use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::VoidFunctionBinding::VoidFunction;
 use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::settings_stack;
 use crate::dom::globalscope::GlobalScope;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::notify_about_rejected_promises;
-use crate::{DomTypeHolder, JSTraceable};
+use crate::JSTraceable;
 
 pub(crate) static JOB_QUEUE_TRAPS: JobQueueTraps = JobQueueTraps {
     getHostDefinedData: Some(get_host_defined_data),
@@ -107,15 +107,20 @@ unsafe extern "C" fn get_host_defined_data(
 #[allow(unsafe_code)]
 /// <https://searchfox.org/firefox-main/rev/446c6e609dbd7c355c2fb27209dfe4833211991f/xpcom/base/CycleCollectedJSContext.cpp#199>
 unsafe extern "C" fn get_host_defined_global(
-    _cx: *mut RawJSContext,
+    cx: *mut RawJSContext,
     out: MutableHandleObject,
 ) -> bool {
-    wrap_panic(&mut || {
-        let Some(incumbent_global) = GlobalScope::incumbent() else {
-            return;
-        };
+    let global = unsafe { GetScriptedCallerGlobal(cx) };
+    if !global.is_null() {
+        out.set(global);
+        return true;
+    }
 
-        out.set(incumbent_global.reflector().get_jsobject().get());
+    wrap_panic(&mut || {
+        let global = settings_stack::incumbent_global_jsobject_from_stack();
+        if !global.is_null() {
+            out.set(global);
+        }
     });
 
     true
@@ -208,6 +213,16 @@ pub(crate) fn job_queue_microtask_checkpoint(
     cx: &mut JSContext,
     globalscopes: Vec<DomRoot<GlobalScope>>,
 ) {
+    struct DrainingGuard(*mut RustJobQueue);
+    impl Drop for DrainingGuard {
+        fn drop(&mut self) {
+            // Step 7. Set the event loop's performing a microtask checkpoint to false.
+            unsafe {
+                (*self.0).draining = false;
+            }
+        }
+    }
+
     let job_queue: *mut RustJobQueue = unsafe { GetJobQueue(cx) } as _;
     // Step 1. If the event loop's performing a microtask checkpoint is true, then return.
     if unsafe { (*job_queue).draining } {
@@ -218,6 +233,7 @@ pub(crate) fn job_queue_microtask_checkpoint(
     unsafe {
         (*job_queue).draining = true;
     }
+    let _draining_guard = DrainingGuard(job_queue);
 
     debug!("Now performing a microtask checkpoint");
 
@@ -225,20 +241,30 @@ pub(crate) fn job_queue_microtask_checkpoint(
     rooted!(&in(cx) let mut js_micro_task: *mut js::jsapi::JSMicroTask);
     rooted!(&in(cx) let mut execution_global: *mut js::jsapi::JSObject);
     rooted!(&in(cx) let mut incumbent_global: *mut js::jsapi::JSObject);
+    rooted!(&in(cx) let mut batch_execution_global: *mut js::jsapi::JSObject);
+    rooted!(&in(cx) let mut batch_incumbent_global: *mut js::jsapi::JSObject);
     rooted!(&in(cx) let mut data: *mut js::jsapi::JSObject);
+
+    let mut has_dequeued_task = false;
 
     // Step 3. While the event loop's microtask queue is not empty:
     // based on https://spidermonkey.dev/blog/2026/01/15/job-responsibility.html#running-micro-tasks
     // and https://searchfox.org/firefox-main/rev/7ae92e67d094086cd3e09918ec94b6278a948535/xpcom/base/CycleCollectedJSContext.cpp#1176
     // and its helper functions
-    while unsafe { HasAnyMicroTasks(cx) } {
-        unsafe { JS_DequeueNextMicroTask(cx, generic_task.handle_mut()) };
+    loop {
+        if !has_dequeued_task {
+            if !unsafe { HasAnyMicroTasks(cx) } {
+                break;
+            }
+            unsafe { JS_DequeueNextMicroTask(cx, generic_task.handle_mut()) };
 
-        // Notify the JS engine if the queue is now empty, enabling optimizations
-        // like skipping await microtask creation for resolved promises.
-        if !unsafe { HasAnyMicroTasks(cx) } {
-            unsafe { JobQueueIsEmpty(cx) };
+            // Notify the JS engine if the queue is now empty, enabling optimizations
+            // like skipping await microtask creation for resolved promises.
+            if !unsafe { HasAnyMicroTasks(cx) } {
+                unsafe { JobQueueIsEmpty(cx) };
+            }
         }
+        has_dequeued_task = false;
 
         // https://searchfox.org/firefox-main/rev/50691777d300fffc7d1f7844b59769109bc76f3e/xpcom/base/CycleCollectedJSContext.cpp#916
         if !unsafe { IsJSMicroTask(generic_task.as_ptr()) } {
@@ -266,32 +292,89 @@ pub(crate) fn job_queue_microtask_checkpoint(
             continue;
         }
 
-        let interaction = if let Some(promise) =
-            NonNull::new(unsafe { MaybeGetPromiseFromJSMicroTask(js_micro_task.get()) })
+        batch_execution_global.set(execution_global.get());
+        batch_incumbent_global.set(incumbent_global.get());
+
+        // Coalesce consecutive JS microtasks sharing the same
+        // `(execution_global, incumbent_global)` pair into one `SETTINGS_STACK`
+        // scope and one `AutoRealm` (avoiding per-microtask `DomRoot` rooting,
+        // realm enter/leave, `HideScriptedCaller`/`UnhideScriptedCaller`, and
+        // redundant re-entrant checkpoint checks).
         {
-            unsafe { GetPromiseUserInputEventHandlingState(promise.as_ptr()) }
-        } else {
-            PromiseUserInputEventHandlingState::DontCare
-        };
-        let _maybe_user_interacting_guard =
-            if interaction == PromiseUserInputEventHandlingState::HadUserInteractionAtCreation {
-                Some(ScriptThread::user_interacting_guard())
-            } else {
-                None
+            let _settings_guard = unsafe {
+                settings_stack::enter_microtask_settings_scope(
+                    cx.raw_cx(),
+                    batch_execution_global.get(),
+                    batch_incumbent_global.get(),
+                )
             };
-        let global_scope = unsafe { GlobalScope::from_object(execution_global.get()) };
-        run_a_script::<DomTypeHolder, _, _>(cx, &global_scope, |cx| {
-            let mut r = || {
-                let mut realm = AutoRealm::new_from_handle(cx, execution_global.handle());
-                let _ = unsafe { RunJSMicroTask(&mut realm, js_micro_task.handle()) };
-            };
-            if incumbent_global.get().is_null() {
-                r();
-            } else {
-                let global_scope = unsafe { GlobalScope::from_object(incumbent_global.get()) };
-                run_a_callback::<DomTypeHolder, _>(&global_scope, r);
+            let mut realm = AutoRealm::new_from_handle(cx, batch_execution_global.handle());
+
+            loop {
+                {
+                    let interaction = if let Some(promise) = NonNull::new(unsafe {
+                        MaybeGetPromiseFromJSMicroTask(js_micro_task.get())
+                    }) {
+                        unsafe { GetPromiseUserInputEventHandlingState(promise.as_ptr()) }
+                    } else {
+                        PromiseUserInputEventHandlingState::DontCare
+                    };
+                    let _maybe_user_interacting_guard = if interaction ==
+                        PromiseUserInputEventHandlingState::HadUserInteractionAtCreation
+                    {
+                        Some(ScriptThread::user_interacting_guard())
+                    } else {
+                        None
+                    };
+                    let _ = unsafe { RunJSMicroTask(&mut realm, js_micro_task.handle()) };
+                }
+
+                let next_matches = loop {
+                    if !unsafe { HasAnyMicroTasks(&realm) } {
+                        break false;
+                    }
+                    unsafe { JS_DequeueNextMicroTask(&realm, generic_task.handle_mut()) };
+                    if !unsafe { HasAnyMicroTasks(&realm) } {
+                        unsafe { JobQueueIsEmpty(&realm) };
+                    }
+
+                    if !unsafe { IsJSMicroTask(generic_task.as_ptr()) } {
+                        has_dequeued_task = true;
+                        break false;
+                    }
+
+                    js_micro_task
+                        .set(unsafe { ToMaybeWrappedJSMicroTask(generic_task.as_ptr()) });
+                    execution_global
+                        .set(unsafe { GetExecutionGlobalFromJSMicroTask(js_micro_task.get()) });
+                    if execution_global.get().is_null() {
+                        continue;
+                    }
+                    if !unsafe {
+                        MaybeGetHostDefinedDataFromJSMicroTask(
+                            js_micro_task.get(),
+                            incumbent_global.handle_mut(),
+                            data.handle_mut(),
+                        )
+                    } {
+                        continue;
+                    }
+
+                    if execution_global.get() == batch_execution_global.get() &&
+                        incumbent_global.get() == batch_incumbent_global.get()
+                    {
+                        break true;
+                    }
+
+                    has_dequeued_task = true;
+                    break false;
+                };
+
+                if !next_matches {
+                    break;
+                }
             }
-        });
+        }
     }
 
     // Step 4. For each environment settings object settingsObject whose responsible
@@ -315,10 +398,7 @@ pub(crate) fn job_queue_microtask_checkpoint(
     // Step 6. Perform ClearKeptObjects().
     unsafe { js::rust::wrappers2::ClearKeptObjects(cx) };
 
-    // Step 7. Set the event loop's performing a microtask checkpoint to false.
-    unsafe {
-        (*job_queue).draining = false;
-    }
+    // Step 7 is performed by `_draining_guard` on drop.
     // TODO: Step 8. Record timing info for microtask checkpoint.
 }
 

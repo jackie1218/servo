@@ -9,6 +9,7 @@
 use crossbeam_channel::Sender;
 use euclid::default::Size2D;
 use profile_traits::mem::ReportsChan;
+use servo_base::id::PainterId;
 
 use crate::canvas::CanvasId;
 
@@ -20,6 +21,7 @@ pub enum ConstellationCanvasMsg {
     Create {
         sender: Sender<Option<CanvasId>>,
         size: Size2D<u64>,
+        painter_id: Option<PainterId>,
     },
     CollectMemoryReport(ReportsChan),
     Exit(Sender<()>),

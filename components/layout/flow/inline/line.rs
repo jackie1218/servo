@@ -732,6 +732,7 @@ impl LineItemLayout<'_, '_> {
                     character_range_in_dom_node: text_item.character_range_in_dom_node,
                     is_empty_for_text_cursor: text_item.is_empty_for_text_cursor,
                     synthetic_oblique: text_item.font.synthetic_oblique(),
+                    cached_glyph_run: Default::default(),
                 })),
                 content_rect,
             ));

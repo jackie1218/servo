@@ -31,7 +31,7 @@ use js::context::{JSContext, NoGC};
 use markup5ever::TokenizerResult;
 use mime::{self, Mime};
 use net_traits::mime_classifier::{ApacheBugFlag, MediaType, MimeClassifier, NoSniffFlag};
-use net_traits::policy_container::PolicyContainer;
+use net_traits::policy_container::{EmbedderPolicy, OpenerPolicy, PolicyContainer};
 use net_traits::response::RedirectTaint;
 use net_traits::{
     FetchMetadata, LoadContext, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
@@ -63,6 +63,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
     ShadowRootMode, SlotAssignmentMode,
 };
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::inheritance::{
     Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId, SVGElementTypeId,
     SVGGraphicsElementTypeId,
@@ -107,6 +108,7 @@ use crate::dom::security::xframeoptions::check_a_navigation_response_adherence_t
 use crate::dom::shadowroot::IsUserAgentWidget;
 use crate::dom::text::Text;
 use crate::dom::types::{HTMLElement, HTMLMediaElement, HTMLOptionElement};
+use crate::dom::window::Window;
 use crate::event_loop::document_loader::LoadType;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::realms::enter_auto_realm;
@@ -1109,9 +1111,12 @@ impl ParserContext {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#creating-a-policy-container-from-a-fetch-response>
-    fn create_policy_container_from_fetch_response(metadata: &Metadata) -> PolicyContainer {
-        // TODO Step 1. If response's URL's scheme is "blob", then return a clone of response's
-        // URL's blob URL entry's environment's policy container.
+    fn create_policy_container_from_fetch_response(&self, metadata: &Metadata) -> PolicyContainer {
+        // Step 1. If response's URL's scheme is "blob" (or local schemes such as about:srcdoc /
+        // about:blank), inherit the initiator's policy container.
+        if metadata.final_url.is_local_scheme() {
+            return (*self.navigation_params.policy_container).clone();
+        }
 
         // Step 2. Let result be a new policy container.
         // TODO Step 6. Parse Integrity-Policy headers with response and result.
@@ -1119,10 +1124,10 @@ impl ParserContext {
         PolicyContainer {
             // Step 3. Set result's CSP list to the result of parsing a response's Content Security Policies given response.
             csp_list: parse_csp_list_from_metadata(&metadata.headers),
-            // TODO Step 4. If environment is non-null, then set result's embedder policy to the
-            // result of obtaining an embedder policy given response and environment.
-            // Otherwise, set it to "unsafe-none".
-            embedder_policy: Default::default(),
+            // Step 4. Set result's embedder policy to the result of obtaining an embedder policy.
+            embedder_policy: EmbedderPolicy::parse_header_for_response(&metadata.headers),
+            // Cross-Origin-Opener-Policy header.
+            opener_policy: OpenerPolicy::parse_header_for_response(&metadata.headers),
             // Step 5. Set result's referrer policy to the result of parsing the `Referrer-Policy` header given response. [REFERRERPOLICY]
             referrer_policy: ReferrerPolicy::parse_header_for_response(&metadata.headers),
         }
@@ -1528,7 +1533,7 @@ impl ParserContext {
         // Step 21.9. Set responsePolicyContainer to the result of creating a
         // policy container from a fetch response given response and request's
         // reserved client.
-        let policy_container = Self::create_policy_container_from_fetch_response(&metadata);
+        let mut policy_container = self.create_policy_container_from_fetch_response(&metadata);
         let endpoints_list =
             ReportingEndpoint::parse_reporting_endpoints_header(&self.url, &metadata.headers);
         let link_headers = extract_links_from_headers(&metadata.headers);
@@ -1559,6 +1564,41 @@ impl ParserContext {
             self.source_origin.clone(),
         );
 
+        let is_trustworthy =
+            GlobalScope::is_trustworthy_origin_for_cross_origin_isolation(origin.immutable());
+        let is_cross_origin_isolated = if error.is_some() || !is_trustworthy {
+            false
+        } else if let Some(parent_pipeline_id) = self.parent_info {
+            // Nested browsing context (iframe): inherits cross-origin isolation from a
+            // same-origin cross-origin-isolated parent when either a local scheme
+            // (about:blank / about:srcdoc / blob:) or served with a compatible COEP header.
+            if let Some(parent_window) = ScriptThread::find_window(parent_pipeline_id) {
+                let parent_coi = parent_window.as_global_scope().cross_origin_isolated();
+                let same_origin = origin.same_origin(&parent_window.origin());
+                let coep_ok = metadata.final_url.is_local_scheme() ||
+                    policy_container
+                        .embedder_policy
+                        .value
+                        .is_cross_origin_isolated_compatible();
+                if parent_coi && same_origin && coep_ok {
+                    let parent_opener_policy =
+                        parent_window.Document().policy_container().opener_policy;
+                    policy_container.set_opener_policy(parent_opener_policy);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            policy_container.satisfies_cross_origin_isolation()
+        };
+
+        let _pending_coi_guard = Window::enter_pending_cross_origin_isolated(
+            self.pipeline_id,
+            is_cross_origin_isolated,
+        );
         let Some(document) = script_thread.handle_page_headers_available(
             cx,
             self.webview_id,
@@ -1569,6 +1609,7 @@ impl ParserContext {
         ) else {
             return;
         };
+        drop(_pending_coi_guard);
 
         self.document = Some(Trusted::new(&*document));
 
@@ -1582,6 +1623,9 @@ impl ParserContext {
         let mut realm = enter_auto_realm(cx, &*document);
         let cx = &mut realm;
         let window = document.window();
+        window
+            .as_global_scope()
+            .set_cross_origin_isolated(is_cross_origin_isolated);
 
         // https://html.spec.whatwg.org/multipage/#attempt-to-populate-the-history-entry%27s-document
         // Step 4. Otherwise, if any of the following are true:
@@ -1617,6 +1661,7 @@ impl ParserContext {
             error = Some(NetworkError::ContentSecurityPolicy);
             // Step 4.2. Make document unsalvageable given entry's document state's document and "navigation-failure".
             document.make_document_unsalvageable();
+            window.as_global_scope().set_cross_origin_isolated(false);
             // Step 4.3. Set saveExtraDocumentState to false.
             // TODO
             // Step 4.4. If navigationParams is not null, then:

@@ -29,7 +29,7 @@ use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::{BindContext, ChildrenMutation, Node, NodeTraits, UnbindContext};
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
 #[dom_struct]
@@ -77,6 +77,50 @@ impl SVGElement {
     fn as_element(&self) -> &Element {
         self.upcast::<Element>()
     }
+
+    /// Walk up the flat tree through SVG ancestors starting at `start` and mark any enclosing
+    /// `<svg>` elements dirty for re-serialization without evicting their currently displayed
+    /// rasterized frame.
+    fn mark_enclosing_svgs_dirty_from_node(start: &Node, no_gc: &NoGC, is_text_element: bool) {
+        let check_node = |node: &Node| -> bool {
+            let Some(element) = node.downcast::<Element>() else {
+                return false;
+            };
+            if element.namespace() != &ns!(svg) ||
+                element.local_name() == &local_name!("foreignObject")
+            {
+                return false;
+            }
+            if let Some(svg) = node.downcast::<SVGSVGElement>() {
+                if is_text_element {
+                    svg.mark_subtree_may_have_text();
+                }
+                svg.mark_subtree_dirty(no_gc);
+            }
+            true
+        };
+
+        if !check_node(start) {
+            return;
+        }
+        let mut ancestor = start.parent_in_flat_tree(no_gc).into_parent();
+        while let Some(node) = ancestor {
+            if !check_node(&node) {
+                break;
+            }
+            ancestor = node.parent_in_flat_tree(no_gc).into_parent();
+        }
+    }
+
+    fn notify_enclosing_svg_mutated(&self, no_gc: &NoGC, is_text_element: bool) {
+        if let Some(parent) = self
+            .upcast::<Node>()
+            .parent_in_flat_tree(no_gc)
+            .into_parent()
+        {
+            Self::mark_enclosing_svgs_dirty_from_node(&parent, no_gc, is_text_element);
+        }
+    }
 }
 
 impl VirtualMethods for SVGElement {
@@ -104,6 +148,50 @@ impl VirtualMethods for SVGElement {
                     element.update_nonce_internal_slot(String::new(), cx.no_gc());
                 },
             }
+        }
+
+        // Geometry, transform, gradient, clip-path, and href mutations on SVG descendants do not
+        // always trigger CSS presentational-hint restyles on `<svg>`. Propagate a lightweight
+        // dirty flag up to enclosing `<svg>` element(s) so dynamic SVGs re-serialize cleanly.
+        if !self.is::<SVGSVGElement>() {
+            let unchanged = matches!(
+                mutation,
+                AttributeMutation::Set(Some(old_value)) if &**old_value == &**attr.value()
+            );
+            if !unchanged {
+                self.notify_enclosing_svg_mutated(cx.no_gc(), false);
+            }
+        }
+    }
+
+    fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
+        if let Some(super_type) = self.super_type() {
+            super_type.children_changed(cx, mutation);
+        }
+        if !self.is::<SVGSVGElement>() {
+            self.notify_enclosing_svg_mutated(cx.no_gc(), false);
+        }
+    }
+
+    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
+        if let Some(super_type) = self.super_type() {
+            super_type.bind_to_tree(cx, context);
+        }
+        if context.tree_connected && !self.is::<SVGSVGElement>() {
+            let is_text = matches!(
+                self.as_element().local_name().as_ref(),
+                "text" | "tspan" | "textPath"
+            );
+            self.notify_enclosing_svg_mutated(cx.no_gc(), is_text);
+        }
+    }
+
+    fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext) {
+        if let Some(super_type) = self.super_type() {
+            super_type.unbind_from_tree(cx, context);
+        }
+        if context.tree_connected && !self.is::<SVGSVGElement>() {
+            Self::mark_enclosing_svgs_dirty_from_node(context.parent, cx.no_gc(), false);
         }
     }
 

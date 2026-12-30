@@ -20,6 +20,7 @@ use std::{os, ptr};
 
 use background_hang_monitor_api::ScriptHangAnnotation;
 use js::context::JSContext;
+use js::conversions::{ConversionResult, FromJSValConvertible};
 use js::gc::StackGCVector;
 use js::glue::{
     DispatchablePointer, RUST_js_GetErrorMessage, RegisterScriptEnvironmentPreparer,
@@ -50,6 +51,7 @@ use js::rust::{
     Handle, HandleObject as RustHandleObject, HandleValue, IntoHandle, ParentRuntime,
     Runtime as RustRuntime, Trace,
 };
+use js::typedarray::Uint8Array;
 use malloc_size_of::MallocSizeOfOps;
 use malloc_size_of_derive::MallocSizeOf;
 use profile_traits::mem::{Report, ReportKind};
@@ -64,11 +66,15 @@ use servo_config::pref;
 use servo_url::ServoUrl;
 use style::thread_state::{self, ThreadState};
 
+use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultReaderBinding::{
+    ReadableStreamDefaultReaderMethods, ReadableStreamReadResult,
+};
 use crate::dom::bindings::codegen::Bindings::ResponseBinding::Response_Binding::ResponseMethods;
 use crate::dom::bindings::codegen::Bindings::ResponseBinding::ResponseType as DOMResponseType;
 use crate::dom::bindings::codegen::UnionTypes::TrustedScriptOrString;
 use crate::dom::bindings::conversions::{
-    get_dom_class, private_from_object, root_from_handleobject, root_from_object,
+    ConversionBehavior, get_dom_class, private_from_object, root_from_handleobject,
+    root_from_object,
 };
 use crate::dom::bindings::error::{Error, report_pending_exception, throw_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
@@ -76,7 +82,7 @@ use crate::dom::bindings::refcounted::{
     LivePromiseReferences, Trusted, TrustedPromise, trace_refcounted_objects,
 };
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::trace_roots;
+use crate::dom::bindings::root::{AsHandleValue, Dom, trace_roots};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::utils::DOM_CALLBACKS;
 use crate::dom::bindings::{principals, settings_stack};
@@ -86,8 +92,10 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
+use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::promiserejectionevent::PromiseRejectionEvent;
 use crate::dom::response::Response;
+use crate::dom::stream::readablestreamdefaultreader::ReadableStreamDefaultReader;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::window::Window;
 use crate::engine::handle::current_js_engine_handle;
@@ -454,6 +462,10 @@ unsafe extern "C" fn content_security_policy_allows(
 #[expect(unsafe_code)]
 /// <https://html.spec.whatwg.org/multipage/#notify-about-rejected-promises>
 pub(crate) fn notify_about_rejected_promises(cx: &mut JSContext, global: &GlobalScope) {
+    if global.get_uncaught_rejections().borrow().is_empty() {
+        return;
+    }
+
     // Step 1. Let list be a clone of global's about-to-be-notified rejected promises list.
     let uncaught_rejections: Vec<TrustedPromise> = {
         global
@@ -654,6 +666,7 @@ impl Runtime {
     ) -> Runtime {
         disable_mozjs_broken_avx2_memchr();
 
+        let is_worker = parent.is_some();
         let mut runtime = if let Some(parent) = parent {
             unsafe { RustRuntime::create_with_parent(parent) }
         } else {
@@ -845,7 +858,8 @@ impl Runtime {
             // TODO: handle js.asyncstack.enabled (needs new Spidermonkey)
             // TODO: handle js.throw_on_debugee_would_run (needs new Spidermonkey)
             // TODO: handle js.dump_stack_on_debugee_would_run (needs new Spidermonkey)
-            // TODO: handle js.shared_memory.enabled
+            // `sharedMemoryAndAtomics_` is configured per-realm in `create_global_object`
+            // based on cross-origin isolation (COOP + COEP on trustworthy origins).
             JS_SetGCParameter(
                 cx,
                 JSGCParamKey::JSGC_MAX_BYTES,
@@ -904,7 +918,15 @@ impl Runtime {
             if let Some(val) = in_range(pref!(js_mem_gc_high_frequency_high_limit_mb), 0, 10_000) {
                 JS_SetGCParameter(cx, JSGCParamKey::JSGC_LARGE_HEAP_SIZE_MIN, val as u32);
             }
-            if let Some(val) = in_range(pref!(js_mem_gc_empty_chunk_count_min), 0, 10_000) {
+            // Keep a warm empty chunk pool on the main thread to avoid repeated
+            // mmap/munmap zero-page-fault churn; cap workers at 1 chunk so spawning
+            // many short-lived workers does not pin excess memory.
+            let min_empty_chunks = if is_worker {
+                pref!(js_mem_gc_empty_chunk_count_min).min(1)
+            } else {
+                pref!(js_mem_gc_empty_chunk_count_min)
+            };
+            if let Some(val) = in_range(min_empty_chunks, 0, 10_000) {
                 JS_SetGCParameter(cx, JSGCParamKey::JSGC_MIN_EMPTY_CHUNK_COUNT, val as u32);
             }
             if let Some(val) = in_range(pref!(js_mem_gc_malloc_threshold_base_mb), 0, 10_000) {
@@ -913,14 +935,22 @@ impl Runtime {
             if let Some(val) = in_range(pref!(js_mem_gc_urgent_threshold_mb), 0, 10_000) {
                 JS_SetGCParameter(cx, JSGCParamKey::JSGC_URGENT_THRESHOLD_MB, val as u32);
             }
-            // Start the generational nursery at 4 MB (instead of SpiderMonkey's 256 KB
-            // default) to avoid repeated 256 KB -> 1 MB -> 2 MB -> 4 MB minor GC growth
-            // cycles on fresh iframes and short-lived allocation bursts.
+            // Differentiate generational nursery sizing between main-thread and worker
+            // runtimes while preserving SpiderMonkey's 64 MB default max nursery ceiling:
+            // - Main thread: 4 MB min nursery avoids repeated minor GC growth cycles on
+            //   DOM/JS benchmarks without incurring excessive fresh-iframe zero-page churn.
+            // - Workers: keep SpiderMonkey's 256 KB min nursery so spawning many short-lived
+            //   workers (e.g. bomb-workers) avoids multi-MB mmap/page-fault churn per spawn.
             // `JSGC_PARALLEL_MARKING_ENABLED` is intentionally left disabled because
             // SpiderMonkey parallel marking invokes `JSClass::doTrace` concurrently on
             // helper threads, which is unsound with Servo's non-atomic `DomRefCell::borrow`
             // and `assert_in_script()` checks during tracing.
-            JS_SetGCParameter(cx, JSGCParamKey::JSGC_MIN_NURSERY_BYTES, 4 * 1024 * 1024);
+            let min_nursery_bytes = if is_worker {
+                256 * 1024
+            } else {
+                4 * 1024 * 1024
+            };
+            JS_SetGCParameter(cx, JSGCParamKey::JSGC_MIN_NURSERY_BYTES, min_nursery_bytes);
         }
         Runtime {
             rt: runtime,
@@ -1410,14 +1440,15 @@ unsafe extern "C" fn consume_stream(
             return false;
         }
 
-        let consumer1 = StreamConsumer(consumer);
         let Some(body_stream) = unwrapped_source.body() else {
-            consumer1.stream_end();
+            let stream_consumer = StreamConsumer(consumer);
+            let response_url = unwrapped_source.Url().0;
+            if !response_url.is_empty() && !response_url.contains('\0') {
+                stream_consumer.note_response_urls(Some(response_url), None);
+            }
+            stream_consumer.stream_end();
             return true;
         };
-        let consumer2 = StreamConsumer(consumer);
-        let aborted = Rc::new(Cell::new(false));
-        let aborted2 = aborted.clone();
         let reader = match body_stream.acquire_default_reader(cx) {
             Ok(reader) => reader,
             Err(error) => {
@@ -1426,22 +1457,13 @@ unsafe extern "C" fn consume_stream(
             },
         };
 
-        reader.read_all_bytes(
-            cx,
-            Rc::new(move |_cx, bytes| {
-                if !consumer1.consume_chunk(&bytes) {
-                    aborted.set(true);
-                } else {
-                    consumer1.stream_end();
-                }
-            }),
-            Rc::new(move |_cx, _v| {
-                if aborted2.get() {
-                    return;
-                }
-                consumer2.stream_error(JSErrNum::JSMSG_WASM_ERROR_CONSUMING_RESPONSE);
-            }),
-        );
+        let response_url = unwrapped_source.Url().0;
+        if !response_url.is_empty() && !response_url.contains('\0') {
+            StreamConsumer(consumer).note_response_urls(Some(response_url), None);
+        }
+
+        let consumer_cell = Rc::new(Cell::new(Some(consumer)));
+        pump_wasm_stream(cx, &global, &reader, consumer_cell);
     } else {
         // Step 3 Upon rejection of source, return with reason.
         throw_dom_exception(
@@ -1452,6 +1474,134 @@ unsafe extern "C" fn consume_stream(
         return false;
     }
     true
+}
+
+#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct WasmStreamResolveHandler {
+    reader: Dom<ReadableStreamDefaultReader>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "SpiderMonkey-owned StreamConsumer pointer"]
+    consumer: Rc<Cell<Option<*mut JSStreamConsumer>>>,
+}
+
+impl js::gc::Rootable for WasmStreamResolveHandler {}
+
+impl Callback for WasmStreamResolveHandler {
+    fn callback(&self, cx: &mut CurrentRealm, v: HandleValue) {
+        let Some(raw_consumer) = self.consumer.get() else {
+            return;
+        };
+        let stream_consumer = StreamConsumer(raw_consumer);
+        let cx: &mut JSContext = cx;
+
+        let result = match ReadableStreamReadResult::new(cx, v) {
+            Ok(ConversionResult::Success(result)) => result,
+            _ => {
+                self.consumer.set(None);
+                stream_consumer.stream_error(JSErrNum::JSMSG_WASM_ERROR_CONSUMING_RESPONSE);
+                return;
+            },
+        };
+
+        if result.done == Some(true) {
+            self.consumer.set(None);
+            stream_consumer.stream_end();
+            return;
+        }
+
+        auto_root!(&in(cx) let array = match Uint8Array::from_jsval(
+            cx,
+            result.value.as_handle_value(),
+            (),
+        ) {
+            Ok(ConversionResult::Success(array)) => array,
+            _ => {
+                self.consumer.set(None);
+                stream_consumer.stream_error(JSErrNum::JSMSG_WASM_ERROR_CONSUMING_RESPONSE);
+                return;
+            },
+        });
+
+        let continue_streaming = if array.is_shared() {
+            match Vec::<u8>::from_jsval(
+                cx,
+                result.value.as_handle_value(),
+                ConversionBehavior::EnforceRange,
+            ) {
+                Ok(ConversionResult::Success(chunk_bytes)) => {
+                    if chunk_bytes.is_empty() {
+                        true
+                    } else {
+                        stream_consumer.consume_chunk(&chunk_bytes)
+                    }
+                },
+                _ => {
+                    self.consumer.set(None);
+                    stream_consumer.stream_error(JSErrNum::JSMSG_WASM_ERROR_CONSUMING_RESPONSE);
+                    return;
+                },
+            }
+        } else {
+            let chunk_slice = array.as_slice_safe(cx.no_gc()).unwrap_or(&[]);
+            if chunk_slice.is_empty() {
+                true
+            } else {
+                stream_consumer.consume_chunk(chunk_slice)
+            }
+        };
+
+        if !continue_streaming {
+            // Per JS::StreamConsumer contract, SpiderMonkey destroys the consumer once
+            // consumeChunk() returns false; drop all pointers to it immediately.
+            self.consumer.set(None);
+            return;
+        }
+
+        pump_wasm_stream(
+            cx,
+            &self.reader.global(),
+            &self.reader,
+            self.consumer.clone(),
+        );
+    }
+}
+
+#[derive(Clone, JSTraceable, MallocSizeOf)]
+struct WasmStreamRejectHandler {
+    #[no_trace]
+    #[ignore_malloc_size_of = "SpiderMonkey-owned StreamConsumer pointer"]
+    consumer: Rc<Cell<Option<*mut JSStreamConsumer>>>,
+}
+
+impl Callback for WasmStreamRejectHandler {
+    fn callback(&self, _cx: &mut CurrentRealm, _v: HandleValue) {
+        if let Some(raw_consumer) = self.consumer.take() {
+            StreamConsumer(raw_consumer)
+                .stream_error(JSErrNum::JSMSG_WASM_ERROR_CONSUMING_RESPONSE);
+        }
+    }
+}
+
+fn pump_wasm_stream(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    reader: &ReadableStreamDefaultReader,
+    consumer: Rc<Cell<Option<*mut JSStreamConsumer>>>,
+) {
+    let read_promise = reader.Read(cx);
+    let handler = PromiseNativeHandler::new(
+        cx,
+        global,
+        Some(Box::new(WasmStreamResolveHandler {
+            reader: Dom::from_ref(reader),
+            consumer: consumer.clone(),
+        })),
+        Some(Box::new(WasmStreamRejectHandler { consumer })),
+    );
+    let mut realm = enter_auto_realm(cx, global);
+    let cx = &mut realm.current_realm();
+    read_promise.append_native_handler(cx, &handler);
 }
 
 #[expect(unsafe_code)]

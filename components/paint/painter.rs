@@ -65,6 +65,7 @@ use crate::refresh_driver::{AnimationRefreshDriverObserver, BaseRefreshDriver};
 use crate::render_notifier::RenderNotifier;
 use crate::screenshot::ScreenshotTaker;
 use crate::web_content_animation::WebContentAnimator;
+use crate::webrender_external_images::Canvas2DExternalImages;
 #[cfg(feature = "webgl")]
 use crate::webrender_external_images::WebGLExternalImages;
 use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, WebViewRenderer};
@@ -137,6 +138,10 @@ pub(crate) struct Painter {
 
     /// A counter used to generate new property binding keys for [`WebView`]s.
     property_binding_key_counter: Cell<u64>,
+
+    /// Whether any pipeline has pending dynamic property overrides that have not yet been
+    /// flushed into a WebRender transaction.
+    dynamic_properties_dirty: Cell<bool>,
 }
 
 impl Drop for Painter {
@@ -178,6 +183,16 @@ impl Painter {
             ));
             external_image_handlers.set_handler(image_handler, WebRenderImageHandlerType::WebGl);
         }
+
+        // Set WebRender external image handler for GPU-accelerated Canvas 2D textures.
+        external_image_handlers.set_handler(
+            Box::new(Canvas2DExternalImages::new(
+                rendering_context.clone(),
+                paint.canvas2d_swap_chains(),
+                paint.canvas2d_busy_map(),
+            )),
+            WebRenderImageHandlerType::Canvas2D,
+        );
 
         #[cfg(feature = "webgpu")]
         external_image_handlers.set_handler(
@@ -303,6 +318,7 @@ impl Painter {
                 (*timer_refresh_driver).clone(),
             ),
             property_binding_key_counter: Default::default(),
+            dynamic_properties_dirty: Cell::new(false),
         };
         painter.assert_gl_framebuffer_complete();
         painter.clear_background();
@@ -335,7 +351,8 @@ impl Painter {
             self.web_content_animator.update(&self.webview_renderers) ||
                 need_zoom ||
                 !scroll_offset_updates.is_empty() ||
-                any_scrollbar_dirty;
+                any_scrollbar_dirty ||
+                (self.dynamic_properties_dirty.get() && !self.frame_delayer.has_pending_frames());
         self.maybe_send_scroll_and_dynamic_property_updates_transaction(
             dynamic_properties_updated,
             scroll_offset_updates,
@@ -344,8 +361,8 @@ impl Painter {
         // When a canvas frame is actively delayed waiting on GPU rendering / readback
         // and no WebRender frame is waiting to paint yet, allow the RefreshDriver to
         // dispatch the next animation tick once its frame interval fires. This enables
-        // 1-frame-in-flight WebGPU pipelining (CPU Frame N+1 overlapping GPU Frame N)
-        // while keeping bounded backpressure in `Document`.
+        // 1-frame-in-flight canvas pipelining (CPU Frame N+1 overlapping Frame N) while
+        // keeping bounded backpressure in `Document`, without double-ticking slow non-canvas frames.
         if !self.needs_repaint() &&
             self.frame_delayer.has_pending_frames() &&
             self.animation_callbacks_running() &&
@@ -685,8 +702,10 @@ impl Painter {
     /// and then adds all available dynamic properties (with their current values) to the
     /// transaction. This resets the state of all dynamic WebRender properties.
     fn add_dynamic_properties_to_transaction(&self, transaction: &mut Transaction) {
+        self.dynamic_properties_dirty.set(false);
         transaction.reset_dynamic_properties();
         let mut colors = self.web_content_animator.values(&self.webview_renderers);
+        let mut floats = Vec::new();
         let mut transforms: Vec<_> = self
             .webview_renderers
             .values()
@@ -706,10 +725,15 @@ impl Painter {
                 &mut transforms,
                 &mut colors,
             );
+            for details in webview_renderer.pipelines.values() {
+                details
+                    .dynamic_properties
+                    .collect_into(&mut transforms, &mut floats, &mut colors);
+            }
         }
         transaction.append_dynamic_properties(DynamicProperties {
             transforms,
-            floats: Vec::new(),
+            floats,
             colors,
         });
     }
@@ -1165,6 +1189,7 @@ impl Painter {
             display_list_info.caret_property_binding,
             &self.web_content_animator,
         );
+        details.dynamic_properties.clear();
 
         let mut transaction = Transaction::new();
         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
@@ -1179,6 +1204,22 @@ impl Painter {
         self.send_transaction(transaction);
     }
 
+    pub(crate) fn update_dynamic_properties(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        properties: DynamicProperties,
+    ) {
+        let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
+            return;
+        };
+        let Some(details) = webview_renderer.pipelines.get_mut(&pipeline_id) else {
+            return;
+        };
+        details.dynamic_properties.merge(properties);
+        self.dynamic_properties_dirty.set(true);
+    }
+
     pub(crate) fn generate_frame_for_script(&mut self) {
         // Pair this frame with any canvas delays registered for this rendering update.
         // If canvas images for this frame (or an earlier in-flight frame) are still in flight,
@@ -1190,6 +1231,9 @@ impl Painter {
         };
 
         let mut transaction = Transaction::new();
+        if self.dynamic_properties_dirty.get() {
+            self.add_dynamic_properties_to_transaction(&mut transaction);
+        }
         self.generate_frame(&mut transaction, RenderReasons::SCENE);
         self.send_transaction(transaction);
 
@@ -1266,6 +1310,9 @@ impl Painter {
         }
 
         if let Some(waiting_pipelines) = self.frame_delayer.take_ready_frames() {
+            if self.dynamic_properties_dirty.get() {
+                self.add_dynamic_properties_to_transaction(&mut txn);
+            }
             self.generate_frame(&mut txn, RenderReasons::SCENE);
 
             if !waiting_pipelines.is_empty() {

@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use embedder_traits::UntrustedNodeAddress;
 use euclid::Size2D;
@@ -19,6 +19,7 @@ use net_traits::image_cache::{
 use net_traits::request::InternalRequest;
 use parking_lot::{Mutex, RwLock};
 use pixels::RasterImage;
+use rustc_hash::FxHashMap;
 use script::layout_dom::ServoLayoutNode;
 use servo_base::id::PainterId;
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -30,6 +31,15 @@ use style_traits::DevicePixel;
 use uuid::Uuid;
 use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
+
+/// Retains the most recent valid persistent WebRender [`ImageKey`] per active inline `<svg>`
+/// UUID so animated inline SVGs keep painting their previous frame (instead of flashing blank)
+/// while a newer serialized generation is rasterizing asynchronously.
+/// `SVGSVGElement::unbind_from_tree` rotates the element's UUID after evicting its key, so a
+/// deleted key is never looked up again.
+static LAST_SVG_IMAGE_KEYS: LazyLock<RwLock<FxHashMap<Uuid, ImageKey>>> =
+    LazyLock::new(|| RwLock::new(FxHashMap::default()));
+const MAX_LAST_SVG_IMAGE_KEYS: usize = 4096;
 
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
 
@@ -253,18 +263,32 @@ impl ImageResolver {
         }
     }
 
-    pub(crate) fn rasterize_vector_image(
+    pub(crate) fn rasterize_vector_image_key(
         &self,
         image_id: PendingImageId,
         size: DeviceIntSize,
         node: OpaqueNode,
         svg_id: Option<Uuid>,
-    ) -> Option<RasterImage> {
+    ) -> Option<ImageKey> {
         match self
             .image_cache
             .rasterize_vector_image(image_id, size, svg_id)
         {
-            RasterizationResult::Image(raster_image) => Some(raster_image),
+            RasterizationResult::Image(raster_image) => {
+                let key = raster_image.id;
+                if let (Some(u), Some(image_key)) = (svg_id, key) {
+                    let needs_update =
+                        LAST_SVG_IMAGE_KEYS.read().get(&u).copied() != Some(image_key);
+                    if needs_update {
+                        let mut cache = LAST_SVG_IMAGE_KEYS.write();
+                        if cache.len() >= MAX_LAST_SVG_IMAGE_KEYS {
+                            cache.clear();
+                        }
+                        cache.insert(u, image_key);
+                    }
+                }
+                key
+            },
             RasterizationResult::PendingRasterization => {
                 self.pending_rasterization_images
                     .lock()
@@ -273,7 +297,7 @@ impl ImageResolver {
                         node: node.into(),
                         size,
                     });
-                None
+                svg_id.and_then(|u| LAST_SVG_IMAGE_KEYS.read().get(&u).copied())
             },
             RasterizationResult::InvalidSvgParameters => None,
         }
@@ -289,8 +313,7 @@ impl ImageResolver {
         match image {
             CachedImage::Raster(raster_image) => raster_image.id,
             CachedImage::Vector(vector_image) => node.and_then(|node| {
-                self.rasterize_vector_image(vector_image.id, size, node, vector_image.svg_id)
-                    .and_then(|rasterized_image| rasterized_image.id)
+                self.rasterize_vector_image_key(vector_image.id, size, node, vector_image.svg_id)
             }),
         }
     }

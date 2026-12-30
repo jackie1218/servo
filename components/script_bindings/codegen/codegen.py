@@ -3603,6 +3603,39 @@ class CGWrapGlobalMethod(CGAbstractMethod):
         self.properties = properties
 
     def definition_body(self) -> CGThing:
+        return CGGeneric("""
+    WrapWithSharedMemory::<D>(cx, origin, object, false)
+""")
+
+
+class CGWrapGlobalWithSharedMemoryMethod(CGAbstractMethod):
+    """
+    Class that generates the Foo_Binding::WrapWithSharedMemory function for global interfaces.
+    """
+
+    def __init__(self, descriptor: Descriptor, properties: PropertyArrays) -> None:
+        assert not descriptor.interface.isCallback()
+        assert descriptor.isGlobal()
+        args = [
+            Argument("&mut JSContext", "cx"),
+            Argument("&servo_url::MutableOrigin", "origin"),
+            Argument(f"Box<{descriptor.concreteType}>", "object"),
+            Argument("bool", "shared_memory_and_atomics"),
+        ]
+        retval = f"DomRoot<{descriptor.concreteType}>"
+        CGAbstractMethod.__init__(
+            self,
+            descriptor,
+            "WrapWithSharedMemory",
+            retval,
+            args,
+            pub=True,
+            extra_decorators=["#[cfg_attr(crown, allow(crown::unrooted_must_root))]"],
+            templateArgs=["D: DomTypes"],
+        )
+        self.properties = properties
+
+    def definition_body(self) -> CGThing:
         pairs = [
             ("define_guarded_properties", self.properties.attrs),
             ("define_guarded_methods", self.properties.methods),
@@ -3627,7 +3660,8 @@ class CGWrapGlobalMethod(CGAbstractMethod):
         {TRACE_HOOK_NAME}::<D>,
         obj.handle_mut(),
         origin,
-        {"true" if self.descriptor.useSystemCompartment else "false"});
+        {"true" if self.descriptor.useSystemCompartment else "false"},
+        shared_memory_and_atomics);
     }}
     assert!(!obj.is_null());
 
@@ -8310,6 +8344,8 @@ class CGDescriptor(CGThing):
 
             if descriptor.isGlobal():
                 cgThings.append(CGWrapGlobalMethod(descriptor, properties))
+                cgThings.append(CGWrapGlobalWithSharedMemoryMethod(descriptor, properties))
+                reexports.append("WrapWithSharedMemory")
             else:
                 cgThings.append(CGWrapMethod(descriptor))
             reexports.append("Wrap")
@@ -9089,6 +9125,10 @@ class CGConcreteBindingRoot(CGThing):
                 if len(descriptors) == 1 and d.concrete:
                     if not generic:
                         cgthings += [CGGeneric(f"pub(crate) use self::{firstCap(ifaceName)}_Binding::Wrap;")]
+                        if d.isGlobal():
+                            cgthings += [
+                                CGGeneric(f"pub(crate) use self::{firstCap(ifaceName)}_Binding::WrapWithSharedMemory;")
+                            ]
                     if d.interface.hasInterfaceObject() and d.shouldHaveGetConstructorObjectMethod():
                         cgthings += [
                             CGGeneric(f"""

@@ -223,6 +223,22 @@ impl PaintTimingHandler {
         self.is_document_contentful = true;
     }
 
+    /// Returns `true` if first-paint or first-contentful-paint has not yet been observed.
+    #[inline]
+    pub(crate) fn needs_paintable_or_contentful_tracking(&self) -> bool {
+        !self.is_document_paintable || !self.is_document_contentful
+    }
+
+    #[inline]
+    pub(crate) fn is_document_paintable(&self) -> bool {
+        self.is_document_paintable
+    }
+
+    #[inline]
+    pub(crate) fn is_document_contentful(&self) -> bool {
+        self.is_document_contentful
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn append_image_record(
         &mut self,

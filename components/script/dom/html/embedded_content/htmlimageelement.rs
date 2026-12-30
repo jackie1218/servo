@@ -17,6 +17,7 @@ use layout_api::BoxAreaType;
 use mime::{self, Mime};
 use net_traits::image_cache::{
     Image, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
+    RasterizationResult, VectorImage,
 };
 use net_traits::request::{CorsSettings, Destination, Initiator, RequestId};
 use net_traits::{
@@ -31,6 +32,8 @@ use servo_url::ServoUrl;
 use servo_url::origin::MutableOrigin;
 use style::Atom;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_unsigned_integer};
+use uuid::Uuid;
+use webrender_api::units::DeviceIntSize;
 
 use crate::dom::activation::Activatable;
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
@@ -78,6 +81,12 @@ use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_reques
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::MicrotaskRunnable;
+
+/// Sentinel UUID passed as `svg_id` to `ImageCache::rasterize_vector_image` to request a
+/// synchronous, size-keyed cached rasterization (used by Canvas 2D `drawImage`, `createPattern`,
+/// `createImageBitmap`, WebGL, and WebGPU). Real inline `<svg>` elements always use `Uuid::new_v4()`
+/// which can never equal `Uuid::nil()`.
+const SYNC_VECTOR_RASTERIZE_SENTINEL: Uuid = Uuid::nil();
 
 /// <https://html.spec.whatwg.org/multipage/#img-req-state>
 #[derive(Clone, Copy, Default, JSTraceable, MallocSizeOf)]
@@ -138,6 +147,10 @@ pub(crate) struct HTMLImageElement {
     /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
     #[no_trace]
     lazy_load_resumption_url: DomRefCell<Option<ServoUrl>>,
+    /// Per-element cache of the last rasterized SVG snapshot keyed by `(image_id, size)` so
+    /// repeated `drawImage(svgImg, ...)` calls avoid even an `ImageCache` mutex lookup.
+    #[no_trace]
+    cached_vector_snapshot: DomRefCell<Option<(PendingImageId, DeviceIntSize, Snapshot)>>,
 }
 
 impl HTMLImageElement {
@@ -166,13 +179,110 @@ impl HTMLImageElement {
         self.current_request.borrow().image.clone()
     }
 
-    /// Gets the copy of the raster image data.
-    pub(crate) fn get_raster_image_data(&self) -> Option<Snapshot> {
-        let Some(raster_image) = self.image_data()?.as_raster_image() else {
-            warn!("Vector image is not supported as raster image source");
-            return None;
+    fn vector_rasterization_size(&self, vector_image: &VectorImage) -> Option<DeviceIntSize> {
+        let ratio = vector_image.natural_ratio.filter(|r| r.is_finite() && *r > 0.0);
+        let (w, h) = match (
+            vector_image
+                .natural_width
+                .filter(|w| w.is_finite() && *w > 0.0),
+            vector_image
+                .natural_height
+                .filter(|h| h.is_finite() && *h > 0.0),
+        ) {
+            (Some(w), Some(h)) => (w.round() as i32, h.round() as i32),
+            (Some(w), None) => {
+                let h = ratio.map(|r| (w / r).round() as i32).unwrap_or(150);
+                (w.round() as i32, h)
+            },
+            (None, Some(h)) => {
+                let w = ratio.map(|r| (h * r).round() as i32).unwrap_or(300);
+                (w, h.round() as i32)
+            },
+            (None, None) => {
+                let element = self.upcast::<Element>();
+                let attr_w = element
+                    .get_attribute_string_ref(&local_name!("width"))
+                    .and_then(|v| {
+                        parse_unsigned_integer(v.as_attr_ref().value().as_ref().chars()).ok()
+                    })
+                    .filter(|v| *v > 0);
+                let attr_h = element
+                    .get_attribute_string_ref(&local_name!("height"))
+                    .and_then(|v| {
+                        parse_unsigned_integer(v.as_attr_ref().value().as_ref().chars()).ok()
+                    })
+                    .filter(|v| *v > 0);
+                match (attr_w, attr_h) {
+                    (Some(w), Some(h)) => (w as i32, h as i32),
+                    (Some(w), None) => {
+                        let h = ratio
+                            .map(|r| (w as f32 / r).round().max(1.0) as i32)
+                            .unwrap_or(150);
+                        (w as i32, h)
+                    },
+                    (None, Some(h)) => {
+                        let w = ratio
+                            .map(|r| (h as f32 * r).round().max(1.0) as i32)
+                            .unwrap_or(300);
+                        (w, h as i32)
+                    },
+                    (None, None) => {
+                        let mw = vector_image.metadata.width as i32;
+                        let mh = vector_image.metadata.height as i32;
+                        if mw > 0 && mh > 0 {
+                            (mw, mh)
+                        } else if let Some(r) = ratio {
+                            if r >= 2.0 {
+                                (300, (300.0 / r).round().max(1.0) as i32)
+                            } else {
+                                ((150.0 * r).round().max(1.0) as i32, 150)
+                            }
+                        } else {
+                            (300, 150)
+                        }
+                    },
+                }
+            },
         };
-        Some(raster_image.as_snapshot())
+
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        Some(DeviceIntSize::new(w, h))
+    }
+
+    /// Gets the copy of the raster image data, synchronously rasterizing and caching vector (SVG)
+    /// images via `ImageCache` when needed.
+    pub(crate) fn get_raster_image_data(&self) -> Option<Snapshot> {
+        match self.image_data()? {
+            Image::Raster(raster_image) => Some(raster_image.as_snapshot()),
+            Image::Vector(vector_image) => {
+                let size = self.vector_rasterization_size(&vector_image)?;
+                if let Some((cached_id, cached_size, ref snapshot)) =
+                    *self.cached_vector_snapshot.borrow() &&
+                    cached_id == vector_image.id &&
+                    cached_size == size
+                {
+                    return Some(snapshot.clone());
+                }
+
+                let image_cache = self.owner_window().image_cache();
+                match image_cache.rasterize_vector_image(
+                    vector_image.id,
+                    size,
+                    Some(SYNC_VECTOR_RASTERIZE_SENTINEL),
+                ) {
+                    RasterizationResult::Image(raster_image) => {
+                        let snapshot = raster_image.as_snapshot();
+                        *self.cached_vector_snapshot.borrow_mut() =
+                            Some((vector_image.id, size, snapshot.clone()));
+                        Some(snapshot)
+                    },
+                    RasterizationResult::PendingRasterization |
+                    RasterizationResult::InvalidSvgParameters => None,
+                }
+            },
+        }
     }
 }
 
@@ -1414,6 +1524,7 @@ impl HTMLImageElement {
             image_decode_promises: DomRefCell::new(vec![]),
             line_number: creator.return_line_number(),
             lazy_load_resumption_url: DomRefCell::new(None),
+            cached_vector_snapshot: DomRefCell::new(None),
         }
     }
 

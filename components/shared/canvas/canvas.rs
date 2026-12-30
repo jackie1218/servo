@@ -2,10 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::collections::HashMap;
 use std::default::Default;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::str::FromStr;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use euclid::Angle;
 use euclid::approxeq::ApproxEq;
@@ -29,8 +30,43 @@ const CIRCLE_KAPPA: f64 = 0.5522847498307936;
 /// perform zero heap allocations.
 static EMPTY_BEZ_PATH: LazyLock<Arc<BezPath>> = LazyLock::new(|| Arc::new(BezPath::new()));
 
+/// Lightweight analytic primitive hint tracked alongside [`Path`]'s [`BezPath`].
+///
+/// Enables both the GPU Canvas 2D backend (instanced analytic SDF shaders) and the CPU
+/// `vello_cpu` backend (analytic circular ring expansion bypassing `kurbo::stroke_with`)
+/// to recognize single lines, circular arcs, and pie wedges in O(1). Cleared automatically
+/// on any non-matching path mutation.
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum SimplePathHint {
+    /// A single straight line segment: `moveTo(x0, y0); lineTo(x1, y1)`.
+    Line {
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+    },
+    /// A single unclosed circular arc built on an empty path (`radius > 0`, `rotation == 0`,
+    /// `start_angle` normalized to `[0, TAU)`, `sweep` signed in `[-TAU, TAU]`).
+    CircularArc {
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        start_angle: f64,
+        sweep: f64,
+    },
+    /// A single circular pie wedge (`moveTo(cx, cy); arc(cx, cy, r, ...); [lineTo(cx, cy);] [closePath]`
+    /// or `arc(cx, cy, r, ...); lineTo(cx, cy); [closePath]`). Only valid for `fill()`!
+    PieWedge {
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        start_angle: f64,
+        sweep: f64,
+    },
+}
+
 #[derive(Clone, Debug)]
-pub struct Path(pub Arc<BezPath>);
+pub struct Path(pub Arc<BezPath>, Option<SimplePathHint>);
 
 impl Default for Path {
     fn default() -> Self {
@@ -40,17 +76,17 @@ impl Default for Path {
 
 impl Serialize for Path {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.as_ref().serialize(serializer)
+        (self.0.as_ref(), self.1).serialize(serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for Path {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let bez = BezPath::deserialize(deserializer)?;
+        let (bez, hint) = <(BezPath, Option<SimplePathHint>)>::deserialize(deserializer)?;
         if bez.is_empty() {
             Ok(Self::new())
         } else {
-            Ok(Self(Arc::new(bez)))
+            Ok(Self(Arc::new(bez), hint))
         }
     }
 }
@@ -83,7 +119,7 @@ pub enum RangeError {
 
 impl Path {
     pub fn new() -> Self {
-        Self(Arc::clone(&EMPTY_BEZ_PATH))
+        Self(Arc::clone(&EMPTY_BEZ_PATH), None)
     }
 
     pub fn from_svg(s: &str) -> Self {
@@ -91,13 +127,18 @@ impl Path {
         if bez.is_empty() {
             Self::new()
         } else {
-            Self(Arc::new(bez))
+            Self(Arc::new(bez), None)
         }
     }
 
     #[inline]
     pub fn as_bez_path(&self) -> &BezPath {
         &self.0
+    }
+
+    #[inline]
+    pub fn simple_hint(&self) -> Option<SimplePathHint> {
+        self.1
     }
 
     #[inline]
@@ -109,6 +150,7 @@ impl Path {
     /// and avoiding cloning shared elements when referenced by queued canvas commands.
     #[inline]
     pub fn clear(&mut self) {
+        self.1 = None;
         if let Some(bez) = Arc::get_mut(&mut self.0) {
             bez.truncate(0);
         } else {
@@ -120,8 +162,10 @@ impl Path {
         if other.is_empty() {
             return;
         }
+        let was_empty = self.is_empty();
         let bez = self.make_mut_with_capacity(other.0.elements().len());
         bez.extend(other.0.elements().iter().copied());
+        self.1 = if was_empty { other.1 } else { None };
     }
 
     #[inline]
@@ -146,6 +190,7 @@ impl Path {
         if self.0.elements().is_empty() {
             return;
         }
+        self.1 = None;
         self.make_mut().apply_affine(transform.into());
     }
 
@@ -157,6 +202,7 @@ impl Path {
             // as its first (and only) point,
             // as if the moveTo() method had been called,
             // and must then unset the path's need new subpath flag.
+            self.1 = None;
             self.make_mut().move_to((x, y));
         }
     }
@@ -166,6 +212,11 @@ impl Path {
         // must do nothing if the object's path has no subpaths
         if matches!(self.0.elements().last(), None | Some(PathEl::ClosePath)) {
             return;
+        }
+        // Closing a PieWedge preserves its filled sector geometry; any other primitive
+        // (e.g. a bare CircularArc, whose closePath adds a chord) clears the hint.
+        if !matches!(self.1, Some(SimplePathHint::PieWedge { .. })) {
+            self.1 = None;
         }
         // Otherwise, it must mark the last subpath as closed,
         // create a new subpath whose first point is the same as the previous subpath's first point,
@@ -181,6 +232,7 @@ impl Path {
         }
 
         // Step 2. Create a new subpath with the specified point as its first (and only) point.
+        self.1 = None;
         self.make_mut().move_to((x, y));
     }
 
@@ -191,12 +243,51 @@ impl Path {
             return;
         }
 
+        let next_hint = match (self.0.elements(), self.1) {
+            ([PathEl::MoveTo(p0)], None) => Some(SimplePathHint::Line {
+                x0: p0.x,
+                y0: p0.y,
+                x1: x,
+                y1: y,
+            }),
+            (
+                _,
+                Some(SimplePathHint::CircularArc {
+                    cx,
+                    cy,
+                    radius,
+                    start_angle,
+                    sweep,
+                }),
+            ) if (x - cx).abs() < 1e-6 && (y - cy).abs() < 1e-6 => {
+                Some(SimplePathHint::PieWedge {
+                    cx,
+                    cy,
+                    radius,
+                    start_angle,
+                    sweep,
+                })
+            },
+            (
+                _,
+                Some(
+                    wedge @ SimplePathHint::PieWedge {
+                        cx,
+                        cy,
+                        ..
+                    },
+                ),
+            ) if (x - cx).abs() < 1e-6 && (y - cy).abs() < 1e-6 => Some(wedge),
+            _ => None,
+        };
+
         // Step 2. If the object's path has no subpaths, then ensure there is a subpath for (x, y).
         self.ensure_there_is_a_subpath(x, y);
 
         // Step 3. Otherwise, connect the last point in the subpath to the given point (x, y) using a straight line,
         // and then add the given point (x, y) to the subpath.
         self.make_mut().line_to((x, y));
+        self.1 = next_hint;
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-quadraticcurveto>
@@ -212,6 +303,7 @@ impl Path {
         // 3. Connect the last point in the subpath to the given point (x, y)
         // using a quadratic Bézier curve with control point (cpx, cpy). [BEZIER]
         // 4. Add the given point (x, y) to the subpath.
+        self.1 = None;
         self.make_mut().quad_to((cpx, cpy), (x, y));
     }
 
@@ -234,6 +326,7 @@ impl Path {
         // Step 3. Connect the last point in the subpath to the given point (x, y)
         // using a cubic Bézier curve with control points (cp1x, cp1y) and (cp2x, cp2y). [BEZIER]
         // Step 4. Add the point (x, y) to the subpath.
+        self.1 = None;
         self.make_mut().curve_to((cp1x, cp1y), (cp2x, cp2y), (x, y));
     }
 
@@ -272,6 +365,7 @@ impl Path {
         // or if radius is zero, then add the point (x1, y1) to the subpath,
         // and connect that point to the previous point (x0, y0) by a straight line.
         if ((x0, y0) == (x1, y1)) || ((x1, y1) == (x2, y2)) || radius.approx_eq(&0.0) {
+            self.1 = None;
             self.make_mut().line_to((x1, y1));
             return Ok(());
         }
@@ -281,6 +375,7 @@ impl Path {
         // and connect that point to the previous point (x0, y0) by a straight line.
         let direction = Triangle::from_coords((x0, y0), (x1, y1), (x2, y2)).area();
         if direction.approx_eq(&0.0) {
+            self.1 = None;
             self.make_mut().line_to((x1, y1));
             return Ok(());
         }
@@ -323,6 +418,7 @@ impl Path {
         let angle_start = (tp1.y - cy).atan2(tp1.x - cx);
         let angle_end = (tp2.y - cy).atan2(tp2.x - cx);
 
+        self.1 = None;
         self.make_mut().line_to((tp1.x, tp1.y));
 
         self.arc(cx, cy, radius, angle_start, angle_end, anticlockwise)
@@ -450,6 +546,7 @@ impl Path {
             return;
         }
 
+        self.1 = None;
         let bez = self.make_mut_with_capacity(6);
         // Step 2. Create a new subpath containing just the four points
         // (x, y), (x+w, y), (x+w, y+h), (x, y+h), in that order,
@@ -607,6 +704,7 @@ impl Path {
         if counterclockwise {
             *subpath.make_mut() = subpath.0.reverse_subpaths();
         }
+        self.1 = None;
         let bez = self.make_mut();
         bez.extend(subpath.0.elements().iter().copied());
 
@@ -615,6 +713,37 @@ impl Path {
         bez.move_to((orig_x, orig_y));
 
         Ok(())
+    }
+
+    /// Compute the [`SimplePathHint`] for a circular arc appended onto the current path elements.
+    #[inline]
+    fn circular_arc_hint(
+        &self,
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        start_angle: f64,
+        sweep: f64,
+    ) -> Option<SimplePathHint> {
+        match self.0.elements() {
+            [] => Some(SimplePathHint::CircularArc {
+                cx,
+                cy,
+                radius,
+                start_angle,
+                sweep,
+            }),
+            [PathEl::MoveTo(p)] if (p.x - cx).abs() < 1e-6 && (p.y - cy).abs() < 1e-6 => {
+                Some(SimplePathHint::PieWedge {
+                    cx,
+                    cy,
+                    radius,
+                    start_angle,
+                    sweep,
+                })
+            },
+            _ => None,
+        }
     }
 
     /// Append a full circle as 4 cubic Bézier quarter-arcs using [`CIRCLE_KAPPA`].
@@ -627,6 +756,8 @@ impl Path {
         counterclockwise: bool,
     ) {
         let (cx, cy) = center;
+        let sweep = if counterclockwise { -TAU } else { TAU };
+        let next_hint = self.circular_arc_hint(cx, cy, radius, start_angle, sweep);
         let (sin, cos) = if start_angle == 0.0 {
             (0.0, 1.0)
         } else {
@@ -669,6 +800,59 @@ impl Path {
             (cx + ux - kvx, cy + uy - kvy),
             (cx + ux, cy + uy),
         );
+        self.1 = next_hint;
+    }
+
+    /// Append a partial circular arc directly using minimal trig calls (at most 2 `sin_cos` + 1 `tan`)
+    /// and a tight 0.1px cubic radial error budget (1..4 cubics for all radii <= 366px).
+    fn append_circular_arc(
+        &mut self,
+        center: (f64, f64),
+        radius: f64,
+        start_angle: f64,
+        sweep: f64,
+    ) {
+        let (cx, cy) = center;
+        let next_hint = self.circular_arc_hint(cx, cy, radius, start_angle, sweep);
+        let abs_sweep = sweep.abs();
+        let n_quad = (abs_sweep / FRAC_PI_2).ceil().max(1.0);
+        // For r <= 366px, <= 90 deg quarter-arcs already have radial error <= 0.1px
+        // (2.5x tighter than vello's 0.25px flattening tolerance). For larger radii,
+        // increase subdivision count to maintain <= 0.1px radial accuracy.
+        let n = if radius <= 366.0 {
+            n_quad as usize
+        } else {
+            let n_err = ((radius / 0.1) * 1.1163).powf(1.0 / 6.0);
+            let n_tol = (n_err * abs_sweep * (1.0 / TAU)).ceil();
+            n_quad.max(n_tol) as usize
+        };
+        let angle_step = sweep / (n as f64);
+        let arm_len = (4.0 / 3.0) * (0.25 * angle_step).tan();
+        let (sin0, cos0) = start_angle.sin_cos();
+        let (sin_step, cos_step) = angle_step.sin_cos();
+
+        let mut ux = radius * cos0;
+        let mut uy = radius * sin0;
+
+        let was_empty = self.0.elements().is_empty();
+        let bez = self.make_mut_with_capacity(n + 1);
+        if was_empty {
+            bez.move_to((cx + ux, cy + uy));
+        } else {
+            bez.line_to((cx + ux, cy + uy));
+        }
+        for _ in 0..n {
+            let nx = ux * cos_step - uy * sin_step;
+            let ny = ux * sin_step + uy * cos_step;
+            bez.curve_to(
+                (cx + ux - arm_len * uy, cy + uy + arm_len * ux),
+                (cx + nx + arm_len * ny, cy + ny - arm_len * nx),
+                (cx + nx, cy + ny),
+            );
+            ux = nx;
+            uy = ny;
+        }
+        self.1 = next_hint;
     }
 
     fn append_ellipse_arc(
@@ -679,18 +863,23 @@ impl Path {
         sweep: f64,
         rotation: f64,
     ) {
-        if rotation == 0.0 && radii.0 == radii.1 && radii.0 > 0.0 && sweep.abs() >= TAU - 1e-6 {
-            self.append_full_circle(center, radii.0, start_angle, sweep < 0.0);
+        if rotation == 0.0 && radii.0 == radii.1 && radii.0 > 0.0 && sweep.abs() > 1e-3 {
+            if sweep.abs() >= TAU - 1e-6 {
+                self.append_full_circle(center, radii.0, start_angle, sweep < 0.0);
+            } else {
+                self.append_circular_arc(center, radii.0, start_angle, sweep);
+            }
             return;
         }
 
         let arc = kurbo::Arc::new(center, radii, start_angle, sweep, rotation);
-        let mut iter = arc.path_elements(0.01);
+        let mut iter = arc.path_elements(0.1);
 
         let Some(PathEl::MoveTo(start_point)) = iter.next() else {
             unreachable!()
         };
         self.line_to(start_point.x, start_point.y);
+        self.1 = None;
         if sweep.abs() > 1e-3 {
             self.make_mut().extend(iter);
         }
@@ -746,6 +935,85 @@ pub enum FillRule {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
 pub struct CanvasId(pub u64);
 
+#[derive(Default)]
+struct Canvas2DSwapChainLockState {
+    locks: usize,
+    retired: bool,
+}
+
+/// Thread-safe lock/retire tracker shared between `Canvas2DExternalImages` (Paint thread)
+/// and `CanvasPaintThread` so GPU Canvas 2D swap chains are never destroyed while WebRender
+/// still holds a locked front-buffer surface (preventing `surfman::Surface::drop` panics).
+#[derive(Clone, Default)]
+pub struct Canvas2DBusyMap(Arc<Mutex<HashMap<CanvasId, Canvas2DSwapChainLockState>>>);
+
+impl Canvas2DBusyMap {
+    /// Register a newly created GPU Canvas 2D swap chain so consumers may lock it.
+    pub fn register(&self, id: CanvasId) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            id,
+            Canvas2DSwapChainLockState {
+                locks: 0,
+                retired: false,
+            },
+        );
+    }
+
+    /// Atomically acquire a consumer lock for `id` if it is registered and not retired.
+    /// Returns `false` if `id` is unknown or already retired (caller must treat it as invalid).
+    pub fn try_lock(&self, id: CanvasId) -> bool {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = map.get_mut(&id) else {
+            return false;
+        };
+        if state.retired {
+            return false;
+        }
+        state.locks += 1;
+        true
+    }
+
+    /// Release a previously acquired consumer lock for `id`.
+    pub fn unlock(&self, id: CanvasId) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = map.get_mut(&id) {
+            state.locks = state.locks.saturating_sub(1);
+        }
+    }
+
+    /// Atomically mark `id` as retired so no future `try_lock` can succeed.
+    /// Returns `true` if `locks == 0` right now (caller may destroy the swap chain immediately);
+    /// returns `false` if a consumer still holds a locked surface (caller must defer destruction
+    /// until [`Self::take_ready_to_destroy`] returns `true`).
+    pub fn retire(&self, id: CanvasId) -> bool {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = map.get_mut(&id) else {
+            return true;
+        };
+        state.retired = true;
+        if state.locks == 0 {
+            map.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` if a previously retired `id` now has zero active locks, removing its entry.
+    pub fn take_ready_to_destroy(&self, id: CanvasId) -> bool {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(&id) {
+            Some(state) if state.retired && state.locks == 0 => {
+                map.remove(&id);
+                true
+            },
+            None => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct CompositionOptions {
     pub alpha: f64,
@@ -791,6 +1059,9 @@ pub enum CanvasCommand {
     /// Destroy the canvas (its id will be invalidated).
     Destroy,
     SetImageKey(ImageKey),
+    /// Propagate `CanvasRenderingContext2DSettings.willReadFrequently` so `CanvasPaintThread`
+    /// keeps readback-heavy canvases on the CPU backend.
+    SetWillReadFrequently(bool),
     DrawImage(
         SharedSnapshot,
         Rect<f64>,
@@ -1171,7 +1442,7 @@ mod tests {
     use kurbo::{ParamCurve, PathEl, PathSeg, Point, Shape};
     use serde::{Deserialize, Serialize};
 
-    use super::{FillRule, Path};
+    use super::{Canvas2DBusyMap, CanvasId, FillRule, Path, SimplePathHint};
 
     #[test]
     fn path_implements_serde() {
@@ -1288,5 +1559,114 @@ mod tests {
         partial.arc(0.0, 0.0, 10.0, 0.0, PI, false).unwrap();
         assert!(partial.is_point_in_path(0.0, 5.0, FillRule::Nonzero));
         assert!(!partial.is_point_in_path(0.0, -5.0, FillRule::Nonzero));
+    }
+
+    #[test]
+    fn simple_path_hint_tracks_line_arc_pie_wedge_and_invalidates_cleanly() {
+        // 1. Single line segment.
+        let mut line = Path::new();
+        assert_eq!(line.simple_hint(), None);
+        line.move_to(1.0, 2.0);
+        assert_eq!(line.simple_hint(), None);
+        line.line_to(11.0, 22.0);
+        assert_eq!(
+            line.simple_hint(),
+            Some(SimplePathHint::Line {
+                x0: 1.0,
+                y0: 2.0,
+                x1: 11.0,
+                y1: 22.0,
+            })
+        );
+        // Second line_to invalidates single-line hint.
+        line.line_to(30.0, 40.0);
+        assert_eq!(line.simple_hint(), None);
+
+        // 2. Standalone circular arc (partial CW and CCW).
+        let mut arc = Path::new();
+        arc.arc(50.0, 60.0, 20.0, 0.5, 2.0, false).unwrap();
+        assert!(matches!(
+            arc.simple_hint(),
+            Some(SimplePathHint::CircularArc { cx, cy, radius, start_angle, sweep })
+                if (cx - 50.0).abs() < 1e-12
+                && (cy - 60.0).abs() < 1e-12
+                && (radius - 20.0).abs() < 1e-12
+                && (start_angle - 0.5).abs() < 1e-12
+                && (sweep - 1.5).abs() < 1e-12
+        ));
+        // Closing a bare arc creates a chord, so it must clear CircularArc hint.
+        let mut closed_arc = arc.clone();
+        closed_arc.close_path();
+        assert_eq!(closed_arc.simple_hint(), None);
+
+        // 3. Pie wedge pattern A: moveTo(cx, cy); arc(cx, cy, r, ...); [lineTo(cx, cy);] closePath()
+        let mut wedge_a = Path::new();
+        wedge_a.move_to(50.0, 60.0);
+        wedge_a.arc(50.0, 60.0, 20.0, 0.25, 1.75, false).unwrap();
+        assert!(matches!(
+            wedge_a.simple_hint(),
+            Some(SimplePathHint::PieWedge { cx, cy, radius, .. })
+                if (cx - 50.0).abs() < 1e-12 && (cy - 60.0).abs() < 1e-12 && (radius - 20.0).abs() < 1e-12
+        ));
+        wedge_a.line_to(50.0, 60.0);
+        assert!(matches!(wedge_a.simple_hint(), Some(SimplePathHint::PieWedge { .. })));
+        wedge_a.close_path();
+        assert!(matches!(wedge_a.simple_hint(), Some(SimplePathHint::PieWedge { .. })));
+
+        // 4. Pie wedge pattern B: arc(cx, cy, r, ...); lineTo(cx, cy); closePath()
+        let mut wedge_b = Path::new();
+        wedge_b.arc(10.0, 20.0, 15.0, 0.0, FRAC_PI_2, false).unwrap();
+        assert!(matches!(wedge_b.simple_hint(), Some(SimplePathHint::CircularArc { .. })));
+        wedge_b.line_to(10.0, 20.0);
+        assert!(matches!(wedge_b.simple_hint(), Some(SimplePathHint::PieWedge { .. })));
+        wedge_b.close_path();
+        assert!(matches!(wedge_b.simple_hint(), Some(SimplePathHint::PieWedge { .. })));
+
+        // Extra line_to away from center invalidates PieWedge.
+        wedge_b.line_to(99.0, 99.0);
+        assert_eq!(wedge_b.simple_hint(), None);
+
+        // 5. Partial circular arc cubic radial accuracy (< 0.1px even at large radii).
+        let (cx, cy, r) = (100.0, 100.0, 250.0);
+        let mut big_arc = Path::new();
+        big_arc.arc(cx, cy, r, 0.3, 4.1, false).unwrap();
+        // 3.8 rad <= 3*PI/2 (4.71 rad) -> at most 3 cubics + 1 MoveTo = 4 elements.
+        assert_eq!(big_arc.as_bez_path().elements().len(), 4);
+        for seg in big_arc.as_bez_path().segments() {
+            let PathSeg::Cubic(cubic) = seg else {
+                panic!("expected cubic segment");
+            };
+            for step in 0..=16 {
+                let pt = cubic.eval(step as f64 / 16.0);
+                let dist = ((pt.x - cx).powi(2) + (pt.y - cy).powi(2)).sqrt();
+                assert!((dist - r).abs() <= 0.1, "radial error too large: dist={dist}, r={r}");
+            }
+        }
+    }
+
+    #[test]
+    fn canvas2d_busy_map_lock_retire_state_machine() {
+        let map = Canvas2DBusyMap::default();
+        let id = CanvasId(42);
+
+        // Unregistered id cannot be locked.
+        assert!(!map.try_lock(id));
+
+        // Registered id locks and defers retirement until unlocked.
+        map.register(id);
+        assert!(map.try_lock(id));
+        assert!(!map.retire(id));
+        // Once retired, no new locks can succeed.
+        assert!(!map.try_lock(id));
+        assert!(!map.take_ready_to_destroy(id));
+        // Unlocking makes it ready to destroy.
+        map.unlock(id);
+        assert!(map.take_ready_to_destroy(id));
+
+        // Retiring an idle registered id succeeds immediately and blocks future locks.
+        let id2 = CanvasId(43);
+        map.register(id2);
+        assert!(map.retire(id2));
+        assert!(!map.try_lock(id2));
     }
 }

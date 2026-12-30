@@ -495,6 +495,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                     return;
                 }
 
+                let box_fragment = &box_fragment.with_style();
                 // If this box establishes a stacking context or stacking container, do not paint
                 // it during this phase. Instead it is painted when the stacking context or container
                 // is processed.
@@ -503,7 +504,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 }
                 self.traverse_line_boxes_and_replaced_for_box(
                     state,
-                    &box_fragment.with_style(),
+                    box_fragment,
                     at_root_of_stacking_context,
                 );
             },

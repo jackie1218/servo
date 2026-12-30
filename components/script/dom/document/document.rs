@@ -578,6 +578,9 @@ pub(crate) struct Document {
     /// Information on elements needing restyle to ship over to layout when the
     /// time comes.
     pending_restyles: DomRefCell<FxHashMap<Dom<Element>, NoTrace<PendingRestyle>>>,
+    /// Cached result of whether any stylesheet in this document's `Stylist` has a `[style]`
+    /// attribute selector dependency; invalidated whenever stylesheets change or flush.
+    cached_has_style_attr_selector: Cell<Option<bool>>,
     /// A collection of reasons that the [`Document`] needs to be restyled at the next
     /// opportunity for a reflow. If this is empty, then the [`Document`] does not need to
     /// be restyled.
@@ -2535,6 +2538,7 @@ impl Document {
 
     pub(crate) fn invalidate_stylesheets(&self, no_gc: &NoGC) {
         self.stylesheets.borrow_mut().force_dirty(OriginSet::all());
+        self.cached_has_style_attr_selector.set(None);
 
         // Mark the document element dirty so a reflow will be performed.
         //
@@ -4074,12 +4078,14 @@ impl Document {
         // uploaded. This allows canvas image uploading to happen asynchronously.
         let pipeline_id = self.window().pipeline_id();
         if !pending_canvases.is_empty() {
-            let all_webgpu = pending_canvases.iter().all(|(_, is_webgpu)| *is_webgpu);
+            let all_pipelined = pending_canvases
+                .iter()
+                .all(|(_, is_pipelined)| *is_pipelined);
             let image_keys: Vec<_> = pending_canvases.into_iter().map(|(k, _)| k).collect();
             phases.insert(ReflowPhasesRun::UpdatedImageData);
             self.pending_canvas_image_updates
                 .set(self.pending_canvas_image_updates.get().saturating_add(1));
-            if !all_webgpu {
+            if !all_pipelined {
                 self.has_pending_non_webgpu_canvas_update.set(true);
             }
             self.window().paint_api().delay_new_frame_for_canvas(
@@ -4122,12 +4128,14 @@ impl Document {
     }
 
     pub(crate) fn waiting_on_canvas_image_updates(&self) -> bool {
-        const MAX_IN_FLIGHT_WEBGPU_CANVAS_UPDATES: u32 = 2;
+        // Allow 1 frame in flight (blocking at >= 2) for WebGPU updates so CPU Frame N+1 can
+        // overlap GPU Frame N while Canvas 2D keeps strict 1:1 backpressure for smooth frame pacing.
+        const MAX_IN_FLIGHT_PIPELINED_CANVAS_UPDATES: u32 = 2;
         let pending = self.pending_canvas_image_updates.get();
         if self.has_pending_non_webgpu_canvas_update.get() {
             pending > 0
         } else {
-            pending >= MAX_IN_FLIGHT_WEBGPU_CANVAS_UPDATES
+            pending >= MAX_IN_FLIGHT_PIPELINED_CANVAS_UPDATES
         }
     }
 
@@ -5134,6 +5142,7 @@ impl Document {
             internal_ancestor_origin_objects_list: Default::default(),
             appropriate_template_contents_owner_document: Default::default(),
             pending_restyles: DomRefCell::new(FxHashMap::default()),
+            cached_has_style_attr_selector: Cell::new(None),
             needs_restyle: Cell::new(RestyleReason::DOMChanged),
             origin: DomRefCell::new(origin),
             inherited_cookie_url,
@@ -5614,6 +5623,9 @@ impl Document {
         let mut stylesheets = self.stylesheets.borrow_mut();
         let have_changed = stylesheets.has_changed();
         stylesheets.flush_without_invalidation();
+        if have_changed {
+            self.cached_has_style_attr_selector.set(None);
+        }
         have_changed
     }
 
@@ -5699,6 +5711,54 @@ impl Document {
                 .remove(&Dom::from_ref(el));
             node.set_flag(NodeFlags::HAS_PENDING_RESTYLE, false);
         }
+    }
+
+    fn has_style_attribute_selector_dependency(&self) -> bool {
+        if let Some(cached) = self.cached_has_style_attr_selector.get() {
+            return cached;
+        }
+        let style_attr_name = local_name!("style");
+        let style_local_name = style::LocalName::cast(&style_attr_name);
+        let has_dep = {
+            let mut layout = self.window.layout_mut();
+            let stylist = layout.stylist_mut();
+            stylist
+                .iter_origins()
+                .any(|(data, _)| data.might_have_attribute_dependency(style_local_name))
+        };
+        self.cached_has_style_attr_selector.set(Some(has_dep));
+        has_dep
+    }
+
+    /// Fast path for in-place `style` attribute mutations from `CSSStyleDeclaration`:
+    /// avoids allocating a `Snapshot` and cloning all element attributes into `snapshot.attrs`
+    /// when no stylesheet has a `[style]` selector dependency and the element does not
+    /// reference `attr(style)`.
+    ///
+    /// Returns `true` if handled via the fast path, or `false` if the caller should fall back
+    /// to `set_attribute` / `element_attr_will_change`.
+    pub(crate) fn element_style_attr_will_change_fast(&self, el: &Element) -> bool {
+        let node = el.upcast::<Node>();
+        if !node.is_connected() {
+            return true;
+        }
+        if node.containing_shadow_root().is_some() || self.stylesheets.borrow().has_changed() {
+            return false;
+        }
+        if self.has_style_attribute_selector_dependency() {
+            return false;
+        }
+        if el.check_style_on_self_or_eager_pseudos(|style| {
+            style
+                .attribute_references
+                .as_ref()
+                .is_some_and(|refs| refs.contains_key(&local_name!("style")))
+        }) {
+            return false;
+        }
+        let mut entry = self.ensure_pending_restyle(el);
+        entry.hint.insert(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+        true
     }
 
     pub(crate) fn element_attr_will_change(

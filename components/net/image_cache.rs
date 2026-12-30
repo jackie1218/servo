@@ -269,6 +269,350 @@ fn set_webrender_image_key(
     image.id = Some(image_key);
 }
 
+/// Sentinel UUID used by `HTMLImageElement::get_raster_image_data` to request synchronous,
+/// size-keyed cached rasterization without allocating a WebRender `ImageKey`.
+/// Real inline `<svg>` elements always use `Uuid::new_v4()`, which can never equal `Uuid::nil()`.
+const SYNC_VECTOR_RASTERIZE_SENTINEL: Uuid = Uuid::nil();
+
+fn update_webrender_image_in_place(
+    paint_api: &CrossProcessPaintApi,
+    webview_id: WebViewId,
+    image: &mut RasterImage,
+    image_key: WebRenderImageKey,
+) {
+    let (descriptor, ipc_shared_memory, _should_be_cached) =
+        image.webrender_image_descriptor_and_data_for_frame(0);
+    let data = SerializableImageData::Raw(ipc_shared_memory);
+
+    paint_api.update_images(
+        webview_id.into(),
+        vec![ImageUpdate::UpdateImage(image_key, descriptor, data, None)].into(),
+    );
+    image.id = Some(image_key);
+}
+
+fn compute_svg_raster_size(
+    vector_image: &VectorImageData,
+    requested_size: DeviceIntSize,
+) -> Option<tiny_skia::IntSize> {
+    let natural_size = vector_image.svg_tree.size().to_int_size();
+    let natural_tinyskia_size = {
+        let width = natural_size.width().min(MAX_SVG_PIXMAP_DIMENSION);
+        let height = natural_size.height().min(MAX_SVG_PIXMAP_DIMENSION);
+        tiny_skia::IntSize::from_wh(width, height)
+    };
+    let tinyskia_requested_size = {
+        let width = requested_size
+            .width
+            .try_into()
+            .unwrap_or(0)
+            .min(MAX_SVG_PIXMAP_DIMENSION);
+        let height = requested_size
+            .height
+            .try_into()
+            .unwrap_or(0)
+            .min(MAX_SVG_PIXMAP_DIMENSION);
+        tiny_skia::IntSize::from_wh(width, height).or(natural_tinyskia_size)
+    };
+    if natural_tinyskia_size.is_none() {
+        debug!("SVG natural size has zero dimension. Not returning image");
+        return None;
+    }
+    if tinyskia_requested_size.is_none() {
+        debug!(
+            "Asked for requested size {:?} which has zero size, and natural size {:?} has zero dimension. Not returning image",
+            requested_size, natural_size
+        );
+    }
+    tinyskia_requested_size
+}
+
+fn render_svg_to_raster_image(
+    vector_image: &VectorImageData,
+    tinyskia_requested_size: tiny_skia::IntSize,
+) -> Result<RasterImage, ()> {
+    let svg_size = vector_image.svg_tree.size();
+    let transform = tiny_skia::Transform::from_scale(
+        tinyskia_requested_size.width() as f32 / svg_size.width(),
+        tinyskia_requested_size.height() as f32 / svg_size.height(),
+    );
+    let mut pixmap = tiny_skia::Pixmap::new(
+        tinyskia_requested_size.width(),
+        tinyskia_requested_size.height(),
+    )
+    .ok_or(())?;
+
+    // Some SVG documents, primarily ones created by fuzzers, can cause resvg to fail
+    // assertions and panic. We catch any panics in `resvg::render` here so that we don't
+    // crash the whole engine for such cases. In case of a panic, the completion listeners
+    // added for this request will never get called.
+    //
+    // We also need to set `SUPPRESS_ABORT_IN_PANIC_HOOK` for the duration of the call
+    // because servoshell registers a custom hook that intercepts the panic and crashes
+    // the process when run in hard_fail mode.
+    //
+    // `AssertUnwindSafe` should be safe here since we remove the `vector_image` from
+    // `store.vector_images` on error and won't use it again.
+    SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
+    let resvg_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        resvg::render(&vector_image.svg_tree, transform, &mut pixmap.as_mut());
+
+        let bytes = pixmap.take();
+        let frame = ImageFrame {
+            delay: None,
+            byte_range: 0..bytes.len(),
+            width: tinyskia_requested_size.width(),
+            height: tinyskia_requested_size.height(),
+        };
+
+        RasterImage {
+            metadata: ImageMetadata {
+                width: tinyskia_requested_size.width(),
+                height: tinyskia_requested_size.height(),
+            },
+            format: PixelFormat::RGBA8,
+            frames: vec![frame],
+            bytes: Arc::new(bytes),
+            id: None,
+            cors_status: vector_image.cors_status,
+            load_time: None,
+            is_opaque: false,
+            loop_count: None,
+        }
+    }));
+    SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
+    resvg_result.map_err(|_| ())
+}
+
+struct PendingSvgRasterJob {
+    image_id: PendingImageId,
+    vector_image: VectorImageData,
+    requested_size: DeviceIntSize,
+    tinyskia_requested_size: tiny_skia::IntSize,
+    svg_id: Option<Uuid>,
+}
+
+struct PendingAsyncSvgXml {
+    xml_bytes: Vec<u8>,
+    usvg_options: Arc<usvg::Options>,
+    font_resolver: Arc<dyn FontResolver>,
+}
+
+fn spawn_async_inline_svg_update(
+    store: Arc<Mutex<ImageCacheStore>>,
+    thread_pool: Arc<ThreadPool>,
+    svg_id: Uuid,
+    initial_xml: PendingAsyncSvgXml,
+) {
+    let pool_for_next = thread_pool.clone();
+    thread_pool.spawn(move || {
+        let mut current = initial_xml;
+        loop {
+            let (persistent_key, target_size) = {
+                let mut store_guard = store.lock();
+                if !store_guard.svg_raster_flight.contains_key(&svg_id) {
+                    return;
+                }
+                match store_guard.svg_persistent_images.get(&svg_id) {
+                    Some(persistent) => (persistent.image_key, persistent.last_size),
+                    None => {
+                        if let Some(flight) = store_guard.svg_raster_flight.get_mut(&svg_id) {
+                            flight.in_flight = false;
+                        }
+                        return;
+                    },
+                }
+            };
+
+            // Parse (`usvg`) and rasterize (`resvg`) entirely off `ScriptThread` and outside
+            // `store.lock()`, then allocate the WebRender `IpcSharedMemory` payload before
+            // reacquiring the lock for the lightweight IPC send.
+            if let Ok(parsed) = parse_svg_document_in_memory(
+                &current.xml_bytes,
+                current.usvg_options.clone(),
+                current.font_resolver.clone(),
+            ) {
+                let vector_image_data = VectorImageData {
+                    svg_tree: Arc::new(parsed.svg_tree),
+                    natural_width: parsed.natural_width,
+                    natural_height: parsed.natural_height,
+                    natural_ratio: parsed.natural_ratio,
+                    cors_status: CorsStatus::Safe,
+                };
+                if let Some(ts_size) = compute_svg_raster_size(&vector_image_data, target_size) &&
+                    let Ok(mut rasterized_image) =
+                        render_svg_to_raster_image(&vector_image_data, ts_size)
+                {
+                    let (descriptor, ipc_shared_memory, _should_be_cached) =
+                        rasterized_image.webrender_image_descriptor_and_data_for_frame(0);
+                    let data = SerializableImageData::Raw(ipc_shared_memory);
+
+                    let store_guard = store.lock();
+                    if store_guard.svg_raster_flight.contains_key(&svg_id) &&
+                        store_guard
+                            .svg_persistent_images
+                            .get(&svg_id)
+                            .is_some_and(|p| p.image_key == persistent_key)
+                    {
+                        let webview_id = store_guard.webview_id;
+                        store_guard.paint_api.update_images(
+                            webview_id.into(),
+                            vec![ImageUpdate::UpdateImage(
+                                persistent_key,
+                                descriptor,
+                                data,
+                                None,
+                            )]
+                            .into(),
+                        );
+                        store_guard
+                            .paint_api
+                            .generate_frame(vec![webview_id.into()]);
+                    }
+                }
+            }
+
+            let next_job = {
+                let mut store_guard = store.lock();
+                if let Some(flight) = store_guard.svg_raster_flight.get_mut(&svg_id) &&
+                    let Some(next_xml) = flight.pending_latest_xml.take()
+                {
+                    current = next_xml;
+                    continue;
+                }
+                store_guard.take_next_svg_flight_job(svg_id)
+            };
+
+            if let Some(job) = next_job {
+                spawn_svg_rasterization(store.clone(), pool_for_next.clone(), job);
+            }
+            return;
+        }
+    });
+}
+
+fn spawn_svg_rasterization(
+    store: Arc<Mutex<ImageCacheStore>>,
+    thread_pool: Arc<ThreadPool>,
+    job: PendingSvgRasterJob,
+) {
+    let pool_for_next = thread_pool.clone();
+    thread_pool.spawn(move || {
+        let PendingSvgRasterJob {
+            image_id,
+            vector_image,
+            requested_size,
+            tinyskia_requested_size,
+            svg_id,
+        } = job;
+
+        let mut next_async_xml: Option<(Uuid, PendingAsyncSvgXml)> = None;
+        let next_jobs = match render_svg_to_raster_image(&vector_image, tinyskia_requested_size) {
+            Ok(mut rasterized_image) => {
+                let mut store_guard = store.lock();
+                if let Some(u) = svg_id {
+                    if !store_guard.svg_raster_flight.contains_key(&u) {
+                        // Inline SVG was evicted/unbound while rasterizing; discard.
+                        store_guard
+                            .svg_rasterization_task_store
+                            .remove_being_rasterized(image_id, requested_size);
+                        Vec::new()
+                    } else if let Some(persistent) = store_guard.svg_persistent_images.get(&u) {
+                        let persistent_key = persistent.image_key;
+                        let should_upload = image_id.0 >= persistent.last_uploaded_id.0;
+                        if should_upload {
+                            update_webrender_image_in_place(
+                                &store_guard.paint_api,
+                                store_guard.webview_id,
+                                &mut rasterized_image,
+                                persistent_key,
+                            );
+                            if let Some(persistent_mut) =
+                                store_guard.svg_persistent_images.get_mut(&u)
+                            {
+                                persistent_mut.last_size = requested_size;
+                                persistent_mut.last_uploaded_id = image_id;
+                            }
+                        } else {
+                            rasterized_image.id = Some(persistent_key);
+                        }
+                        store_guard
+                            .svg_rasterization_task_store
+                            .remove_being_rasterized(image_id, requested_size);
+                        store_guard.complete_load_svg(
+                            rasterized_image,
+                            image_id,
+                            requested_size,
+                        );
+                        if let Some(flight) = store_guard.svg_raster_flight.get_mut(&u) &&
+                            let Some(pending_xml) = flight.pending_latest_xml.take()
+                        {
+                            next_async_xml = Some((u, pending_xml));
+                            Vec::new()
+                        } else {
+                            store_guard
+                                .take_next_svg_flight_job(u)
+                                .into_iter()
+                                .collect()
+                        }
+                    } else {
+                        // First rasterization for this inline `<svg>`: obtain a persistent
+                        // `WebRenderImageKey` via the key cache.
+                        store_guard.load_image_with_keycache(PendingKey::Svg((
+                            image_id,
+                            rasterized_image,
+                            requested_size,
+                            Some(u),
+                        )))
+                    }
+                } else {
+                    store_guard.load_image_with_keycache(PendingKey::Svg((
+                        image_id,
+                        rasterized_image,
+                        requested_size,
+                        None,
+                    )))
+                }
+            },
+            Err(()) => {
+                warn!(
+                    "resvg panicked while rasterizing SVG image {image_id:?} at {requested_size:?}"
+                );
+                let mut store_guard = store.lock();
+                store_guard
+                    .svg_rasterization_task_store
+                    .remove_being_rasterized(image_id, requested_size);
+                store_guard
+                    .rasterized_vector_images
+                    .remove(&(image_id, requested_size));
+                store_guard.vector_images.remove(&image_id);
+                if let Some(u) = svg_id {
+                    if let Some(flight) = store_guard.svg_raster_flight.get_mut(&u) &&
+                        let Some(pending_xml) = flight.pending_latest_xml.take()
+                    {
+                        next_async_xml = Some((u, pending_xml));
+                        Vec::new()
+                    } else {
+                        store_guard
+                            .take_next_svg_flight_job(u)
+                            .into_iter()
+                            .collect()
+                    }
+                } else {
+                    Vec::new()
+                }
+            },
+        };
+
+        if let Some((u, pending_xml)) = next_async_xml {
+            spawn_async_inline_svg_update(store.clone(), pool_for_next.clone(), u, pending_xml);
+        }
+        for next_job in next_jobs {
+            spawn_svg_rasterization(store.clone(), pool_for_next.clone(), next_job);
+        }
+    });
+}
+
 // ======================================================================
 // Aux structs and enums.
 // ======================================================================
@@ -549,7 +893,26 @@ struct RasterizationTask {
 #[derive(Debug, MallocSizeOf)]
 enum PendingKey {
     RasterImage((LoadKey, RasterImage)),
-    Svg((LoadKey, RasterImage, DeviceIntSize)),
+    Svg((LoadKey, RasterImage, DeviceIntSize, Option<Uuid>)),
+}
+
+/// Persistent WebRender image registration for an inline `<svg>` element so animations update
+/// pixels in place via `ImageUpdate::UpdateImage` without deleting or churning keys.
+#[derive(MallocSizeOf)]
+struct PersistentSvgImage {
+    image_key: WebRenderImageKey,
+    last_size: DeviceIntSize,
+    last_uploaded_id: PendingImageId,
+}
+
+/// Single-flight rasterization state for an inline `<svg>` UUID so continuous animations
+/// never pile up concurrent `resvg` jobs or cancel in-flight renders.
+#[derive(Default, MallocSizeOf)]
+struct SvgRasterFlight {
+    in_flight: bool,
+    pending_latest: Option<(PendingImageId, DeviceIntSize)>,
+    #[ignore_malloc_size_of = "transient async inline SVG XML buffer"]
+    pending_latest_xml: Option<PendingAsyncSvgXml>,
 }
 
 /// As getting new keys takes a round trip over the constellation, we keep a small cache of them.
@@ -637,6 +1000,17 @@ struct ImageCacheStore {
     /// contains the rasterized image.
     rasterized_vector_images: FxHashMap<(PendingImageId, DeviceIntSize), RasterizationTask>,
 
+    /// Synchronously rasterized vector images cached by `(image_id, size)` for Canvas 2D
+    /// `drawImage` / `createPattern` / `createImageBitmap` / WebGL / WebGPU without allocating
+    /// WebRender `ImageKey`s.
+    sync_rasterized_vector_images: FxHashMap<(PendingImageId, DeviceIntSize), RasterImage>,
+
+    /// Persistent `WebRenderImageKey` per inline `<svg>` UUID for zero-flicker in-place updates.
+    svg_persistent_images: FxHashMap<Uuid, PersistentSvgImage>,
+
+    /// Single-flight rasterization state per inline `<svg>` UUID.
+    svg_raster_flight: FxHashMap<Uuid, SvgRasterFlight>,
+
     /// Maps a pending image id to a set of sizes for which that image was requested
     svg_rasterization_task_store: SvgRasterizationTaskStore,
 
@@ -664,58 +1038,148 @@ impl ImageCacheStore {
         self.svg_rasterization_task_store.0.len()
     }
 
-    /// Finishes loading the image by setting the WebRenderImageKey and calling `compete_load` or `complete_load_svg`.
-    fn set_key_and_finish_load(&mut self, pending_image: PendingKey, image_key: WebRenderImageKey) {
+    fn take_next_svg_flight_job(&mut self, svg_id: Uuid) -> Option<PendingSvgRasterJob> {
+        loop {
+            let next = {
+                let flight = self.svg_raster_flight.get_mut(&svg_id)?;
+                match flight.pending_latest.take() {
+                    Some(pair) => pair,
+                    None => {
+                        flight.in_flight = false;
+                        return None;
+                    },
+                }
+            };
+            let (next_id, next_size) = next;
+            let Some(vector_image) = self.vector_images.get(&next_id).cloned() else {
+                continue;
+            };
+            let Some(tinyskia_requested_size) = compute_svg_raster_size(&vector_image, next_size)
+            else {
+                continue;
+            };
+            self.rasterized_vector_images
+                .entry((next_id, next_size))
+                .or_default();
+            self.svg_rasterization_task_store
+                .is_or_set_being_rasterized(next_id, next_size);
+            return Some(PendingSvgRasterJob {
+                image_id: next_id,
+                vector_image,
+                requested_size: next_size,
+                tinyskia_requested_size,
+                svg_id: Some(svg_id),
+            });
+        }
+    }
+
+    /// Finishes loading the image by setting the WebRenderImageKey and calling `complete_load` or `complete_load_svg`.
+    fn set_key_and_finish_load(
+        &mut self,
+        pending_image: PendingKey,
+        image_key: WebRenderImageKey,
+    ) -> Option<PendingSvgRasterJob> {
         match pending_image {
             PendingKey::RasterImage((pending_id, mut raster_image)) => {
                 // We can have concurrent sync and async loads for the same image, so if it's
                 // not pending anymore we early return since the async result will be ignored in that case.
                 if self.pending_loads.get_by_key_mut(&pending_id).is_none() {
-                    return;
+                    return None;
                 }
                 set_webrender_image_key(&self.paint_api, &mut raster_image, image_key);
                 self.complete_load(pending_id, LoadResult::LoadedRasterImage(raster_image));
+                None
             },
-            PendingKey::Svg((pending_id, mut raster_image, requested_size)) => {
-                // We can have concurrent sync and async loads for the same image, so if it's
-                // not pending anymore we early return since the async result will be ignored in that case.
+            PendingKey::Svg((pending_id, mut raster_image, requested_size, svg_id)) => {
+                if let Some(u) = svg_id {
+                    if !self.svg_raster_flight.contains_key(&u) {
+                        self.svg_rasterization_task_store
+                            .remove_being_rasterized(pending_id, requested_size);
+                        return None;
+                    }
+                    if let Some(persistent) = self.svg_persistent_images.get(&u) {
+                        // A persistent key was already registered; update it in place and return
+                        // the unused `image_key` to the cache.
+                        let existing_key = persistent.image_key;
+                        let should_upload = pending_id.0 >= persistent.last_uploaded_id.0;
+                        self.key_cache.keys.push(image_key);
+                        if should_upload {
+                            update_webrender_image_in_place(
+                                &self.paint_api,
+                                self.webview_id,
+                                &mut raster_image,
+                                existing_key,
+                            );
+                            if let Some(persistent_mut) = self.svg_persistent_images.get_mut(&u) {
+                                persistent_mut.last_size = requested_size;
+                                persistent_mut.last_uploaded_id = pending_id;
+                            }
+                        } else {
+                            raster_image.id = Some(existing_key);
+                        }
+                    } else {
+                        set_webrender_image_key(&self.paint_api, &mut raster_image, image_key);
+                        self.svg_persistent_images.insert(
+                            u,
+                            PersistentSvgImage {
+                                image_key,
+                                last_size: requested_size,
+                                last_uploaded_id: pending_id,
+                            },
+                        );
+                    }
+                    self.svg_rasterization_task_store
+                        .remove_being_rasterized(pending_id, requested_size);
+                    self.complete_load_svg(raster_image, pending_id, requested_size);
+                    return self.take_next_svg_flight_job(u);
+                }
+
+                // Non-inline SVG (`<img>` / CSS `background-image`):
                 if !self
                     .rasterized_vector_images
                     .contains_key(&(pending_id, requested_size))
                 {
-                    return;
+                    return None;
                 }
                 set_webrender_image_key(&self.paint_api, &mut raster_image, image_key);
                 self.svg_rasterization_task_store
                     .remove_being_rasterized(pending_id, requested_size);
                 self.complete_load_svg(raster_image, pending_id, requested_size);
+                None
             },
         }
     }
 
     /// If a key is available the image will be immediately loaded, otherwise it will load when the next batch of
     /// keys is received. Only call this if the image does not have a `LoadKey` yet.
-    fn load_image_with_keycache(&mut self, pending_image: PendingKey) {
-        if let PendingKey::Svg((pending_id, ref _raster_image, requested_size)) = pending_image &&
+    fn load_image_with_keycache(&mut self, pending_image: PendingKey) -> Vec<PendingSvgRasterJob> {
+        if let PendingKey::Svg((pending_id, ref _raster_image, requested_size, svg_id)) =
+            pending_image &&
             self.key_cache
                 .evicted_images
                 .remove(&(pending_id, requested_size))
         {
             self.svg_rasterization_task_store
                 .remove_being_rasterized(pending_id, requested_size);
-            return;
+            return svg_id
+                .and_then(|u| self.take_next_svg_flight_job(u))
+                .into_iter()
+                .collect();
         }
         if self.key_cache.pipeline_closed {
-            return;
+            return Vec::new();
         }
         if let Some(image_key) = self.key_cache.keys.pop() {
             if self.key_cache.keys.len() <= KEY_CACHE_LOW_WATER_MARK {
                 self.fetch_more_image_keys();
             }
-            self.set_key_and_finish_load(pending_image, image_key);
+            self.set_key_and_finish_load(pending_image, image_key)
+                .into_iter()
+                .collect()
         } else {
             self.key_cache.images_pending_keys.push_back(pending_image);
             self.fetch_more_image_keys();
+            Vec::new()
         }
     }
 
@@ -739,17 +1203,21 @@ impl ImageCacheStore {
     }
 
     /// Insert received keys into the cache and complete the loading of images.
-    fn insert_keys_and_load_images(&mut self, image_keys: Vec<WebRenderImageKey>) {
+    fn insert_keys_and_load_images(
+        &mut self,
+        image_keys: Vec<WebRenderImageKey>,
+    ) -> Vec<PendingSvgRasterJob> {
         if self.key_cache.pipeline_closed {
-            return;
+            return Vec::new();
         }
         self.key_cache.batch_in_flight = false;
         self.key_cache.keys.extend(image_keys);
+        let mut next_jobs = Vec::new();
         while !self.key_cache.keys.is_empty() {
             let Some(pending_image) = self.key_cache.images_pending_keys.pop_front() else {
                 break;
             };
-            self.load_image_with_keycache(pending_image);
+            next_jobs.extend(self.load_image_with_keycache(pending_image));
         }
         // It is important to fetch new image keys if pending images remain or the cache is low.
         if !self.key_cache.images_pending_keys.is_empty() ||
@@ -757,6 +1225,7 @@ impl ImageCacheStore {
         {
             self.fetch_more_image_keys();
         }
+        next_jobs
     }
 
     /// Complete the loading the of the rasterized svg image. This needs the `RasterImage` to
@@ -859,36 +1328,34 @@ impl ImageCacheStore {
         }
     }
 
-    fn remove_rasterized_vector_image(
+    fn remove_rasterized_vector_image_preserving_persistent(
         &mut self,
         image_id: &PendingImageId,
         device_size: &DeviceIntSize,
+        preserve_key: Option<WebRenderImageKey>,
+        evict_from_keycache: bool,
     ) -> Vec<(PipelineId, ImageCacheResponseCallback)> {
         if let Some(entry) = self
             .rasterized_vector_images
             .remove(&(*image_id, *device_size))
         {
             if let Some(result) = entry.result {
-                if let Some(image_id) = result.id {
+                if let Some(wr_key) = result.id &&
+                    Some(wr_key) != preserve_key
+                {
                     self.paint_api.update_images(
                         self.webview_id.into(),
-                        vec![ImageUpdate::DeleteImage(image_id)].into(),
+                        vec![ImageUpdate::DeleteImage(wr_key)].into(),
                     );
                 }
-            } else {
-                // If there is no corresponding rasterized_vector_image result,
-                // then the vector image is either being rasterized or is in
-                // self.store.key_cache.pending_image_keys. Either way, we need to notify the
-                // KeyCache that it was evicted.
+            } else if evict_from_keycache {
                 self.evict_image_from_keycache(image_id, device_size);
             }
             entry.listeners
         } else {
-            // If there is no corresponding rasterized_vector_image result,
-            // then the vector image is either being rasterized or is in
-            // self.store.key_cache.pending_image_keys. Either way, we need to notify the
-            // KeyCache that it was evicted.
-            self.evict_image_from_keycache(image_id, device_size);
+            if evict_from_keycache {
+                self.evict_image_from_keycache(image_id, device_size);
+            }
             Vec::new()
         }
     }
@@ -969,6 +1436,9 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
             completed_loads: HashMap::new(),
             vector_images: FxHashMap::default(),
             rasterized_vector_images: FxHashMap::default(),
+            sync_rasterized_vector_images: FxHashMap::default(),
+            svg_persistent_images: FxHashMap::default(),
+            svg_raster_flight: FxHashMap::default(),
             broken_image_icon_image: OnceCell::new(),
             paint_api: paint_api.clone(),
             pipeline_id,
@@ -1179,159 +1649,134 @@ impl ImageCache for ImageCacheImpl {
         requested_size: DeviceIntSize,
         svg_id: Option<Uuid>,
     ) -> RasterizationResult {
-        let mut store = self.store.lock();
-        let Some(vector_image) = store.vector_images.get(&image_id).cloned() else {
-            warn!("Unknown image id {image_id:?} requested for rasterization");
-            return RasterizationResult::InvalidSvgParameters;
-        };
-
-        // This early return relies on the fact that the result of image rasterization cannot
-        // ever be `None`. If that were the case we would need to check whether the entry
-        // in the `HashMap` was `Occupied` or not.
-        let entry = store
-            .rasterized_vector_images
-            .entry((image_id, requested_size))
-            .or_default();
-        if let Some(result) = entry.result.as_ref() {
-            return RasterizationResult::Image(result.clone());
-        }
-
-        if let Some(svg_id) = svg_id &&
-            let Some(old_mapped_image_id) =
-                self.svg_id_image_id_map.lock().insert(svg_id, image_id) &&
-            old_mapped_image_id != image_id
-        {
-            store.vector_images.remove(&old_mapped_image_id);
-            store
-                .rasterized_vector_images
-                .remove(&(old_mapped_image_id, requested_size));
-            store
-                .svg_rasterization_task_store
-                .remove_all_for_id(old_mapped_image_id);
-        }
-
-        let natural_size = vector_image.svg_tree.size().to_int_size();
-        let natural_tinyskia_size = {
-            let width = natural_size.width().min(MAX_SVG_PIXMAP_DIMENSION);
-            let height = natural_size.height().min(MAX_SVG_PIXMAP_DIMENSION);
-            tiny_skia::IntSize::from_wh(width, height)
-        };
-        let tinyskia_requested_size = {
-            let width = requested_size
-                .width
-                .try_into()
-                .unwrap_or(0)
-                .min(MAX_SVG_PIXMAP_DIMENSION);
-            let height = requested_size
-                .height
-                .try_into()
-                .unwrap_or(0)
-                .min(MAX_SVG_PIXMAP_DIMENSION);
-            tiny_skia::IntSize::from_wh(width, height).or(natural_tinyskia_size)
-        };
-        let Some(tinyskia_requested_size) = tinyskia_requested_size else {
-            debug!(
-                "Asked for requested size {:?} which has zero size, and natural size {:?} has zero dimension. Not returning image",
-                requested_size, natural_size
-            );
-            return RasterizationResult::InvalidSvgParameters;
-        };
-
-        if natural_tinyskia_size.is_none() {
-            debug!("SVG natural size has zero dimension. Not returning image");
-            return RasterizationResult::InvalidSvgParameters;
-        }
-
-        if store
-            .svg_rasterization_task_store
-            .is_or_set_being_rasterized(image_id, requested_size)
-        {
-            return RasterizationResult::PendingRasterization;
-        }
-
-        let store = self.store.clone();
-        self.thread_pool.spawn(move || {
-            let svg_size = vector_image.svg_tree.size();
-            let transform = tiny_skia::Transform::from_scale(
-                tinyskia_requested_size.width() as f32 / svg_size.width(),
-                tinyskia_requested_size.height() as f32 / svg_size.height(),
-            );
-            let mut pixmap = tiny_skia::Pixmap::new(
-                tinyskia_requested_size.width(),
-                tinyskia_requested_size.height(),
-            )
-            .unwrap();
-
-            // Some SVG documents, primarily ones created by fuzzers, can cause resvg to fail
-            // assertions and panic. We catch any panics in `resvg::render` here so that we don't
-            // crash the whole engine for such cases. In case of a panic, the completion listeners
-            // added for this request will never get called.
-            //
-            // We also need to set `SUPPRESS_ABORT_IN_PANIC_HOOK` for the duration of the call
-            // because servoshell registers a custom hook that intercepts the panic and crashes
-            // the process when run in hard_fail mode.
-            //
-            // `AssertUnwindSafe` should be safe here since we will remove the `vector_image`
-            // from `store.vector_images` and won't use it again. This assumes `resvg::render`
-            // doesn't use internal global state that could become invalid after the panic.
-            SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
-            let resvg_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                resvg::render(&vector_image.svg_tree, transform, &mut pixmap.as_mut());
-
-                let bytes = pixmap.take();
-                let frame = ImageFrame {
-                    delay: None,
-                    byte_range: 0..bytes.len(),
-                    width: tinyskia_requested_size.width(),
-                    height: tinyskia_requested_size.height(),
-                };
-
-                RasterImage {
-                    metadata: ImageMetadata {
-                        width: tinyskia_requested_size.width(),
-                        height: tinyskia_requested_size.height(),
-                    },
-                    format: PixelFormat::RGBA8,
-                    frames: vec![frame],
-                    bytes: Arc::new(bytes),
-                    id: None,
-                    cors_status: vector_image.cors_status,
-                    load_time: None,
-                    is_opaque: false,
-                    loop_count: None,
+        // Synchronous, size-keyed cached rasterization path used by Canvas 2D `drawImage`,
+        // `createPattern`, `createImageBitmap`, WebGL, and WebGPU for `HTMLImageElement` SVGs.
+        if svg_id == Some(SYNC_VECTOR_RASTERIZE_SENTINEL) {
+            let vector_image = {
+                let store = self.store.lock();
+                if let Some(result) = store
+                    .rasterized_vector_images
+                    .get(&(image_id, requested_size))
+                    .and_then(|task| task.result.as_ref())
+                {
+                    return RasterizationResult::Image(result.clone());
                 }
-            }));
-            SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
+                if let Some(cached) = store
+                    .sync_rasterized_vector_images
+                    .get(&(image_id, requested_size))
+                {
+                    return RasterizationResult::Image(cached.clone());
+                }
+                let Some(vector_image) = store.vector_images.get(&image_id).cloned() else {
+                    warn!("Unknown image id {image_id:?} requested for synchronous rasterization");
+                    return RasterizationResult::InvalidSvgParameters;
+                };
+                vector_image
+            };
 
-            match resvg_result {
+            let Some(tinyskia_requested_size) =
+                compute_svg_raster_size(&vector_image, requested_size)
+            else {
+                return RasterizationResult::InvalidSvgParameters;
+            };
+
+            return match render_svg_to_raster_image(&vector_image, tinyskia_requested_size) {
                 Ok(rasterized_image) => {
-                    let mut store = store.lock();
-                    store.load_image_with_keycache(PendingKey::Svg((
-                        image_id,
-                        rasterized_image,
-                        requested_size,
-                    )));
+                    let mut store = self.store.lock();
+                    store
+                        .sync_rasterized_vector_images
+                        .insert((image_id, requested_size), rasterized_image.clone());
+                    RasterizationResult::Image(rasterized_image)
                 },
-                Err(_) => {
-                    warn!("resvg panicked while rasterizing SVG image {image_id:?} at {requested_size:?}");
-                    let mut store = store.lock();
-                    // Clean up data for this rasterization request.
+                Err(()) => {
+                    warn!(
+                        "resvg panicked while synchronously rasterizing SVG image {image_id:?} at {requested_size:?}"
+                    );
+                    self.store.lock().vector_images.remove(&image_id);
+                    RasterizationResult::InvalidSvgParameters
+                },
+            };
+        }
+
+        let job = {
+            let mut store = self.store.lock();
+            let Some(vector_image) = store.vector_images.get(&image_id).cloned() else {
+                warn!("Unknown image id {image_id:?} requested for rasterization");
+                return RasterizationResult::InvalidSvgParameters;
+            };
+
+            // This early return relies on the fact that the result of image rasterization cannot
+            // ever be `None`. If that were the case we would need to check whether the entry
+            // in the `HashMap` was `Occupied` or not.
+            let entry = store
+                .rasterized_vector_images
+                .entry((image_id, requested_size))
+                .or_default();
+            if let Some(result) = entry.result.as_ref() {
+                return RasterizationResult::Image(result.clone());
+            }
+
+            if let Some(u) = svg_id &&
+                let Some(old_mapped_image_id) =
+                    self.svg_id_image_id_map.lock().insert(u, image_id) &&
+                old_mapped_image_id != image_id
+            {
+                let preserve_key = store.svg_persistent_images.get(&u).map(|p| p.image_key);
+                store.vector_images.remove(&old_mapped_image_id);
+                let old_entries = store
+                    .rasterized_vector_images
+                    .keys()
+                    .filter(|(id, _)| *id == old_mapped_image_id)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for (id, sz) in old_entries {
+                    store.remove_rasterized_vector_image_preserving_persistent(
+                        &id,
+                        &sz,
+                        preserve_key,
+                        false,
+                    );
+                }
+                store
+                    .svg_rasterization_task_store
+                    .remove_all_for_id(old_mapped_image_id);
+            }
+
+            let Some(tinyskia_requested_size) =
+                compute_svg_raster_size(&vector_image, requested_size)
+            else {
+                return RasterizationResult::InvalidSvgParameters;
+            };
+
+            if store
+                .svg_rasterization_task_store
+                .is_or_set_being_rasterized(image_id, requested_size)
+            {
+                return RasterizationResult::PendingRasterization;
+            }
+
+            if let Some(u) = svg_id {
+                let flight = store.svg_raster_flight.entry(u).or_default();
+                if flight.in_flight {
+                    flight.pending_latest = Some((image_id, requested_size));
                     store
                         .svg_rasterization_task_store
                         .remove_being_rasterized(image_id, requested_size);
-                    store
-                        .rasterized_vector_images
-                        .remove(&(image_id, requested_size));
-
-                    // Remove the `image_id` from `vector_images` so the check at the top of this
-                    // method will fail for subsequent calls and won't trigger rasterization
-                    // again. Note, however, this means subsequent rasterization requests for
-                    // a different `requested_size` will also fail, but the panics in resvg so far
-                    // seem indepenent of the size, so this should be good enough.
-                    store.vector_images.remove(&image_id);
-                },
+                    return RasterizationResult::PendingRasterization;
+                }
+                flight.in_flight = true;
             }
-        });
+
+            PendingSvgRasterJob {
+                image_id,
+                vector_image,
+                requested_size,
+                tinyskia_requested_size,
+                svg_id,
+            }
+        };
+
+        spawn_svg_rasterization(self.store.clone(), self.thread_pool.clone(), job);
         RasterizationResult::PendingRasterization
     }
 
@@ -1357,11 +1802,23 @@ impl ImageCache for ImageCacheImpl {
         let mut evicted_raster_listeners = Vec::new();
         {
             let mut store = self.store.lock();
+            store.svg_raster_flight.remove(svg_id);
+            let persistent_key = store
+                .svg_persistent_images
+                .remove(svg_id)
+                .map(|persistent| persistent.image_key);
+
             if let Some(mapped_image_id) = self.svg_id_image_id_map.lock().remove(svg_id) {
                 if let Some(pending_load) = store.pending_loads.remove(&mapped_image_id) {
                     evicted_load_listeners = pending_load.listeners;
                 }
                 store.vector_images.remove(&mapped_image_id);
+                store
+                    .sync_rasterized_vector_images
+                    .retain(|(id, _), _| *id != mapped_image_id);
+                store
+                    .svg_rasterization_task_store
+                    .remove_all_for_id(mapped_image_id);
                 let images_to_remove = store
                     .rasterized_vector_images
                     .keys()
@@ -1369,11 +1826,23 @@ impl ImageCache for ImageCacheImpl {
                     .cloned()
                     .collect::<Vec<_>>();
                 for (id, requested_size) in images_to_remove {
-                    let listeners = store.remove_rasterized_vector_image(&id, &requested_size);
+                    let listeners = store.remove_rasterized_vector_image_preserving_persistent(
+                        &id,
+                        &requested_size,
+                        persistent_key,
+                        true,
+                    );
                     if !listeners.is_empty() {
                         evicted_raster_listeners.push((id, requested_size, listeners));
                     }
                 }
+            }
+
+            if let Some(key) = persistent_key {
+                store.paint_api.update_images(
+                    store.webview_id.into(),
+                    vec![ImageUpdate::DeleteImage(key)].into(),
+                );
             }
         }
         for listener in evicted_load_listeners {
@@ -1422,9 +1891,11 @@ impl ImageCache for ImageCacheImpl {
 
         let mut evicted_load_listeners = Vec::new();
         let mut evicted_raster_listeners = Vec::new();
+        let mut proactive_job: Option<PendingSvgRasterJob> = None;
         {
             let mut store = self.store.lock();
             let key = store.pending_loads.next_id();
+            let preserve_key = store.svg_persistent_images.get(&svg_id).map(|p| p.image_key);
 
             let vector_image = VectorImage {
                 id: key,
@@ -1437,7 +1908,7 @@ impl ImageCache for ImageCacheImpl {
                 load_time: Some(CrossProcessInstant::now()),
             };
 
-            store.vector_images.insert(key, vector_image_data);
+            store.vector_images.insert(key, vector_image_data.clone());
             let image_response = ImageResponse::Loaded(Image::Vector(vector_image), url.clone());
             let completed_load = CompletedLoad::new(image_response, key);
             if let Some(previous_completed) = store
@@ -1447,6 +1918,7 @@ impl ImageCache for ImageCacheImpl {
                 let old_id = previous_completed.id;
                 if old_id != key {
                     store.vector_images.remove(&old_id);
+                    store.svg_rasterization_task_store.remove_all_for_id(old_id);
                     let images_to_remove = store
                         .rasterized_vector_images
                         .keys()
@@ -1454,7 +1926,12 @@ impl ImageCache for ImageCacheImpl {
                         .cloned()
                         .collect::<Vec<_>>();
                     for (id, requested_size) in images_to_remove {
-                        let listeners = store.remove_rasterized_vector_image(&id, &requested_size);
+                        let listeners = store.remove_rasterized_vector_image_preserving_persistent(
+                            &id,
+                            &requested_size,
+                            preserve_key,
+                            false,
+                        );
                         if !listeners.is_empty() {
                             evicted_raster_listeners.push((id, requested_size, listeners));
                         }
@@ -1469,6 +1946,9 @@ impl ImageCache for ImageCacheImpl {
                     evicted_load_listeners = pending_load.listeners;
                 }
                 store.vector_images.remove(&old_mapped_image_id);
+                store
+                    .svg_rasterization_task_store
+                    .remove_all_for_id(old_mapped_image_id);
                 let images_to_remove = store
                     .rasterized_vector_images
                     .keys()
@@ -1476,12 +1956,51 @@ impl ImageCache for ImageCacheImpl {
                     .cloned()
                     .collect::<Vec<_>>();
                 for (id, requested_size) in images_to_remove {
-                    let listeners = store.remove_rasterized_vector_image(&id, &requested_size);
+                    let listeners = store.remove_rasterized_vector_image_preserving_persistent(
+                        &id,
+                        &requested_size,
+                        preserve_key,
+                        false,
+                    );
                     if !listeners.is_empty() {
                         evicted_raster_listeners.push((id, requested_size, listeners));
                     }
                 }
             }
+
+            // If this inline `<svg>` already has an established layout rasterization size,
+            // proactively kick off in-place background rasterization immediately (single-flight
+            // coalesced) so the updated pixels are often ready before the next layout pass even
+            // inspects this generation!
+            if let Some(target_size) = store.svg_persistent_images.get(&svg_id).map(|p| p.last_size) &&
+                let Some(tinyskia_requested_size) =
+                    compute_svg_raster_size(&vector_image_data, target_size)
+            {
+                store
+                    .rasterized_vector_images
+                    .entry((key, target_size))
+                    .or_default();
+                let flight = store.svg_raster_flight.entry(svg_id).or_default();
+                if flight.in_flight {
+                    flight.pending_latest = Some((key, target_size));
+                } else {
+                    flight.in_flight = true;
+                    store
+                        .svg_rasterization_task_store
+                        .is_or_set_being_rasterized(key, target_size);
+                    proactive_job = Some(PendingSvgRasterJob {
+                        image_id: key,
+                        vector_image: vector_image_data,
+                        requested_size: target_size,
+                        tinyskia_requested_size,
+                        svg_id: Some(svg_id),
+                    });
+                }
+            }
+        }
+
+        if let Some(job) = proactive_job {
+            spawn_svg_rasterization(self.store.clone(), self.thread_pool.clone(), job);
         }
 
         for listener in evicted_load_listeners {
@@ -1497,6 +2016,39 @@ impl ImageCache for ImageCacheImpl {
                     },
                 ));
             }
+        }
+
+        true
+    }
+
+    fn update_inline_svg_in_place(&self, svg_id: Uuid, xml_bytes: Vec<u8>) -> bool {
+        let should_spawn = {
+            let mut store = self.store.lock();
+            if !store.svg_persistent_images.contains_key(&svg_id) {
+                return false;
+            }
+            let pending = PendingAsyncSvgXml {
+                xml_bytes,
+                usvg_options: self.usvg_options.clone(),
+                font_resolver: self.usvg_font_resolver.clone(),
+            };
+            let flight = store.svg_raster_flight.entry(svg_id).or_default();
+            if flight.in_flight {
+                flight.pending_latest_xml = Some(pending);
+                None
+            } else {
+                flight.in_flight = true;
+                Some(pending)
+            }
+        };
+
+        if let Some(pending) = should_spawn {
+            spawn_async_inline_svg_update(
+                self.store.clone(),
+                self.thread_pool.clone(),
+                svg_id,
+                pending,
+            );
         }
 
         true
@@ -1631,8 +2183,12 @@ impl ImageCache for ImageCacheImpl {
         }
 
         let store = self.store.clone();
+        let pool_for_next = self.thread_pool.clone();
         self.thread_pool.spawn(move || {
-            store.lock().insert_keys_and_load_images(image_keys);
+            let next_jobs = store.lock().insert_keys_and_load_images(image_keys);
+            for next_job in next_jobs {
+                spawn_svg_rasterization(store.clone(), pool_for_next.clone(), next_job);
+            }
         });
     }
 
@@ -1684,27 +2240,33 @@ impl ImageCacheStore {
     /// Clear the image cache.
     // Webrender currently does not care about keys that are loaded but do not have an image attached to it.
     fn clear(&mut self) {
-        let deletions: smallvec::SmallVec<_> = self
-            .completed_loads
-            .values()
-            .filter_map(|load| match &load.image_response {
-                ImageResponse::Loaded(Image::Raster(image), _) => {
-                    image.id.map(ImageUpdate::DeleteImage)
-                },
-                _ => None,
-            })
-            .chain(
-                self.rasterized_vector_images
-                    .values()
-                    .filter_map(|task| task.result.as_ref()?.id.map(ImageUpdate::DeleteImage)),
-            )
-            .chain(
-                self.broken_image_icon_image
-                    .get()
-                    .and_then(|icon| icon.as_ref())
-                    .and_then(|icon| icon.id)
-                    .map(ImageUpdate::DeleteImage),
-            )
+        let mut keys_to_delete: FxHashSet<WebRenderImageKey> = FxHashSet::default();
+        for load in self.completed_loads.values() {
+            if let ImageResponse::Loaded(Image::Raster(image), _) = &load.image_response &&
+                let Some(id) = image.id
+            {
+                keys_to_delete.insert(id);
+            }
+        }
+        for task in self.rasterized_vector_images.values() {
+            if let Some(id) = task.result.as_ref().and_then(|r| r.id) {
+                keys_to_delete.insert(id);
+            }
+        }
+        for persistent in self.svg_persistent_images.values() {
+            keys_to_delete.insert(persistent.image_key);
+        }
+        if let Some(id) = self
+            .broken_image_icon_image
+            .get()
+            .and_then(|icon| icon.as_ref())
+            .and_then(|icon| icon.id)
+        {
+            keys_to_delete.insert(id);
+        }
+        let deletions: smallvec::SmallVec<_> = keys_to_delete
+            .into_iter()
+            .map(ImageUpdate::DeleteImage)
             .collect();
         if !deletions.is_empty() {
             self.paint_api
@@ -1716,6 +2278,9 @@ impl ImageCacheStore {
         self.completed_loads = Default::default();
         self.vector_images = Default::default();
         self.rasterized_vector_images = Default::default();
+        self.sync_rasterized_vector_images = Default::default();
+        self.svg_persistent_images = Default::default();
+        self.svg_raster_flight = Default::default();
         self.svg_rasterization_task_store = Default::default();
         self.pending_loads = Default::default();
         self.key_cache = Default::default();

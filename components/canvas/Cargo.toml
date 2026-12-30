@@ -21,6 +21,7 @@ bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 crossbeam-channel = { workspace = true }
 euclid = { workspace = true }
 fonts = { workspace = true }
+glow = { workspace = true }
 kurbo = { workspace = true }
 log = { workspace = true }
 malloc_size_of = { workspace = true }
@@ -34,6 +35,7 @@ servo-canvas-traits = { workspace = true }
 servo-config = { workspace = true }
 servo-tracing = { workspace = true }
 stylo = { workspace = true }
+surfman = { workspace = true }
 tracing = { workspace = true, optional = true }
 vello_cpu = { workspace = true }
 webrender_api = { workspace = true }

@@ -101,6 +101,10 @@ pub(crate) struct OneshotTimers {
     ///    original timer is rescheduled when it is the next one to get called.
     #[no_trace]
     expected_event_id: Cell<TimerEventId>,
+    /// The handle of the earliest timer for which `expected_event_id` is currently
+    /// scheduled, preventing redundant timer tasks when a timer callback schedules
+    /// the next timer before `fire_timer` finishes.
+    scheduled_handle: Cell<Option<OneshotTimerHandle>>,
     /// <https://html.spec.whatwg.org/multipage/#map-of-active-timers>
     /// TODO this should also be used for the other timers
     /// as per <html.spec.whatwg.org/multipage/#map-of-settimeout-and-setinterval-ids>Z.
@@ -285,6 +289,7 @@ impl OneshotTimers {
             suspended_since: Cell::new(None),
             suspension_offset: Cell::new(Duration::ZERO),
             expected_event_id: Cell::new(TimerEventId(0)),
+            scheduled_handle: Cell::new(None),
             map_of_active_timers: Default::default(),
             runsteps_queues: Default::default(),
             next_runsteps_key: Cell::new(1),
@@ -489,6 +494,7 @@ impl OneshotTimers {
 
         // select timers to run to prevent firing timers
         // that were installed during fire of another timer
+        self.scheduled_handle.set(None);
         {
             let mut timers = self.timers.borrow_mut();
             let mut due_timers = self.due_timers.borrow_mut();
@@ -640,13 +646,31 @@ impl OneshotTimers {
             return;
         }
 
-        let timers = self.timers.borrow();
-        let Some(timer) = timers.back() else {
-            return;
+        let (timer_handle, source, scheduled_for, is_interval) = {
+            let timers = self.timers.borrow();
+            let Some(timer) = timers.back() else {
+                return;
+            };
+            let is_interval = matches!(
+                &timer.callback,
+                OneshotTimerOrJsCallback::Js(js_task)
+                    if js_task.data.is_interval == IsInterval::Interval
+            );
+            (
+                timer.data.handle,
+                timer.data.source,
+                timer.data.scheduled_for,
+                is_interval,
+            )
         };
 
+        if self.scheduled_handle.get() == Some(timer_handle) {
+            return;
+        }
+
         let expected_event_id = self.invalidate_expected_event_id();
-        let context = match timer.data.source {
+        self.scheduled_handle.set(Some(timer_handle));
+        let context = match source {
             TimerSource::FromWorker => {
                 TimerListenerContext::Worker(Trusted::new(&*self.global_scope))
             },
@@ -655,27 +679,36 @@ impl OneshotTimers {
 
         // Step 12. Let completionStep be an algorithm step which queues a global
         // task on the timer task source given global to run task.
-        let callback = TimerListener {
+        let listener = TimerListener {
             context,
             task_source: self
                 .global_scope
                 .task_manager()
                 .timer_task_source()
                 .to_sendable(),
-            source: timer.data.source,
+            source,
             id: expected_event_id,
-        }
-        .into_callback();
-
-        let event_request = TimerEventRequest {
-            callback,
-            duration: timer.data.scheduled_for - self.base_time(),
         };
 
-        self.global_scope.schedule_timer(event_request);
+        let duration = scheduled_for.saturating_duration_since(self.base_time());
+        if duration.is_zero() && !is_interval {
+            // Fast path for non-clamped zero-delay timers (e.g. `setTimeout(f, 0)` with
+            // `nesting_level <= 5`): enqueue directly onto the timer task source instead
+            // of routing through `TimerScheduler`'s heap and timer wakeup channel, while
+            // preserving FIFO ordering and `clearTimeout` cancellation via `expected_event_id`.
+            listener.handle(TimerEvent(source, expected_event_id));
+        } else {
+            let event_request = TimerEventRequest {
+                callback: listener.into_callback(),
+                duration,
+            };
+
+            self.global_scope.schedule_timer(event_request);
+        }
     }
 
     fn invalidate_expected_event_id(&self) -> TimerEventId {
+        self.scheduled_handle.set(None);
         let TimerEventId(currently_expected) = self.expected_event_id.get();
         let next_id = TimerEventId(currently_expected + 1);
         debug!(
@@ -714,6 +747,7 @@ impl OneshotTimers {
 
     pub(crate) fn clear(&self) {
         self.timers.borrow_mut().clear();
+        self.invalidate_expected_event_id();
         self.js_timers.clear();
     }
 }

@@ -142,12 +142,14 @@ pub(crate) unsafe fn create_global_object<D: DomTypes>(
     mut rval: MutableHandleObject,
     origin: &MutableOrigin,
     use_system_compartment: bool,
+    shared_memory_and_atomics: bool,
 ) {
     assert!(rval.is_null());
 
     let mut options = RealmOptions::default();
     options.creationOptions_.traceGlobal_ = Some(trace);
-    options.creationOptions_.sharedMemoryAndAtomics_ = false;
+    options.creationOptions_.sharedMemoryAndAtomics_ = shared_memory_and_atomics;
+    options.creationOptions_.coopAndCoep_ = true;
     if use_system_compartment {
         options.creationOptions_.compSpec_ = CompartmentSpecifier::NewCompartmentAndZone;
         options.creationOptions_.__bindgen_anon_1.comp_ = std::ptr::null_mut();

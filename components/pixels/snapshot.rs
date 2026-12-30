@@ -223,7 +223,23 @@ impl Snapshot {
         }
     }
 
+    pub fn is_owned(&self) -> bool {
+        matches!(self.data, SnapshotData::Owned(_))
+    }
+
+    /// If this snapshot is backed by a shared immutable `Arc<Vec<u8>>`, returns a reference
+    /// to the backing buffer and its byte range.
+    pub fn shared_vec(&self) -> Option<(&Arc<Vec<u8>>, &Range<usize>)> {
+        match &self.data {
+            SnapshotData::SharedVec(data, byte_range) => Some((data, byte_range)),
+            SnapshotData::SharedMemory(..) | SnapshotData::Owned(..) => None,
+        }
+    }
+
     pub fn get_rect(&self, rect: Rect<u32>) -> Self {
+        if !rect.is_empty() && rect == Rect::from_size(self.size) {
+            return self.clone();
+        }
         let data = rgba8_get_rect(self.as_raw_bytes(), self.size(), rect).to_vec();
         Self::from_vec(rect.size, self.format, self.alpha_mode, data)
     }
@@ -451,6 +467,56 @@ impl SharedSnapshot {
         Snapshot {
             size: self.size,
             data: SnapshotData::SharedMemory(self.data.clone(), self.byte_range.clone()),
+            format: self.format,
+            alpha_mode: self.alpha_mode,
+        }
+    }
+
+    /// Convert into a [`Snapshot`], reusing owned storage without copying when uniquely held
+    /// in single-process mode (avoiding redundant copies before in-place format/alpha transforms).
+    pub fn into_owned(self) -> Snapshot {
+        let data = match Arc::try_unwrap(self.data) {
+            Ok(shm) => {
+                let arc_vec = shm.into_arc_vec();
+                if self.byte_range == (0..arc_vec.len()) {
+                    match Arc::try_unwrap(arc_vec) {
+                        Ok(vec) => SnapshotData::Owned(vec),
+                        Err(arc_vec) => SnapshotData::SharedVec(arc_vec, self.byte_range),
+                    }
+                } else {
+                    SnapshotData::SharedVec(arc_vec, self.byte_range)
+                }
+            },
+            Err(shared) => SnapshotData::SharedMemory(shared, self.byte_range),
+        };
+        Snapshot {
+            size: self.size,
+            data,
+            format: self.format,
+            alpha_mode: self.alpha_mode,
+        }
+    }
+
+    /// Convert into a [`Snapshot`] backed by [`SnapshotData::Owned`] (when uniquely held) or
+    /// [`SnapshotData::SharedVec`] (exposing the underlying `Arc<Vec<u8>>` for zero-copy pixmap
+    /// caching). Call only in single-process mode where `GenericSharedMemory::into_arc_vec` does
+    /// not copy.
+    pub fn into_in_process_snapshot(self) -> Snapshot {
+        let arc_vec = match Arc::try_unwrap(self.data) {
+            Ok(shm) => shm.into_arc_vec(),
+            Err(shared) => (*shared).clone().into_arc_vec(),
+        };
+        let data = if self.byte_range == (0..arc_vec.len()) {
+            match Arc::try_unwrap(arc_vec) {
+                Ok(vec) => SnapshotData::Owned(vec),
+                Err(arc_vec) => SnapshotData::SharedVec(arc_vec, self.byte_range),
+            }
+        } else {
+            SnapshotData::SharedVec(arc_vec, self.byte_range)
+        };
+        Snapshot {
+            size: self.size,
+            data,
             format: self.format,
             alpha_mode: self.alpha_mode,
         }

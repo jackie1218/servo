@@ -15,7 +15,7 @@ use crate::backend::GenericDrawTarget;
 
 // Asserts on WR texture cache update for zero sized image with raw data.
 // https://github.com/servo/webrender/blob/main/webrender/src/texture_cache.rs#L1475
-const MIN_WR_IMAGE_SIZE: Size2D<u64> = Size2D::new(1, 1);
+pub(crate) const MIN_WR_IMAGE_SIZE: Size2D<u64> = Size2D::new(1, 1);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Filter {
@@ -39,6 +39,36 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             paint_api,
             image_key: None,
         }
+    }
+
+    pub(crate) fn from_parts(
+        draw_target: DrawTarget,
+        paint_api: CrossProcessPaintApi,
+        image_key: Option<ImageKey>,
+    ) -> CanvasData<DrawTarget> {
+        CanvasData {
+            draw_target,
+            paint_api,
+            image_key,
+        }
+    }
+
+    pub(crate) fn get_size(&self) -> Size2D<i32> {
+        self.draw_target.get_size()
+    }
+
+    pub(crate) fn image_key(&self) -> Option<ImageKey> {
+        self.image_key
+    }
+
+    /// Take ownership of the WebRender [`ImageKey`] without deleting it on drop, used when
+    /// seamlessly transitioning a canvas between GPU and CPU backends.
+    pub(crate) fn take_image_key(&mut self) -> Option<ImageKey> {
+        self.image_key.take()
+    }
+
+    pub(crate) fn draw_target(&self) -> &DrawTarget {
+        &self.draw_target
     }
 
     pub(crate) fn set_image_key(&mut self, image_key: ImageKey) {
@@ -75,6 +105,107 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             .collect()
     }
 
+    pub(crate) fn size(&self) -> Size2D<i32> {
+        self.draw_target.get_size()
+    }
+
+    pub(crate) fn source_surface(&mut self) -> DrawTarget::SourceSurface {
+        self.draw_target.surface()
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn draw_source_surface(
+        &mut self,
+        surface: DrawTarget::SourceSurface,
+        source_size: Size2D<u32>,
+        dest_rect: Rect<f64>,
+        smoothing_enabled: bool,
+        shadow_options: ShadowOptions,
+        composition_options: CompositionOptions,
+        transform: Transform2D<f64>,
+    ) {
+        if source_size.is_empty() {
+            return;
+        }
+        let image_rect = Rect::new(Point2D::zero(), source_size.cast());
+        let filter = if smoothing_enabled {
+            Filter::Bilinear
+        } else {
+            Filter::Nearest
+        };
+        let writer = |draw_target: &mut DrawTarget, transform| {
+            draw_target.draw_surface(
+                surface,
+                dest_rect,
+                image_rect,
+                filter,
+                composition_options,
+                transform,
+            );
+        };
+        if shadow_options.need_to_draw_shadow() {
+            let rect = Rect::new(
+                Point2D::new(dest_rect.origin.x as f32, dest_rect.origin.y as f32),
+                Size2D::new(dest_rect.size.width as f32, dest_rect.size.height as f32),
+            );
+            self.draw_with_shadow(
+                &rect,
+                shadow_options,
+                composition_options,
+                transform,
+                writer,
+            );
+        } else {
+            writer(&mut self.draw_target, transform);
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn draw_surface_in_canvas(
+        &mut self,
+        surface: DrawTarget::SourceSurface,
+        dest_rect: Rect<f64>,
+        source_rect: Rect<f64>,
+        smoothing_enabled: bool,
+        shadow_options: ShadowOptions,
+        composition_options: CompositionOptions,
+        transform: Transform2D<f64>,
+    ) {
+        if source_rect.is_empty() {
+            return;
+        }
+        let filter = if smoothing_enabled {
+            Filter::Bilinear
+        } else {
+            Filter::Nearest
+        };
+        let writer = |draw_target: &mut DrawTarget, transform| {
+            draw_target.draw_surface(
+                surface,
+                dest_rect,
+                source_rect,
+                filter,
+                composition_options,
+                transform,
+            );
+        };
+        if shadow_options.need_to_draw_shadow() {
+            let rect = Rect::new(
+                Point2D::new(dest_rect.origin.x as f32, dest_rect.origin.y as f32),
+                Size2D::new(dest_rect.size.width as f32, dest_rect.size.height as f32),
+            );
+            self.draw_with_shadow(
+                &rect,
+                shadow_options,
+                composition_options,
+                transform,
+                writer,
+            );
+        } else {
+            writer(&mut self.draw_target, transform);
+        }
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn draw_image(
         &mut self,
@@ -88,8 +219,11 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
     ) {
         // We round up the floating pixel values to draw the pixels
         let source_rect = source_rect.ceil();
-        // It discards the extra pixels (if any) that won't be painted
-        let snapshot = if Rect::from_size(snapshot.size().to_f64()).contains_rect(&source_rect) {
+        let full_rect = Rect::from_size(snapshot.size().to_f64());
+        // Avoid allocating and copying all pixels when drawing the entire snapshot.
+        let snapshot = if source_rect == full_rect {
+            snapshot
+        } else if full_rect.contains_rect(&source_rect) {
             snapshot.get_rect(source_rect.to_u32())
         } else {
             snapshot
@@ -334,7 +468,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         if self.draw_target.get_size() == target_size {
             self.draw_target.clear_to_transparent_black();
         } else {
-            self.draw_target = self.draw_target.create_similar_draw_target(&target_size);
+            self.draw_target.resize_and_clear(target_size);
         }
 
         self.update_image_rendering(None);
@@ -358,16 +492,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata>
     pub(crate) fn put_image_data(&mut self, snapshot: Snapshot, rect: Rect<u32>) {
-        assert_eq!(rect.size, snapshot.size());
-        let source_surface = self
-            .draw_target
-            .create_source_surface_from_data(snapshot)
-            .unwrap();
-        self.draw_target.copy_surface(
-            source_surface,
-            Rect::from_size(rect.size.to_i32()),
-            rect.origin.to_i32(),
-        );
+        self.draw_target.put_image_data(snapshot, rect);
     }
 
     fn create_draw_target_for_shadow(&self, source_rect: &Rect<f32>) -> DrawTarget {
@@ -445,21 +570,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
     /// read_rect: The area of the canvas we want to read from
     #[servo_tracing::instrument(skip_all)]
     pub(crate) fn read_pixels(&mut self, read_rect: Option<Rect<u32>>) -> Snapshot {
-        let canvas_size = self.draw_target.get_size().cast();
-
-        if let Some(read_rect) = read_rect {
-            let canvas_rect = Rect::from_size(canvas_size);
-            if canvas_rect
-                .intersection(&read_rect)
-                .is_none_or(|rect| rect.is_empty())
-            {
-                Snapshot::empty()
-            } else {
-                self.draw_target.snapshot().get_rect(read_rect)
-            }
-        } else {
-            self.draw_target.snapshot()
-        }
+        self.draw_target.snapshot_rect(read_rect)
     }
 
     pub(crate) fn pop_clips(&mut self, clips: usize) {

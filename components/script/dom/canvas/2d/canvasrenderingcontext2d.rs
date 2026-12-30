@@ -105,6 +105,9 @@ impl CanvasRenderingContext2D {
     ) -> Option<CanvasRenderingContext2D> {
         let canvas_state =
             CanvasState::new(global, Size2D::new(size.width as u64, size.height as u64))?;
+        if settings.willReadFrequently {
+            canvas_state.set_will_read_frequently(true);
+        }
         Some(CanvasRenderingContext2D {
             reflector_: Reflector::new(),
             canvas,
@@ -185,11 +188,14 @@ impl CanvasContext for CanvasRenderingContext2D {
         if !self.canvas_state.is_paintable() {
             return None;
         }
+        if let Some(snapshot) = self.canvas_state.cached_full_snapshot() {
+            return Some(snapshot);
+        }
 
         let (sender, receiver) = generic_channel::channel().unwrap();
         self.canvas_state
             .send_canvas_command_immediate(CanvasCommand::GetImageData(None, sender));
-        Some(receiver.recv().unwrap().to_owned())
+        Some(receiver.recv().unwrap().into_owned())
     }
 
     fn origin_is_clean(&self) -> bool {

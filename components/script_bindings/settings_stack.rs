@@ -35,15 +35,27 @@ where
     D: DomTypes,
 {
     let settings_stack = <D as DomHelpers<D>>::settings_stack();
-    let _span = settings_stack.with(|stack| {
+    settings_stack.with(|stack| {
         trace!("Prepare to run script with {:p}", global);
         let mut stack = stack.borrow_mut();
         stack.push(StackEntry {
             global: Dom::from_ref(global),
             kind: StackEntryKind::Entry,
         });
-        profile_traits::info_span!("ScriptEvaluate", url = global.get_url().to_string()).entered()
     });
+    #[cfg(feature = "tracing")]
+    let _span = if tracing::enabled!(tracing::Level::INFO) {
+        Some(
+            tracing::info_span!(
+                "ScriptEvaluate",
+                servo_profiling = true,
+                url = %global.get_url(),
+            )
+            .entered(),
+        )
+    } else {
+        None
+    };
     let result = f(cx);
     let stack_is_empty = settings_stack.with(|stack| {
         let mut stack = stack.borrow_mut();

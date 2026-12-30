@@ -300,15 +300,27 @@ impl ReplacedContents {
         let svg_source = match svg_data.source {
             None => {
                 // The SVGSVGElement is not yet serialized, so we add it to a list
-                // and hand it over to script to peform the serialization.
+                // and hand it over to script to perform the serialization.
                 context
                     .image_resolver
                     .queue_svg_element_for_serialization(node);
                 None
             },
+            // A `#dirty` fragment on a synthetic inline-SVG URL indicates the subtree mutated
+            // since the last serialization: queue re-serialization while continuing to resolve
+            // and render the previous generation with zero blank frames.
+            Some(Ok(mut url)) => {
+                if url.scheme() == "about" && url.fragment() == Some("dirty") {
+                    context
+                        .image_resolver
+                        .queue_svg_element_for_serialization(node);
+                    url.set_fragment(None);
+                }
+                Some(url)
+            },
             // If `svg_source_result` is `Err()`, it means that the previous attempt
             // had errored, then don't attempt to serialize again.
-            Some(svg_source_result) => svg_source_result.ok(),
+            Some(Err(())) => None,
         };
 
         let cached_image = svg_source.and_then(|svg_source| {
@@ -690,13 +702,12 @@ impl ReplacedContents {
                 let tag = self.base_fragment_info.tag.unwrap();
                 layout_context
                     .image_resolver
-                    .rasterize_vector_image(
+                    .rasterize_vector_image_key(
                         vector_image.id,
                         raster_size,
                         tag.node,
                         vector_image.svg_id,
                     )
-                    .and_then(|image| image.id)
                     .map(|image_key| {
                         FragmentAndLogicalRect::new(
                             Fragment::Image(Arc::new(ImageFragment {

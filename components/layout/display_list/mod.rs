@@ -16,6 +16,7 @@ use fonts::{FontMetrics, ShapedTextSlice, TypographicMode};
 use gradient::WebRenderGradient;
 use layout_api::ReflowStatistics;
 use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo, TouchAction};
+use rustc_hash::{FxHashMap, FxHashSet};
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, ScrollTreeNodeId};
@@ -43,6 +44,7 @@ use style::values::computed::{
 use style::values::generics::NonNegative;
 use style::values::generics::color::ColorOrAuto;
 use style::values::generics::rect::Rect as StyleRect;
+use style::values::specified::WillChangeBits;
 use style::values::specified::text::TextDecorationLine;
 use style_traits::{CSSPixel as StyloCSSPixel, DevicePixel as StyloDevicePixel};
 use webrender_api::units::{
@@ -65,7 +67,7 @@ pub(crate) use crate::display_list::conversions::ToWebRender;
 use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler, TraversalState};
 use crate::flow::inline::TypesetOrientation;
 use crate::fragment_tree::{
-    BackgroundMode, BaseFragment, BoxFragment, BoxFragmentWithStyle,
+    BackgroundMode, BaseFragment, BoxFragment, BoxFragmentWithStyle, CachedGlyphRun,
     CumulativeContentRectCalculation, Fragment, FragmentFlags, FragmentStatus, FragmentTree,
     IFrameFragment, ImageFragment, PositioningFragment, SpecificLayoutInfo, Tag, TextFragment,
 };
@@ -117,6 +119,237 @@ const OUTLINE_AUTO_WIDTH: f32 = 2.0;
 /// The width of the border radius to use for `outline: auto` when the element does
 /// not already have a border radius.
 const OUTLINE_AUTO_BORDER_RADIUS: f32 = 2.0;
+
+/// Column-major 4x5 color matrices (`FilterOp::ColorMatrix`) used to composite
+/// `background-clip: text` purely on the GPU using WebRender's `MixBlendMode`
+/// and `ColorMatrix` primitives without CPU glyph rasterization or texture uploads.
+///
+/// For any background pixel `(Br, Bg, Bb, Ba)` and anti-aliased glyph coverage
+/// `m in [0, 1]`:
+/// - Pass 1 (`RG`): encodes `(Br, Bg, Ba, 1)`, multiplies by `(1, 1, m, 1)` to
+///   obtain `(Br, Bg, Ba*m, 1)`, then extracts `(Br, Bg, 0, 0.5*Ba*m)` ->
+///   premultiplied `(0.5*Br*Ba*m, 0.5*Bg*Ba*m, 0, 0.5*Ba*m)`.
+/// - Pass 2 (`B`): encodes `(Ba, 0, Bb, 1)`, multiplies by `(m, 1, 1, 1)` to
+///   obtain `(Ba*m, 0, Bb, 1)`, then extracts `(0, 0, Bb, 0.5*Ba*m)` ->
+///   premultiplied `(0, 0, 0.5*Bb*Ba*m, 0.5*Ba*m)`.
+/// - `MixBlendMode::PlusLighter` sums both premultiplied surfaces into
+///   `(0.5*Br*Ba*m, 0.5*Bg*Ba*m, 0.5*Bb*Ba*m, Ba*m)`.
+/// - The outer `ColorMatrix` scales unpremultiplied RGB by `2.0`, yielding
+///   `(Br, Bg, Bb, Ba*m)` composited over the page with standard `SRC_OVER`.
+const BG_CLIP_TEXT_BG_TO_RG_ALPHA: [f32; 20] = [
+    1.0, 0.0, 0.0, 0.0, // col 0: R -> R'
+    0.0, 1.0, 0.0, 0.0, // col 1: G -> G'
+    0.0, 0.0, 0.0, 0.0, // col 2: B -> unused
+    0.0, 0.0, 1.0, 0.0, // col 3: A -> B'
+    0.0, 0.0, 0.0, 1.0, // offset: A' = 1
+];
+
+const BG_CLIP_TEXT_EXTRACT_RG: [f32; 20] = [
+    1.0, 0.0, 0.0, 0.0, // col 0: R -> R'
+    0.0, 1.0, 0.0, 0.0, // col 1: G -> G'
+    0.0, 0.0, 0.0, 0.5, // col 2: B -> 0.5 * A'
+    0.0, 0.0, 0.0, 0.0, // col 3: A -> unused
+    0.0, 0.0, 0.0, 0.0, // offset
+];
+
+const BG_CLIP_TEXT_BG_TO_B_ALPHA: [f32; 20] = [
+    0.0, 0.0, 0.0, 0.0, // col 0: R -> unused
+    0.0, 0.0, 0.0, 0.0, // col 1: G -> unused
+    0.0, 0.0, 1.0, 0.0, // col 2: B -> B'
+    1.0, 0.0, 0.0, 0.0, // col 3: A -> R'
+    0.0, 0.0, 0.0, 1.0, // offset: A' = 1
+];
+
+const BG_CLIP_TEXT_EXTRACT_B: [f32; 20] = [
+    0.0, 0.0, 0.0, 0.5, // col 0: R -> 0.5 * A'
+    0.0, 0.0, 0.0, 0.0, // col 1: G -> unused
+    0.0, 0.0, 1.0, 0.0, // col 2: B -> B'
+    0.0, 0.0, 0.0, 0.0, // col 3: A -> unused
+    0.0, 0.0, 0.0, 0.0, // offset
+];
+
+const BG_CLIP_TEXT_DOUBLE_RGB: [f32; 20] = [
+    2.0, 0.0, 0.0, 0.0, // col 0: 2 * R -> R'
+    0.0, 2.0, 0.0, 0.0, // col 1: 2 * G -> G'
+    0.0, 0.0, 2.0, 0.0, // col 2: 2 * B -> B'
+    0.0, 0.0, 0.0, 1.0, // col 3: A -> A'
+    0.0, 0.0, 0.0, 0.0, // offset
+];
+
+/// Force grayscale alpha AA for text mask glyphs so R, G, and B channels receive
+/// identical glyph coverage across both channel-extraction passes.
+const BG_CLIP_TEXT_GLYPH_OPTIONS: wr::GlyphOptions = wr::GlyphOptions {
+    render_mode: wr::FontRenderMode::Alpha,
+    flags: wr::FontInstanceFlags::empty(),
+};
+
+struct CollectedTextMaskRun {
+    common: wr::CommonItemProperties,
+    bounds: LayoutRect,
+    font_key: wr::FontInstanceKey,
+    glyph_range: Range<usize>,
+}
+
+struct TextMaskCollection {
+    runs: Vec<CollectedTextMaskRun>,
+    glyphs: Vec<GlyphInstance>,
+    bounds: Option<LayoutRect>,
+}
+
+impl TextMaskCollection {
+    fn collect_for_box(
+        box_fragment: &BoxFragmentWithStyle<'_>,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+    ) -> Self {
+        let mut collection = Self {
+            runs: Vec::new(),
+            glyphs: Vec::new(),
+            bounds: None,
+        };
+        let child_state = state.push_box_fragment_minimal(box_fragment);
+        for child in &box_fragment.children {
+            collection.collect_fragment(child, builder, &child_state);
+        }
+        collection
+    }
+
+    fn collect_fragment(
+        &mut self,
+        fragment: &Fragment,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+    ) {
+        match fragment {
+            Fragment::LayoutRoot(layout_root_fragment) => {
+                self.collect_fragment(&layout_root_fragment.inner(), builder, state);
+            },
+            Fragment::Box(box_fragment) => {
+                if box_fragment
+                    .base
+                    .flags
+                    .contains(FragmentFlags::IS_COLLAPSED) ||
+                    box_fragment.is_replaced()
+                {
+                    return;
+                }
+                let box_with_style = box_fragment.with_style();
+                let style = box_with_style.style();
+                // Per CSS Backgrounds 4, out-of-flow descendants and descendants that
+                // establish their own stacking context or transform reference frame do
+                // not contribute to an ancestor's `background-clip: text` mask.
+                if style.get_box().position.is_absolutely_positioned() ||
+                    style.establishes_stacking_context(box_with_style.base.flags) ||
+                    style.has_effective_transform_or_perspective(box_with_style.base.flags)
+                {
+                    return;
+                }
+                let child_state = state.push_box_fragment_minimal(&box_with_style);
+                for child in &box_with_style.children {
+                    self.collect_fragment(child, builder, &child_state);
+                }
+            },
+            Fragment::Positioning(positioning_fragment) => {
+                if positioning_fragment.children.is_empty() {
+                    return;
+                }
+                let child_state = state.push_positioning_fragment_minimal(positioning_fragment);
+                for child in &positioning_fragment.children {
+                    self.collect_fragment(child, builder, &child_state);
+                }
+            },
+            Fragment::Text(text_fragment) => {
+                self.collect_text_fragment(text_fragment, builder, state);
+            },
+            Fragment::Float(_) |
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
+            Fragment::Image(_) |
+            Fragment::IFrame(_) => {},
+        }
+    }
+
+    fn collect_text_fragment(
+        &mut self,
+        fragment: &TextFragment,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+    ) {
+        let parent_style = fragment.style();
+        if parent_style.get_inherited_box().visibility != Visibility::Visible {
+            return;
+        }
+        let Some(shaped_text_slice) = fragment.shaped_text_slice.as_ref() else {
+            return;
+        };
+
+        let typographic_mode = parent_style.typographic_mode();
+        let metrics = fragment.font.metrics(typographic_mode);
+        let rect = fragment.base.rect().translate(state.origin.to_vector());
+        let orientation = fragment.orientation;
+
+        let mut text_run_baseline_origin = orientation.line_left_and_line_over_corner(&rect) +
+            orientation.line_under_offset_to_physical(metrics.ascent);
+        if orientation == TypesetOrientation::VerticalSidewaysRight &&
+            typographic_mode == TypographicMode::Vertical
+        {
+            text_run_baseline_origin +=
+                Vector2D::new(fragment.font.vertical_baselines().alphabetic, Au::zero());
+        }
+
+        let largest_advance = collect_glyphs(
+            &mut builder.glyph_buffer,
+            shaped_text_slice,
+            text_run_baseline_origin,
+            orientation,
+            fragment.justification_adjustment,
+        );
+        if builder.glyph_buffer.is_empty() {
+            return;
+        }
+
+        let glyph_start = self.glyphs.len();
+        self.glyphs.extend_from_slice(&builder.glyph_buffer);
+        let glyph_end = self.glyphs.len();
+
+        let inflation_factor = if fragment.synthetic_oblique { 4 } else { 2 };
+        let inflation =
+            orientation.line_right_advance_to_physical(largest_advance * inflation_factor);
+        let glyph_bounds = rect
+            .inflate(inflation.x.abs(), inflation.y.abs())
+            .to_webrender();
+        let common = builder.common_properties(state, glyph_bounds, &parent_style);
+
+        self.bounds = Some(match self.bounds {
+            Some(existing) => existing.union(&glyph_bounds),
+            None => glyph_bounds,
+        });
+        self.runs.push(CollectedTextMaskRun {
+            common,
+            bounds: glyph_bounds,
+            font_key: fragment.font_key,
+            glyph_range: glyph_start..glyph_end,
+        });
+    }
+
+    fn push_white_glyphs(&self, builder: &mut DisplayListBuilder) {
+        for run in &self.runs {
+            builder.wr().push_text(
+                &run.common,
+                run.bounds,
+                &self.glyphs[run.glyph_range.clone()],
+                run.font_key,
+                wr::ColorF::WHITE,
+                Some(BG_CLIP_TEXT_GLYPH_OPTIONS),
+            );
+        }
+    }
+}
+
+struct BackgroundLayerPaintOptions<'a> {
+    wrap_blend_container: bool,
+    record_paint_timing: bool,
+    painted_layer_indices: Option<&'a mut Vec<usize>>,
+}
 
 /// A struct which stores the details of the previously added hit test item. This is used
 /// to avoid pushing redundant hit test items to the display list.
@@ -220,6 +453,22 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// Glyphs of the text fragment being built, reused across fragments to avoid
     /// an allocation per fragment.
     glyph_buffer: Vec<GlyphInstance>,
+
+    /// Per-DOM-node dynamic bindings owned by the `StackingContextTree`.
+    dynamic_bindings: &'a mut FxHashMap<OpaqueNode, DynamicNodeBindings>,
+
+    /// Monotonic slot counter paired with `dynamic_bindings`.
+    next_dynamic_slot_id: &'a mut u32,
+
+    /// Nodes known to animate `opacity` so opacity bindings stay alive across `opacity: 1`.
+    animated_opacity_nodes: &'a FxHashSet<OpaqueNode>,
+
+    /// Nodes known to animate `background-color` so solid background bindings stay alive.
+    animated_background_color_nodes: &'a FxHashSet<OpaqueNode>,
+
+    /// Precomputed O(1) lookup from `ScrollTreeNodeId::index` to nearest user-scrollable
+    /// `ExternalScrollId`, avoiding per-fragment parent-pointer walks in `push_hit_test`.
+    user_scrollable_external_scroll_ids: Vec<ExternalScrollId>,
 }
 
 struct InspectorHighlight {
@@ -273,7 +522,13 @@ impl DisplayListBuilder<'_> {
         paint_timing_handler: &mut PaintTimingHandler,
         reflow_statistics: &mut ReflowStatistics,
         frame_focused: bool,
+        animated_opacity_nodes: &FxHashSet<OpaqueNode>,
+        animated_background_color_nodes: &FxHashSet<OpaqueNode>,
     ) -> BuiltDisplayList {
+        // Clear display-list-derived bindings (opacity, background-color) before re-populating
+        // them during this display list traversal, while keeping transform bindings intact.
+        stacking_context_tree.clear_display_list_bindings();
+
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
         let pipeline_id = paint_info.pipeline_id;
@@ -322,6 +577,11 @@ impl DisplayListBuilder<'_> {
             shell_background_color,
             frame_focused,
             glyph_buffer: Vec::new(),
+            dynamic_bindings: &mut stacking_context_tree.dynamic_bindings,
+            next_dynamic_slot_id: &mut stacking_context_tree.next_dynamic_slot_id,
+            animated_opacity_nodes,
+            animated_background_color_nodes,
+            user_scrollable_external_scroll_ids: Vec::new(),
         };
 
         // Clear any caret color and scrollbar metadata from previous display list constructions.
@@ -352,6 +612,70 @@ impl DisplayListBuilder<'_> {
         builder.paint_dom_inspector_highlight();
 
         webrender_display_list_builder.end().1
+    }
+
+    fn alloc_dynamic_slot_for_node(&mut self, node: OpaqueNode) -> u32 {
+        if let Some(entry) = self.dynamic_bindings.get(&node) {
+            return entry.slot_id;
+        }
+        let slot_id = *self.next_dynamic_slot_id;
+        *self.next_dynamic_slot_id = slot_id.wrapping_add(1);
+        self.dynamic_bindings.insert(
+            node,
+            DynamicNodeBindings {
+                slot_id,
+                ..Default::default()
+            },
+        );
+        slot_id
+    }
+
+    fn register_opacity_binding(&mut self, node: OpaqueNode) -> PropertyBindingKey<f32> {
+        let slot_id = self.alloc_dynamic_slot_for_node(node);
+        let key = PropertyBindingKey::new(dynamic_property_key_id(
+            self.pipeline_id(),
+            slot_id,
+            DYNAMIC_PROP_TAG_OPACITY,
+        ));
+        let entry = self
+            .dynamic_bindings
+            .get_mut(&node)
+            .expect("slot was just allocated");
+        if entry.opacity_key.is_some() {
+            entry.ambiguous_opacity = true;
+        } else {
+            entry.opacity_key = Some(key);
+        }
+        key
+    }
+
+    fn register_background_color_binding(
+        &mut self,
+        node: OpaqueNode,
+    ) -> PropertyBindingKey<ColorF> {
+        let slot_id = self.alloc_dynamic_slot_for_node(node);
+        let key = PropertyBindingKey::new(dynamic_property_key_id(
+            self.pipeline_id(),
+            slot_id,
+            DYNAMIC_PROP_TAG_BACKGROUND_COLOR,
+        ));
+        let entry = self
+            .dynamic_bindings
+            .get_mut(&node)
+            .expect("slot was just allocated");
+        if entry.background_color_key.is_some() {
+            entry.ambiguous_background_color = true;
+        } else {
+            entry.background_color_key = Some(key);
+        }
+        key
+    }
+
+    #[inline]
+    fn has_dynamic_transform_binding(&self, node: OpaqueNode) -> bool {
+        self.dynamic_bindings
+            .get(&node)
+            .is_some_and(|entry| entry.transform.is_some() && !entry.ambiguous_transform)
     }
 
     fn wr(&mut self) -> &mut wr::DisplayListBuilder {
@@ -389,10 +713,26 @@ impl DisplayListBuilder<'_> {
         // list. This is merely to ensure that the currently-unused SpatialTreeItemKey
         // produced for every SpatialTree node is unique.
         let mut scroll_tree = std::mem::take(&mut self.paint_info.scroll_tree);
+        let pipeline_id = self.pipeline_id();
+        let default_external_scroll_id = ExternalScrollId(0, pipeline_id);
         let mut mapping = Vec::with_capacity(scroll_tree.nodes.len());
+        let mut user_scrollable_ids = Vec::with_capacity(scroll_tree.nodes.len());
 
-        mapping.push(SpatialId::root_reference_frame(self.pipeline_id()));
-        mapping.push(SpatialId::root_scroll_node(self.pipeline_id()));
+        mapping.push(SpatialId::root_reference_frame(pipeline_id));
+        user_scrollable_ids.push(default_external_scroll_id);
+
+        mapping.push(SpatialId::root_scroll_node(pipeline_id));
+        let root_scroll_external_id = scroll_tree
+            .nodes
+            .get(1)
+            .and_then(|node| match &node.info {
+                SpatialTreeNodeInfo::Scroll(info) if info.sensitive_to_user_input() => {
+                    Some(info.external_id)
+                },
+                _ => None,
+            })
+            .unwrap_or(default_external_scroll_id);
+        user_scrollable_ids.push(root_scroll_external_id);
 
         for node in scroll_tree.nodes.iter().skip(2) {
             let parent_scroll_node_id = node
@@ -401,21 +741,30 @@ impl DisplayListBuilder<'_> {
             let parent_spatial_node_id = mapping
                 .get(parent_scroll_node_id.index)
                 .expect("Should add spatial nodes to display list in order");
+            let parent_external_scroll_id = *user_scrollable_ids
+                .get(parent_scroll_node_id.index)
+                .expect("Should add spatial nodes to display list in order");
 
-            mapping.push(match &node.info {
+            let (spatial_id, external_scroll_id) = match &node.info {
                 SpatialTreeNodeInfo::ReferenceFrame(info) => {
+                    let transform_binding = match info.transform_binding_key {
+                        Some(key) => {
+                            PropertyBinding::Binding(key, *info.transform.to_transform())
+                        },
+                        None => PropertyBinding::Value(*info.transform.to_transform()),
+                    };
                     let spatial_id = self.wr().push_reference_frame(
                         info.origin,
                         *parent_spatial_node_id,
                         info.transform_style,
-                        PropertyBinding::Value(*info.transform.to_transform()),
+                        transform_binding,
                         info.kind,
                     );
                     self.wr().pop_reference_frame();
-                    spatial_id
+                    (spatial_id, parent_external_scroll_id)
                 },
                 SpatialTreeNodeInfo::Scroll(info) => {
-                    self.wr().define_scroll_frame(
+                    let spatial_id = self.wr().define_scroll_frame(
                         *parent_spatial_node_id,
                         info.external_id,
                         info.content_rect,
@@ -423,10 +772,16 @@ impl DisplayListBuilder<'_> {
                         LayoutVector2D::zero(), /* external_scroll_offset */
                         0,                      /* scroll_offset_generation */
                         wr::HasScrollLinkedEffect::No,
-                    )
+                    );
+                    let ext_id = if info.sensitive_to_user_input() {
+                        info.external_id
+                    } else {
+                        parent_external_scroll_id
+                    };
+                    (spatial_id, ext_id)
                 },
                 SpatialTreeNodeInfo::Sticky(info) => {
-                    self.wr().define_sticky_frame(
+                    let spatial_id = self.wr().define_sticky_frame(
                         *parent_spatial_node_id,
                         info.frame_rect,
                         info.margins,
@@ -434,13 +789,17 @@ impl DisplayListBuilder<'_> {
                         info.horizontal_offset_bounds,
                         LayoutVector2D::zero(), /* previously_applied_offset */
                         None,                   /* transform */
-                    )
+                    );
+                    (spatial_id, parent_external_scroll_id)
                 },
-            });
+            };
+            mapping.push(spatial_id);
+            user_scrollable_ids.push(external_scroll_id);
         }
 
         scroll_tree.update_mapping(mapping);
         self.paint_info.scroll_tree = scroll_tree;
+        self.user_scrollable_external_scroll_ids = user_scrollable_ids;
     }
 
     /// Add the given [`Clip`] to the WebRender display list and create a mapping from
@@ -586,11 +945,27 @@ impl DisplayListBuilder<'_> {
                 // instead of the root stacking context?
                 is_blend_container &= !fragment.base.flags.contains(FragmentFlags::IS_ROOT_ELEMENT);
 
+                let primary_node = fragment
+                    .base
+                    .tag
+                    .filter(|tag| tag.pseudo_element_chain.is_empty())
+                    .map(|tag| tag.node);
+                let bind_opacity = primary_node.is_some_and(|node| {
+                    effects.opacity != 1.0 ||
+                        style
+                            .get_box()
+                            .will_change
+                            .bits
+                            .contains(WillChangeBits::OPACITY) ||
+                        self.animated_opacity_nodes.contains(&node)
+                });
+
                 // WebRender only uses the stacking context to apply certain effects. If we don't
                 // actually need to create a stacking context, just avoid creating one.
                 if !is_blend_container &&
                     effects.filter.0.is_empty() &&
                     effects.backdrop_filter.0.is_empty() &&
+                    !bind_opacity &&
                     effects.opacity == 1.0 &&
                     effects.mix_blend_mode == ComputedMixBlendMode::Normal &&
                     style.get_svg().clip_path == ComputedClipPath::None
@@ -605,7 +980,15 @@ impl DisplayListBuilder<'_> {
                     .iter()
                     .map(|filter| FilterToWebRender::to_webrender(filter, &style))
                     .collect();
-                if effects.opacity != 1.0 {
+                if bind_opacity {
+                    if let Some(node) = primary_node {
+                        let opacity_key = self.register_opacity_binding(node);
+                        filters.push(wr::FilterOp::Opacity(
+                            PropertyBinding::Binding(opacity_key, effects.opacity),
+                            effects.opacity,
+                        ));
+                    }
+                } else if effects.opacity != 1.0 {
                     filters.push(wr::FilterOp::Opacity(
                         effects.opacity.into(),
                         effects.opacity,
@@ -928,10 +1311,16 @@ impl DisplayListBuilder<'_> {
 
         let mut common = self.common_properties(state, rect, style);
         common.clip_chain_id = clip_override.unwrap_or(common.clip_chain_id);
-        let external_scroll_node_id = self.paint_info.external_scroll_id_for_scroll_tree_node(
-            spatial_id_for_tag,
-            true, /* only_user_scrollable */
-        );
+        let external_scroll_node_id = self
+            .user_scrollable_external_scroll_ids
+            .get(spatial_id_for_tag.index)
+            .copied()
+            .unwrap_or_else(|| {
+                self.paint_info.external_scroll_id_for_scroll_tree_node(
+                    spatial_id_for_tag,
+                    true, /* only_user_scrollable */
+                )
+            });
 
         let details = HitTestItemDetails {
             rect,
@@ -1098,9 +1487,13 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
                 wr::ColorF::WHITE,
             );
 
-            if self
+            if (self
                 .paint_timing_handler
-                .check_if_paintable(rect, state.accumulated_opacity)
+                .needs_paintable_or_contentful_tracking() ||
+                self.largest_contentful_paint_enabled ||
+                self.container_timing_enabled) &&
+                self.paint_timing_handler
+                    .check_if_paintable(rect, state.accumulated_opacity)
             {
                 // From <https://www.w3.org/TR/paint-timing/#contentful>:
                 // An element target is contentful when one or more of the following apply:
@@ -1373,7 +1766,6 @@ impl Fragment {
                 Vector2D::new(fragment.font.vertical_baselines().alphabetic, Au::zero());
         };
 
-        let parent_style = fragment.style();
         if parent_style.participates_in_hit_testing(fragment.base.flags) {
             builder.push_hit_test(
                 state,
@@ -1386,23 +1778,40 @@ impl Fragment {
         }
 
         let shaped_text_slice = fragment.shaped_text_slice.as_ref();
-        let largest_advance = shaped_text_slice
-            .map(|shaped_text_slice| {
-                collect_glyphs(
-                    &mut builder.glyph_buffer,
-                    shaped_text_slice,
-                    text_run_baseline_origin,
-                    orientation,
-                    fragment.justification_adjustment,
-                )
-            })
-            .unwrap_or_default();
 
         Self::build_display_list_for_text_selection(fragment, builder, state, line_box_rect);
 
         let Some(shaped_text_slice) = shaped_text_slice else {
             return;
         };
+
+        let needs_glyph_rebuild = {
+            let cached = fragment.cached_glyph_run.borrow();
+            cached
+                .as_ref()
+                .is_none_or(|run| run.baseline_origin != text_run_baseline_origin)
+        };
+        if needs_glyph_rebuild {
+            let mut cached = fragment.cached_glyph_run.borrow_mut();
+            let run = cached.get_or_insert_with(|| CachedGlyphRun {
+                baseline_origin: text_run_baseline_origin,
+                glyphs: Vec::new(),
+                largest_advance: Au::zero(),
+            });
+            run.baseline_origin = text_run_baseline_origin;
+            run.largest_advance = collect_glyphs(
+                &mut run.glyphs,
+                shaped_text_slice,
+                text_run_baseline_origin,
+                orientation,
+                fragment.justification_adjustment,
+            );
+        }
+        let cached_glyph_run = fragment.cached_glyph_run.borrow();
+        let cached_glyph_run = cached_glyph_run
+            .as_ref()
+            .expect("cached_glyph_run was just populated");
+        let largest_advance = cached_glyph_run.largest_advance;
 
         // Gecko gets the text bounding box based on the ink overflow bounds. Since
         // we don't need to calculate this yet (as we do not implement `contain:
@@ -1419,7 +1828,6 @@ impl Fragment {
         let glyph_bounds = rect
             .inflate(inflation.x.abs(), inflation.y.abs())
             .to_webrender();
-        let parent_style = fragment.style();
         let common = builder.common_properties(state, glyph_bounds, &parent_style);
 
         // Shadows. According to CSS-BACKGROUNDS, text shadows render in *reverse* order (front to
@@ -1440,19 +1848,22 @@ impl Fragment {
             );
         }
 
-        for decoration in [
-            TextDecorationLine::UNDERLINE,
-            TextDecorationLine::SPELLING_ERROR,
-            TextDecorationLine::GRAMMAR_ERROR,
-            TextDecorationLine::OVERLINE,
-        ] {
-            fragment.build_text_decoration_line(
-                state,
-                builder,
-                &text_run_baseline,
-                metrics,
-                decoration,
-            );
+        let has_text_decorations = !state.text_decorations.is_empty();
+        if has_text_decorations {
+            for decoration in [
+                TextDecorationLine::UNDERLINE,
+                TextDecorationLine::SPELLING_ERROR,
+                TextDecorationLine::GRAMMAR_ERROR,
+                TextDecorationLine::OVERLINE,
+            ] {
+                fragment.build_text_decoration_line(
+                    state,
+                    builder,
+                    &text_run_baseline,
+                    metrics,
+                    decoration,
+                );
+            }
         }
 
         // For glyphs, we use `-webkit-text-fill-color` resolved against `color`, rather than `color` directly.
@@ -1463,15 +1874,20 @@ impl Fragment {
         builder.webrender_display_list_builder.push_text(
             &common,
             glyph_bounds,
-            &builder.glyph_buffer,
+            &cached_glyph_run.glyphs,
             fragment.font_key,
             rgba(glyph_fill_color),
             None,
         );
 
-        if builder
+        if (builder
             .paint_timing_handler
-            .check_if_paintable(glyph_bounds, state.accumulated_opacity)
+            .needs_paintable_or_contentful_tracking() ||
+            builder.largest_contentful_paint_enabled ||
+            builder.container_timing_enabled) &&
+            builder
+                .paint_timing_handler
+                .check_if_paintable(glyph_bounds, state.accumulated_opacity)
         {
             // From <https://www.w3.org/TR/paint-timing/#contentful>:
             // An element target is contentful when one or more of the following apply:
@@ -1508,13 +1924,15 @@ impl Fragment {
             }
         }
 
-        fragment.build_text_decoration_line(
-            state,
-            builder,
-            &text_run_baseline,
-            metrics,
-            TextDecorationLine::LINE_THROUGH,
-        );
+        if has_text_decorations {
+            fragment.build_text_decoration_line(
+                state,
+                builder,
+                &text_run_baseline,
+                metrics,
+                TextDecorationLine::LINE_THROUGH,
+            );
+        }
 
         if !shadows.0.is_empty() {
             builder.wr().pop_all_shadows();
@@ -1756,6 +2174,32 @@ impl<'a> BuilderForBoxFragment<'a> {
         }
     }
 
+    fn build_background_color(
+        &self,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        painter: &BackgroundPainter,
+        background_color: AbsoluteColor,
+        layer_index: usize,
+        record_paint_timing: bool,
+    ) {
+        if background_color.alpha <= 0.0 {
+            return;
+        }
+        let bounds = painter.painting_area(self, builder, layer_index);
+        let common = painter.common_properties(self, builder, state, layer_index, bounds);
+        builder
+            .wr()
+            .push_rect(&common, bounds, rgba(background_color));
+
+        // From <https://www.w3.org/TR/paint-timing/#sec-terminology>:
+        // First paint ... includes non-default background paint and the enclosing box of an iframe.
+        // The spec is vague. See also: https://github.com/w3c/paint-timing/issues/122
+        if record_paint_timing && background_color != builder.shell_background_color {
+            builder.mark_is_paintable();
+        }
+    }
+
     fn build_background_for_painter(
         &mut self,
         builder: &mut DisplayListBuilder,
@@ -1764,26 +2208,347 @@ impl<'a> BuilderForBoxFragment<'a> {
     ) {
         let b = painter.style.get_background();
         let background_color = painter.style.resolve_color(&b.background_color);
-        if background_color.alpha > 0.0 {
+        let bottom_layer_index = b.background_image.0.len() - 1;
+        let has_no_bg_image = b.background_image.0.len() == 1 &&
+            matches!(
+                b.background_image.0[0],
+                style::values::computed::image::Image::None
+            );
+
+        if !painter.has_text_clipped_layer() {
+            if has_no_bg_image {
+                let flags = self.fragment.base.flags;
+                let primary_node = self
+                    .fragment
+                    .base
+                    .tag
+                    .filter(|tag| tag.pseudo_element_chain.is_empty())
+                    .map(|tag| tag.node);
+                let can_bind_bg_color = !flags.intersects(
+                    FragmentFlags::IS_ROOT_ELEMENT |
+                        FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT,
+                ) && matches!(self.fragment.background_mode, BackgroundMode::Normal) &&
+                    painter.painting_area_override.is_none() &&
+                    painter.positioning_area_override.is_none() &&
+                    primary_node.is_some_and(|node| {
+                        (background_color.alpha > 0.0 &&
+                            builder.has_dynamic_transform_binding(node)) ||
+                            builder.animated_background_color_nodes.contains(&node)
+                    });
+                if can_bind_bg_color && let Some(node) = primary_node {
+                    let bg_key = builder.register_background_color_binding(node);
+                    let bounds = painter.painting_area(self, builder, bottom_layer_index);
+                    let common =
+                        painter.common_properties(self, builder, state, bottom_layer_index, bounds);
+                    builder.wr().push_rect_with_animation(
+                        &common,
+                        bounds,
+                        PropertyBinding::Binding(bg_key, rgba(background_color)),
+                    );
+                    if background_color.alpha > 0.0 &&
+                        background_color != builder.shell_background_color
+                    {
+                        builder.mark_is_paintable();
+                    }
+                    return;
+                }
+
+                // https://drafts.csswg.org/css-backgrounds/#background-color
+                // “The background color is clipped according to the background-clip
+                //  value associated with the bottom-most background image layer.”
+                self.build_background_color(
+                    builder,
+                    state,
+                    painter,
+                    background_color,
+                    bottom_layer_index,
+                    true, /* record_paint_timing */
+                );
+                return;
+            }
+
             // https://drafts.csswg.org/css-backgrounds/#background-color
             // “The background color is clipped according to the background-clip
             //  value associated with the bottom-most background image layer.”
-            let layer_index = b.background_image.0.len() - 1;
-            let bounds = painter.painting_area(self, builder, layer_index);
-            let common = painter.common_properties(self, builder, state, layer_index, bounds);
-            builder
-                .wr()
-                .push_rect(&common, bounds, rgba(background_color));
-
-            // From <https://www.w3.org/TR/paint-timing/#sec-terminology>:
-            // First paint ... includes non-default background paint and the enclosing box of an iframe.
-            // The spec is vague. See also: https://github.com/w3c/paint-timing/issues/122
-            if background_color != builder.shell_background_color {
-                builder.mark_is_paintable();
-            }
+            self.build_background_color(
+                builder,
+                state,
+                painter,
+                background_color,
+                bottom_layer_index,
+                true, /* record_paint_timing */
+            );
+            self.build_background_image(builder, state, painter);
+            return;
         }
 
-        self.build_background_image(builder, state, painter);
+        // Collect all visible in-flow text glyphs once for any `background-clip: text` runs.
+        let text_masks = TextMaskCollection::collect_for_box(self.fragment, builder, state);
+
+        // Paint layers bottom-to-top, grouping contiguous layers that share whether
+        // they clip to text so `background-clip: text` and box-clipped layers can
+        // interleave cleanly in multi-layer backgrounds.
+        let paint_order: Vec<usize> = (0..b.background_image.0.len()).rev().collect();
+        let mut cursor = 0;
+        while cursor < paint_order.len() {
+            let is_text_clipped = painter.layer_clips_to_text(paint_order[cursor]);
+            let run_start = cursor;
+            while cursor < paint_order.len() &&
+                painter.layer_clips_to_text(paint_order[cursor]) == is_text_clipped
+            {
+                cursor += 1;
+            }
+            let run_indices = &paint_order[run_start..cursor];
+            let include_background_color = run_start == 0;
+
+            if is_text_clipped {
+                let bg_color = (include_background_color && background_color.alpha > 0.0)
+                    .then_some((background_color, bottom_layer_index));
+                self.build_text_clipped_background_run(
+                    builder,
+                    state,
+                    painter,
+                    bg_color,
+                    run_indices,
+                    &text_masks,
+                );
+            } else {
+                if include_background_color {
+                    self.build_background_color(
+                        builder,
+                        state,
+                        painter,
+                        background_color,
+                        bottom_layer_index,
+                        true, /* record_paint_timing */
+                    );
+                }
+                self.build_background_image_layers(
+                    builder,
+                    state,
+                    painter,
+                    run_indices.iter().copied(),
+                    BackgroundLayerPaintOptions {
+                        wrap_blend_container: true,
+                        record_paint_timing: true,
+                        painted_layer_indices: None,
+                    },
+                );
+            }
+        }
+    }
+
+    fn build_text_clipped_background_run(
+        &self,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        painter: &BackgroundPainter,
+        background_color: Option<(AbsoluteColor, usize)>,
+        layer_indices: &[usize],
+        text_masks: &TextMaskCollection,
+    ) {
+        let Some(text_bounds) = text_masks.bounds else {
+            return;
+        };
+        if text_masks.runs.is_empty() {
+            return;
+        }
+
+        let b = painter.style.get_background();
+        let has_any_bg_image = layer_indices.iter().any(|&index| {
+            !matches!(
+                b.background_image.0[index],
+                style::values::computed::image::Image::None
+            )
+        });
+        if background_color.is_none() && !has_any_bg_image {
+            return;
+        }
+
+        let composite_bounds = self.border_rect.union(&text_bounds);
+        if composite_bounds.is_empty() {
+            return;
+        }
+
+        let needs_bg_blend_container = layer_indices.iter().any(|&index| {
+            background::get_cyclic(&b.background_blend_mode.0, index) !=
+                &BackgroundBlendMode::Normal
+        });
+        let bg_sc_flags = if needs_bg_blend_container {
+            StackingContextFlags::IS_BLEND_CONTAINER | StackingContextFlags::FORCED_ISOLATION
+        } else {
+            StackingContextFlags::empty()
+        };
+        let isolated_blend_flags =
+            StackingContextFlags::IS_BLEND_CONTAINER | StackingContextFlags::FORCED_ISOLATION;
+
+        let sc_spatial_id = builder.spatial_id(state.spatial_id);
+        let sc_clip_chain_id = match state.clip_id {
+            ClipId::INVALID => None,
+            clip_id => Some(builder.clip_chain_id(clip_id)),
+        };
+        let mask_common = builder.common_properties(state, composite_bounds, self.fragment.style());
+
+        // Outer container: sums Pass 1 (RG + 0.5*A) and Pass 2 (B + 0.5*A) via
+        // PlusLighter, then doubles unpremultiplied RGB back to exact `(Br, Bg, Bb, Ba*m)`.
+        builder.wr().push_stacking_context(
+            sc_spatial_id,
+            PrimitiveFlags::default(),
+            sc_clip_chain_id,
+            TransformStyle::Flat,
+            MixBlendMode::Normal,
+            &[wr::FilterOp::ColorMatrix(BG_CLIP_TEXT_DOUBLE_RGB)],
+            &[],
+            RasterSpace::Screen,
+            isolated_blend_flags,
+            None,
+        );
+
+        let mut painted_layer_indices = Vec::new();
+
+        // Pass 1 (RG): extract R, G and 0.5 * (Ba * m).
+        builder.wr().push_stacking_context(
+            sc_spatial_id,
+            PrimitiveFlags::default(),
+            None,
+            TransformStyle::Flat,
+            MixBlendMode::Normal,
+            &[wr::FilterOp::ColorMatrix(BG_CLIP_TEXT_EXTRACT_RG)],
+            &[],
+            RasterSpace::Screen,
+            isolated_blend_flags,
+            None,
+        );
+        builder
+            .wr()
+            .push_rect(&mask_common, composite_bounds, wr::ColorF::BLACK);
+
+        builder.wr().push_stacking_context(
+            sc_spatial_id,
+            PrimitiveFlags::default(),
+            None,
+            TransformStyle::Flat,
+            MixBlendMode::Normal,
+            &[wr::FilterOp::ColorMatrix(BG_CLIP_TEXT_BG_TO_RG_ALPHA)],
+            &[],
+            RasterSpace::Screen,
+            bg_sc_flags,
+            None,
+        );
+        if let Some((color, bottom_layer_index)) = background_color {
+            self.build_background_color(builder, state, painter, color, bottom_layer_index, true);
+        }
+        self.build_background_image_layers(
+            builder,
+            state,
+            painter,
+            layer_indices.iter().copied(),
+            BackgroundLayerPaintOptions {
+                wrap_blend_container: false,
+                record_paint_timing: true,
+                painted_layer_indices: Some(&mut painted_layer_indices),
+            },
+        );
+        builder.wr().pop_stacking_context();
+
+        builder.wr().push_stacking_context(
+            sc_spatial_id,
+            PrimitiveFlags::default(),
+            None,
+            TransformStyle::Flat,
+            MixBlendMode::Multiply,
+            &[],
+            &[],
+            RasterSpace::Screen,
+            StackingContextFlags::empty(),
+            None,
+        );
+        builder.wr().push_rect(
+            &mask_common,
+            composite_bounds,
+            wr::ColorF::new(1.0, 1.0, 0.0, 1.0),
+        );
+        text_masks.push_white_glyphs(builder);
+        builder.wr().pop_stacking_context();
+        builder.wr().pop_stacking_context();
+
+        // Pass 2 (B): extract B and 0.5 * (Ba * m), summed into outer via PlusLighter.
+        // Only replay layers that actually painted in Pass 1 to avoid duplicate pending requests.
+        if background_color.is_some() || !painted_layer_indices.is_empty() {
+            builder.wr().push_stacking_context(
+                sc_spatial_id,
+                PrimitiveFlags::default(),
+                None,
+                TransformStyle::Flat,
+                MixBlendMode::PlusLighter,
+                &[wr::FilterOp::ColorMatrix(BG_CLIP_TEXT_EXTRACT_B)],
+                &[],
+                RasterSpace::Screen,
+                isolated_blend_flags,
+                None,
+            );
+            builder
+                .wr()
+                .push_rect(&mask_common, composite_bounds, wr::ColorF::BLACK);
+
+            builder.wr().push_stacking_context(
+                sc_spatial_id,
+                PrimitiveFlags::default(),
+                None,
+                TransformStyle::Flat,
+                MixBlendMode::Normal,
+                &[wr::FilterOp::ColorMatrix(BG_CLIP_TEXT_BG_TO_B_ALPHA)],
+                &[],
+                RasterSpace::Screen,
+                bg_sc_flags,
+                None,
+            );
+            if let Some((color, bottom_layer_index)) = background_color {
+                self.build_background_color(
+                    builder,
+                    state,
+                    painter,
+                    color,
+                    bottom_layer_index,
+                    false,
+                );
+            }
+            self.build_background_image_layers(
+                builder,
+                state,
+                painter,
+                painted_layer_indices.iter().copied(),
+                BackgroundLayerPaintOptions {
+                    wrap_blend_container: false,
+                    record_paint_timing: false,
+                    painted_layer_indices: None,
+                },
+            );
+            builder.wr().pop_stacking_context();
+
+            builder.wr().push_stacking_context(
+                sc_spatial_id,
+                PrimitiveFlags::default(),
+                None,
+                TransformStyle::Flat,
+                MixBlendMode::Multiply,
+                &[],
+                &[],
+                RasterSpace::Screen,
+                StackingContextFlags::empty(),
+                None,
+            );
+            builder.wr().push_rect(
+                &mask_common,
+                composite_bounds,
+                wr::ColorF::new(0.0, 1.0, 1.0, 1.0),
+            );
+            text_masks.push_white_glyphs(builder);
+            builder.wr().pop_stacking_context();
+            builder.wr().pop_stacking_context();
+        }
+
+        builder.wr().pop_stacking_context();
     }
 
     fn build_backdrop_filter(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
@@ -1872,14 +2637,41 @@ impl<'a> BuilderForBoxFragment<'a> {
         state: &TraversalState,
         painter: &BackgroundPainter,
     ) {
+        let layer_count = painter.style.get_background().background_image.0.len();
+        // Reverse because the property is top layer first, we want to paint bottom layer first.
+        self.build_background_image_layers(
+            builder,
+            state,
+            painter,
+            (0..layer_count).rev(),
+            BackgroundLayerPaintOptions {
+                wrap_blend_container: true,
+                record_paint_timing: true,
+                painted_layer_indices: None,
+            },
+        );
+    }
+
+    fn build_background_image_layers(
+        &self,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        painter: &BackgroundPainter,
+        layer_indices: impl Iterator<Item = usize> + Clone,
+        options: BackgroundLayerPaintOptions<'_>,
+    ) {
+        let BackgroundLayerPaintOptions {
+            wrap_blend_container,
+            record_paint_timing,
+            mut painted_layer_indices,
+        } = options;
         let style = painter.style;
         let b = style.get_background();
-        let need_blend_container = b
-            .background_blend_mode
-            .0
-            .iter()
-            .take(b.background_image.0.len())
-            .any(|background_blend_mode| background_blend_mode != &BackgroundBlendMode::Normal);
+        let need_blend_container = wrap_blend_container &&
+            layer_indices.clone().any(|index| {
+                background::get_cyclic(&b.background_blend_mode.0, index) !=
+                    &BackgroundBlendMode::Normal
+            });
 
         let push_stacking_context = |builder: &mut DisplayListBuilder,
                                      blend_mode: BackgroundBlendMode,
@@ -1910,8 +2702,8 @@ impl<'a> BuilderForBoxFragment<'a> {
         }
 
         let node = self.fragment.base.tag.map(|tag| tag.node);
-        // Reverse because the property is top layer first, we want to paint bottom layer first.
-        for (index, image) in b.background_image.0.iter().enumerate().rev() {
+        for index in layer_indices {
+            let image = &b.background_image.0[index];
             let Ok(resolved_image) = builder.image_resolver.resolve_image(node, image) else {
                 continue;
             };
@@ -1972,9 +2764,15 @@ impl<'a> BuilderForBoxFragment<'a> {
                         builder.wr().pop_stacking_context();
                     }
 
-                    builder
-                        .paint_timing_handler
-                        .check_if_paintable(layer.bounds, state.accumulated_opacity);
+                    if let Some(indices) = painted_layer_indices.as_deref_mut() {
+                        indices.push(index);
+                    }
+
+                    if record_paint_timing {
+                        builder
+                            .paint_timing_handler
+                            .check_if_paintable(layer.bounds, state.accumulated_opacity);
+                    }
                 },
                 ResolvedImage::Image { image, size, url } => {
                     // FIXME: https://drafts.csswg.org/css-images-4/#the-image-resolution
@@ -2044,9 +2842,14 @@ impl<'a> BuilderForBoxFragment<'a> {
                             builder.wr().pop_stacking_context();
                         }
 
-                        if builder
-                            .paint_timing_handler
-                            .check_if_paintable(layer.bounds, state.accumulated_opacity)
+                        if let Some(indices) = painted_layer_indices.as_deref_mut() {
+                            indices.push(index);
+                        }
+
+                        if record_paint_timing &&
+                            builder
+                                .paint_timing_handler
+                                .check_if_paintable(layer.bounds, state.accumulated_opacity)
                         {
                             // From <https://www.w3.org/TR/paint-timing/#sec-terminology>:
                             // An element target is contentful when one or more of the following apply:
@@ -2476,7 +3279,7 @@ impl<'a> BuilderForBoxFragment<'a> {
     }
 }
 
-fn rgba(color: AbsoluteColor) -> wr::ColorF {
+pub(crate) fn rgba(color: AbsoluteColor) -> wr::ColorF {
     let rgba = color.to_color_space(ColorSpace::Srgb);
     wr::ColorF::new(
         rgba.components.0.clamp(0.0, 1.0),
@@ -2898,7 +3701,7 @@ impl TextFragment {
         font_metrics: &FontMetrics,
         text_decoration_line: TextDecorationLine,
     ) {
-        if state.text_decorations.0.is_empty() {
+        if state.text_decorations.is_empty() {
             return;
         }
 
@@ -2928,7 +3731,7 @@ impl TextFragment {
             }
         };
 
-        for text_decoration in state.text_decorations.0.iter() {
+        for text_decoration in state.text_decorations.as_slice().iter() {
             if !text_decoration.line.contains(text_decoration_line) {
                 continue;
             }

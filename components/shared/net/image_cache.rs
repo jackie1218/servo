@@ -276,6 +276,15 @@ pub trait ImageCache: Sync + Send {
         false
     }
 
+    /// Asynchronously parse (`usvg`) and rasterize (`resvg`) an updated inline `<svg>` payload
+    /// on the image cache worker pool and upload it in place to the existing persistent
+    /// `WebRenderImageKey` for `svg_id` without blocking `ScriptThread` or rebuilding layout.
+    /// Returns `true` if `svg_id` already has an established persistent key and the update was
+    /// accepted; returns `false` if the caller should fall back to `insert_inline_svg`.
+    fn update_inline_svg_in_place(&self, _svg_id: Uuid, _xml_bytes: Vec<u8>) -> bool {
+        false
+    }
+
     /// Synchronously get the broken image icon for this [`ImageCache`]. This will
     /// allocate space for this icon and upload it to WebRender.
     fn get_broken_image_icon(&self) -> Option<Arc<RasterImage>>;

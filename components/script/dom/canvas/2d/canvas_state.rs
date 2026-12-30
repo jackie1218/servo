@@ -24,9 +24,9 @@ use servo_base::generic_channel::GenericBufferedSender;
 use servo_base::{Epoch, generic_channel};
 use servo_canvas_traits::canvas::{
     CanvasCommand, CanvasFont, CanvasId, CanvasMsg, CompositionOptions, CompositionOrBlending,
-    FillOrStrokeStyle, FillRule, GlyphAndPosition, LineCapStyle, LineJoinStyle, LineOptions,
-    LinearGradientStyle, Path, RadialGradientStyle, RangeError, RepetitionStyle, RoundRectRadius,
-    ShadowOptions, TextRun,
+    CompositionStyle, FillOrStrokeStyle, FillRule, GlyphAndPosition, LineCapStyle, LineJoinStyle,
+    LineOptions, LinearGradientStyle, Path, RadialGradientStyle, RangeError, RepetitionStyle,
+    RoundRectRadius, ShadowOptions, TextRun,
 };
 use servo_config::pref;
 use servo_constellation_traits::ScriptToConstellationMessage;
@@ -192,16 +192,20 @@ impl CanvasContextState {
             cap_style: self.line_cap,
             join_style: self.line_join,
             miter_limit: self.miter_limit,
-            dash: self.line_dash.iter().map(|x| *x as f32).collect(),
+            dash: if self.line_dash.is_empty() {
+                Vec::new()
+            } else {
+                self.line_dash.iter().map(|x| *x as f32).collect()
+            },
             dash_offset: self.line_dash_offset,
         }
     }
 }
 
-const COLOR_CACHE_LEN: usize = 4;
+const COLOR_CACHE_LEN: usize = 8;
 const MAX_CACHED_COLOR_STR_LEN: usize = 128;
 
-/// Small inline 4-entry LRU cache of context-independent parsed CSS colors.
+/// Small inline 8-entry LRU cache of context-independent parsed CSS colors.
 #[derive(Default)]
 struct ColorCache {
     entries: [Option<(String, AbsoluteColor)>; COLOR_CACHE_LEN],
@@ -216,13 +220,16 @@ impl malloc_size_of::MallocSizeOf for ColorCache {
 impl ColorCache {
     fn get(&mut self, key: &str) -> Option<AbsoluteColor> {
         for i in 0..COLOR_CACHE_LEN {
-            if let Some((ref cached_key, color)) = self.entries[i] &&
-                cached_key == key
-            {
-                if i > 0 {
-                    self.entries[..=i].rotate_right(1);
-                }
-                return Some(color);
+            match &self.entries[i] {
+                Some((cached_key, color)) if cached_key == key => {
+                    let color = *color;
+                    if i > 0 {
+                        self.entries[..=i].rotate_right(1);
+                    }
+                    return Some(color);
+                },
+                Some(_) => {},
+                None => break,
             }
         }
         None
@@ -327,6 +334,148 @@ impl FontCache {
     }
 }
 
+/// Maximum pixel count (256x256 = 256 KB RGBA8) for the Script-side full-canvas
+/// `putImageData`/`getImageData` readback cache. Keeps memory tiny (e.g. 10 KB for
+/// MotionMark `Images`'s 50x50 canvases) while eliminating blocking cross-thread IPC.
+const MAX_CACHED_IMAGE_DATA_PIXELS: u64 = 256 * 256;
+
+/// Script-side cached full-canvas pixel buffer in premultiplied RGBA8 format.
+///
+/// Storing premultiplied RGBA8 preserves exact Canvas 2D backing-store round-trip
+/// semantics (e.g., `alpha == 0` zeroes RGB channels and partial alpha matches
+/// premultiply/unpremultiply rounding) while letting `putImageData` share the
+/// exact `Arc<Vec<u8>>` with `CanvasPaintThread` with zero extra copy.
+struct CachedFullImageData {
+    size: Size2D<u32>,
+    bytes: Arc<Vec<u8>>,
+    is_opaque: bool,
+}
+
+impl malloc_size_of::MallocSizeOf for CachedFullImageData {
+    fn size_of(&self, ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
+        if ops.have_seen_ptr(Arc::as_ptr(&self.bytes)) {
+            0
+        } else {
+            self.bytes.as_ref().size_of(ops)
+        }
+    }
+}
+
+impl CachedFullImageData {
+    fn from_straight_rgba(size: Size2D<u32>, mut straight_rgba: Vec<u8>) -> Self {
+        let is_opaque = pixels::rgba8_premultiply_inplace(&mut straight_rgba);
+        Self {
+            size,
+            bytes: Arc::new(straight_rgba),
+            is_opaque,
+        }
+    }
+
+    fn from_premultiplied_rgba(size: Size2D<u32>, bytes: Arc<Vec<u8>>, is_opaque: bool) -> Self {
+        Self {
+            size,
+            bytes,
+            is_opaque,
+        }
+    }
+
+    fn to_snapshot(&self) -> Snapshot {
+        let alpha_mode = if self.is_opaque {
+            SnapshotAlphaMode::Opaque
+        } else {
+            SnapshotAlphaMode::Transparent {
+                premultiplied: true,
+            }
+        };
+        Snapshot::from_arc_vec(
+            self.size,
+            SnapshotPixelFormat::RGBA,
+            alpha_mode,
+            Arc::clone(&self.bytes),
+            ..,
+        )
+    }
+
+    /// Extract straight-alpha RGBA8 pixels for `getImageData(origin, size)`, padding any
+    /// out-of-bounds pixels with transparent black per the HTML Canvas 2D specification.
+    fn extract_straight_rgba(&self, origin: Point2D<i32>, size: Size2D<u32>) -> Vec<u8> {
+        let mut raw = if origin == Point2D::zero() && size == self.size {
+            (*self.bytes).clone()
+        } else if origin.x >= 0 &&
+            origin.y >= 0 &&
+            u64::from(origin.x as u32) + u64::from(size.width) <= u64::from(self.size.width) &&
+            u64::from(origin.y as u32) + u64::from(size.height) <= u64::from(self.size.height)
+        {
+            let read_rect = Rect::new(Point2D::new(origin.x as u32, origin.y as u32), size);
+            pixels::rgba8_get_rect(&self.bytes, self.size, read_rect).into_owned()
+        } else {
+            let byte_len = size.width as usize * size.height as usize * 4;
+            let mut out = vec![0u8; byte_len];
+            if let Some(read_rect) = pixels::clip(origin, size, self.size) {
+                let dest_origin = Point2D::new(
+                    (read_rect.origin.x as i32 - origin.x) as u32,
+                    (read_rect.origin.y as i32 - origin.y) as u32,
+                );
+                pixels::copy_rgba8_image(
+                    self.size,
+                    read_rect,
+                    &self.bytes,
+                    size,
+                    Rect::new(dest_origin, read_rect.size),
+                    &mut out,
+                );
+            }
+            out
+        };
+
+        if !self.is_opaque {
+            let mut snapshot = Snapshot::from_vec(
+                size,
+                SnapshotPixelFormat::RGBA,
+                SnapshotAlphaMode::Transparent {
+                    premultiplied: true,
+                },
+                raw,
+            );
+            snapshot.transform(
+                SnapshotAlphaMode::Transparent {
+                    premultiplied: false,
+                },
+                SnapshotPixelFormat::RGBA,
+            );
+            raw = snapshot.into();
+        }
+        raw
+    }
+}
+
+/// Returns `true` if sending `cmd` to `self_id` can modify this canvas's bitmap contents.
+#[inline]
+fn command_mutates_bitmap(cmd: &CanvasCommand, self_id: CanvasId) -> bool {
+    match cmd {
+        CanvasCommand::SetImageKey(_) |
+        CanvasCommand::SetWillReadFrequently(_) |
+        CanvasCommand::UpdateImage(_) |
+        CanvasCommand::GetImageData(..) |
+        CanvasCommand::ClipPath(..) |
+        CanvasCommand::PopClips(_) |
+        CanvasCommand::PutImageData(..) => false,
+        CanvasCommand::DrawImageInOther(target_id, ..) => *target_id == self_id,
+        CanvasCommand::Recreate(_) |
+        CanvasCommand::Destroy |
+        CanvasCommand::DrawImage(..) |
+        CanvasCommand::DrawEmptyImage(..) |
+        CanvasCommand::ClearRect(..) |
+        CanvasCommand::FillPath(..) |
+        CanvasCommand::FillText(..) |
+        CanvasCommand::StrokeText(..) |
+        CanvasCommand::FillRect(..) |
+        CanvasCommand::StrokeRect(..) |
+        CanvasCommand::StrokePath(..) |
+        CanvasCommand::ProcessBatchMessages(_) => true,
+    }
+}
+
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[derive(JSTraceable, MallocSizeOf)]
 pub(super) struct CanvasState {
@@ -361,6 +510,9 @@ pub(super) struct CanvasState {
     /// Small inline LRU cache for resolved absolute CSS `font` shorthands.
     #[no_trace]
     font_cache: DomRefCell<FontCache>,
+    /// Script-side readback cache for full-canvas `putImageData` / `getImageData` on small canvases.
+    #[no_trace]
+    cached_full_image_data: DomRefCell<Option<CachedFullImageData>>,
 }
 
 /// Part of step 5 of <https://html.spec.whatwg.org/multipage/#dom-context-2d-roundrect>
@@ -451,7 +603,34 @@ impl CanvasState {
             ),
             color_cache: DomRefCell::new(ColorCache::default()),
             font_cache: DomRefCell::new(FontCache::default()),
+            cached_full_image_data: DomRefCell::new(None),
         })
+    }
+
+    #[inline]
+    pub(super) fn invalidate_image_data_cache(&self) {
+        self.cached_full_image_data.borrow_mut().take();
+    }
+
+    pub(super) fn cached_full_snapshot(&self) -> Option<Snapshot> {
+        let state_size = self.size.get();
+        let cached = self.cached_full_image_data.borrow();
+        let cached = cached.as_ref()?;
+        if u64::from(cached.size.width) == state_size.width &&
+            u64::from(cached.size.height) == state_size.height
+        {
+            Some(cached.to_snapshot())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn set_will_read_frequently(&self, will_read_frequently: bool) {
+        // Always propagate even when the initial bitmap size is 0x0 so a later resize
+        // preserves the willReadFrequently hint on CanvasPaintThread.
+        self.buffered_sender
+            .send_immediate(CanvasCommand::SetWillReadFrequently(will_read_frequently))
+            .unwrap();
     }
 
     pub(super) fn set_image_key(&self, image_key: ImageKey) {
@@ -476,6 +655,9 @@ impl CanvasState {
     }
 
     pub(super) fn send_canvas_command(&self, msg: CanvasCommand) {
+        if command_mutates_bitmap(&msg, self.canvas_id) {
+            self.invalidate_image_data_cache();
+        }
         if !self.is_paintable() {
             return;
         }
@@ -487,6 +669,9 @@ impl CanvasState {
     /// into a single `ProcessBatchMessages` to preserve ordering and avoid
     /// two separate sends.
     pub(super) fn send_canvas_command_immediate(&self, msg: CanvasCommand) {
+        if command_mutates_bitmap(&msg, self.canvas_id) {
+            self.invalidate_image_data_cache();
+        }
         if !self.is_paintable() {
             self.buffered_sender.flush().unwrap();
         } else {
@@ -508,6 +693,7 @@ impl CanvasState {
     pub(super) fn set_bitmap_dimensions(&self, size: Size2D<u64>) {
         // Step 1. Reset the rendering context to its default state.
         self.reset_to_initial_state();
+        self.invalidate_image_data_cache();
 
         // Step 2. Resize the output bitmap to the new width and height.
         self.size.replace(adjust_canvas_size(size));
@@ -520,6 +706,7 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#reset-the-rendering-context-to-its-default-state>
     pub(super) fn reset(&self) {
         self.reset_to_initial_state();
+        self.invalidate_image_data_cache();
 
         if !self.is_paintable() {
             return;
@@ -552,6 +739,7 @@ impl CanvasState {
     }
 
     pub(super) fn reset_bitmap(&self) {
+        self.invalidate_image_data_cache();
         if !self.is_paintable() {
             return;
         }
@@ -785,16 +973,24 @@ impl CanvasState {
             return;
         }
 
-        let smoothing_enabled = self.state.borrow().image_smoothing_enabled;
+        let (smoothing_enabled, shadow_options, composition_options, transform) = {
+            let state = self.state.borrow();
+            (
+                state.image_smoothing_enabled,
+                state.shadow_options(),
+                state.composition_options(),
+                state.transform,
+            )
+        };
 
         self.send_canvas_command(CanvasCommand::DrawImage(
             snapshot.into_shared(),
             dest_rect,
             source_rect,
             smoothing_enabled,
-            self.state.borrow().shadow_options(),
-            self.state.borrow().composition_options(),
-            self.state.borrow().transform,
+            shadow_options,
+            composition_options,
+            transform,
         ));
 
         self.mark_as_dirty(canvas);
@@ -834,16 +1030,24 @@ impl CanvasState {
             return;
         }
 
-        let smoothing_enabled = self.state.borrow().image_smoothing_enabled;
+        let (smoothing_enabled, shadow_options, composition_options, transform) = {
+            let state = self.state.borrow();
+            (
+                state.image_smoothing_enabled,
+                state.shadow_options(),
+                state.composition_options(),
+                state.transform,
+            )
+        };
 
         self.send_canvas_command(CanvasCommand::DrawImage(
             snapshot.into_shared(),
             dest_rect,
             source_rect,
             smoothing_enabled,
-            self.state.borrow().shadow_options(),
-            self.state.borrow().composition_options(),
-            self.state.borrow().transform,
+            shadow_options,
+            composition_options,
+            transform,
         ));
 
         self.mark_as_dirty(canvas);
@@ -881,21 +1085,35 @@ impl CanvasState {
             return Ok(());
         }
 
-        let smoothing_enabled = self.state.borrow().image_smoothing_enabled;
+        let (smoothing_enabled, shadow_options, composition_options, transform) = {
+            let state = self.state.borrow();
+            (
+                state.image_smoothing_enabled,
+                state.shadow_options(),
+                state.composition_options(),
+                state.transform,
+            )
+        };
 
         if let Some(context) = canvas.context() {
             match *context {
                 OffscreenRenderingContext::Context2d(ref context) => {
-                    self.buffered_sender.flush().unwrap();
-                    context.send_canvas_command_immediate(CanvasCommand::DrawImageInOther(
+                    let cmd = CanvasCommand::DrawImageInOther(
                         self.get_canvas_id(),
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
-                        self.state.borrow().composition_options(),
-                        self.state.borrow().transform,
-                    ));
+                        shadow_options,
+                        composition_options,
+                        transform,
+                    );
+                    if self.get_canvas_id() == context.context_id() {
+                        self.send_canvas_command(cmd);
+                    } else {
+                        self.invalidate_image_data_cache();
+                        self.buffered_sender.flush().unwrap();
+                        context.send_canvas_command_immediate(cmd);
+                    }
                 },
                 OffscreenRenderingContext::BitmapRenderer(ref context) => {
                     let Some(snapshot) = context.get_image_data() else {
@@ -907,9 +1125,9 @@ impl CanvasState {
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
-                        self.state.borrow().composition_options(),
-                        self.state.borrow().transform,
+                        shadow_options,
+                        composition_options,
+                        transform,
                     ));
                 },
                 #[cfg(feature = "webgl")]
@@ -923,9 +1141,9 @@ impl CanvasState {
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
-                        self.state.borrow().composition_options(),
-                        self.state.borrow().transform,
+                        shadow_options,
+                        composition_options,
+                        transform,
                     ));
                 },
                 #[cfg(feature = "webgl")]
@@ -939,9 +1157,9 @@ impl CanvasState {
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
-                        self.state.borrow().composition_options(),
-                        self.state.borrow().transform,
+                        shadow_options,
+                        composition_options,
+                        transform,
                     ));
                 },
                 OffscreenRenderingContext::Detached => {
@@ -955,9 +1173,9 @@ impl CanvasState {
                 image_size,
                 dest_rect,
                 source_rect,
-                self.state.borrow().shadow_options(),
-                self.state.borrow().composition_options(),
-                self.state.borrow().transform,
+                shadow_options,
+                composition_options,
+                transform,
             ));
         }
 
@@ -997,21 +1215,35 @@ impl CanvasState {
             return Ok(());
         }
 
-        let smoothing_enabled = self.state.borrow().image_smoothing_enabled;
+        let (smoothing_enabled, shadow_options, composition_options, transform) = {
+            let state = self.state.borrow();
+            (
+                state.image_smoothing_enabled,
+                state.shadow_options(),
+                state.composition_options(),
+                state.transform,
+            )
+        };
 
         if let Some(context) = canvas.context() {
             match *context {
                 RenderingContext::Context2d(ref context) => {
-                    self.buffered_sender.flush().unwrap();
-                    context.send_canvas_command_immediate(CanvasCommand::DrawImageInOther(
+                    let cmd = CanvasCommand::DrawImageInOther(
                         self.get_canvas_id(),
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
-                        self.state.borrow().composition_options(),
-                        self.state.borrow().transform,
-                    ));
+                        shadow_options,
+                        composition_options,
+                        transform,
+                    );
+                    if self.get_canvas_id() == context.context_id() {
+                        self.send_canvas_command(cmd);
+                    } else {
+                        self.invalidate_image_data_cache();
+                        self.buffered_sender.flush().unwrap();
+                        context.send_canvas_command_immediate(cmd);
+                    }
                 },
                 RenderingContext::BitmapRenderer(ref context) => {
                     let Some(snapshot) = context.get_image_data() else {
@@ -1023,9 +1255,9 @@ impl CanvasState {
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
-                        self.state.borrow().composition_options(),
-                        self.state.borrow().transform,
+                        shadow_options,
+                        composition_options,
+                        transform,
                     ));
                 },
                 #[cfg(feature = "webgl")]
@@ -1038,9 +1270,9 @@ impl CanvasState {
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
-                        self.state.borrow().composition_options(),
-                        self.state.borrow().transform,
+                        shadow_options,
+                        composition_options,
+                        transform,
                     ));
                 },
                 #[cfg(feature = "webgl")]
@@ -1053,9 +1285,9 @@ impl CanvasState {
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
-                        self.state.borrow().composition_options(),
-                        self.state.borrow().transform,
+                        shadow_options,
+                        composition_options,
+                        transform,
                     ));
                 },
                 RenderingContext::Placeholder(ref context) => {
@@ -1066,16 +1298,22 @@ impl CanvasState {
                     };
                     match *context {
                         OffscreenRenderingContext::Context2d(ref context) => {
-                            self.buffered_sender.flush().unwrap();
-                            context.send_canvas_command_immediate(CanvasCommand::DrawImageInOther(
+                            let cmd = CanvasCommand::DrawImageInOther(
                                 self.get_canvas_id(),
                                 dest_rect,
                                 source_rect,
                                 smoothing_enabled,
-                                self.state.borrow().shadow_options(),
-                                self.state.borrow().composition_options(),
-                                self.state.borrow().transform,
-                            ));
+                                shadow_options,
+                                composition_options,
+                                transform,
+                            );
+                            if self.get_canvas_id() == context.context_id() {
+                                self.send_canvas_command(cmd);
+                            } else {
+                                self.invalidate_image_data_cache();
+                                self.buffered_sender.flush().unwrap();
+                                context.send_canvas_command_immediate(cmd);
+                            }
                         },
                         OffscreenRenderingContext::BitmapRenderer(ref context) => {
                             let Some(snapshot) = context.get_image_data() else {
@@ -1087,9 +1325,9 @@ impl CanvasState {
                                 dest_rect,
                                 source_rect,
                                 smoothing_enabled,
-                                self.state.borrow().shadow_options(),
-                                self.state.borrow().composition_options(),
-                                self.state.borrow().transform,
+                                shadow_options,
+                                composition_options,
+                                transform,
                             ));
                         },
                         #[cfg(feature = "webgl")]
@@ -1103,9 +1341,9 @@ impl CanvasState {
                                 dest_rect,
                                 source_rect,
                                 smoothing_enabled,
-                                self.state.borrow().shadow_options(),
-                                self.state.borrow().composition_options(),
-                                self.state.borrow().transform,
+                                shadow_options,
+                                composition_options,
+                                transform,
                             ));
                         },
 
@@ -1120,9 +1358,9 @@ impl CanvasState {
                                 dest_rect,
                                 source_rect,
                                 smoothing_enabled,
-                                self.state.borrow().shadow_options(),
-                                self.state.borrow().composition_options(),
-                                self.state.borrow().transform,
+                                shadow_options,
+                                composition_options,
+                                transform,
                             ));
                         },
                         OffscreenRenderingContext::Detached => {
@@ -1143,9 +1381,9 @@ impl CanvasState {
                 image_size,
                 dest_rect,
                 source_rect,
-                self.state.borrow().shadow_options(),
-                self.state.borrow().composition_options(),
-                self.state.borrow().transform,
+                shadow_options,
+                composition_options,
+                transform,
             ));
         }
 
@@ -1187,15 +1425,23 @@ impl CanvasState {
             return Ok(());
         }
 
-        let smoothing_enabled = self.state.borrow().image_smoothing_enabled;
+        let (smoothing_enabled, shadow_options, composition_options, transform) = {
+            let state = self.state.borrow();
+            (
+                state.image_smoothing_enabled,
+                state.shadow_options(),
+                state.composition_options(),
+                state.transform,
+            )
+        };
         self.send_canvas_command(CanvasCommand::DrawImage(
             snapshot.into_shared(),
             dest_rect,
             source_rect,
             smoothing_enabled,
-            self.state.borrow().shadow_options(),
-            self.state.borrow().composition_options(),
-            self.state.borrow().transform,
+            shadow_options,
+            composition_options,
+            transform,
         ));
         self.mark_as_dirty(canvas);
         Ok(())
@@ -1235,16 +1481,24 @@ impl CanvasState {
             return;
         }
 
-        let smoothing_enabled = self.state.borrow().image_smoothing_enabled;
+        let (smoothing_enabled, shadow_options, composition_options, transform) = {
+            let state = self.state.borrow();
+            (
+                state.image_smoothing_enabled,
+                state.shadow_options(),
+                state.composition_options(),
+                state.transform,
+            )
+        };
 
         self.send_canvas_command(CanvasCommand::DrawImage(
             snapshot.into_shared(),
             dest_rect,
             source_rect,
             smoothing_enabled,
-            self.state.borrow().shadow_options(),
-            self.state.borrow().composition_options(),
-            self.state.borrow().transform,
+            shadow_options,
+            composition_options,
+            transform,
         ));
 
         self.mark_as_dirty(canvas);
@@ -1323,27 +1577,38 @@ impl CanvasState {
 
     fn update_transform(&self, transform: Transform2D<f64>) {
         let mut state = self.state.borrow_mut();
-        self.current_default_path
-            .borrow_mut()
-            .transform(state.transform.cast());
+        let old_transform = state.transform;
         state.transform = transform;
-        if let Some(inverse) = transform.inverse() {
-            self.current_default_path
-                .borrow_mut()
-                .transform(inverse.cast());
+        let mut path = self.current_default_path.borrow_mut();
+        if !path.is_empty() {
+            path.transform(old_transform);
+            if let Some(inverse) = transform.inverse() {
+                path.transform(inverse);
+            }
         }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fillrect>
     pub(super) fn fill_rect(&self, x: f64, y: f64, width: f64, height: f64) {
+        if !self.is_paintable() {
+            return;
+        }
         if let Some(rect) = self.create_drawable_rect(x, y, width, height) {
-            let style = self.state.borrow().fill_style.to_fill_or_stroke_style();
+            let (style, shadow_options, composition_options, transform) = {
+                let state = self.state.borrow();
+                (
+                    state.fill_style.to_fill_or_stroke_style(),
+                    state.shadow_options(),
+                    state.composition_options(),
+                    state.transform,
+                )
+            };
             self.send_canvas_command(CanvasCommand::FillRect(
                 rect,
                 style,
-                self.state.borrow().shadow_options(),
-                self.state.borrow().composition_options(),
-                self.state.borrow().transform,
+                shadow_options,
+                composition_options,
+                transform,
             ));
         }
     }
@@ -1360,15 +1625,27 @@ impl CanvasState {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-strokerect>
     pub(super) fn stroke_rect(&self, x: f64, y: f64, width: f64, height: f64) {
+        if !self.is_paintable() {
+            return;
+        }
         if let Some(rect) = self.create_drawable_rect(x, y, width, height) {
-            let style = self.state.borrow().stroke_style.to_fill_or_stroke_style();
+            let (style, line_options, shadow_options, composition_options, transform) = {
+                let state = self.state.borrow();
+                (
+                    state.stroke_style.to_fill_or_stroke_style(),
+                    state.line_options(),
+                    state.shadow_options(),
+                    state.composition_options(),
+                    state.transform,
+                )
+            };
             self.send_canvas_command(CanvasCommand::StrokeRect(
                 rect,
                 style,
-                self.state.borrow().line_options(),
-                self.state.borrow().shadow_options(),
-                self.state.borrow().composition_options(),
-                self.state.borrow().transform,
+                line_options,
+                shadow_options,
+                composition_options,
+                transform,
             ));
         }
     }
@@ -1708,7 +1985,7 @@ impl CanvasState {
             if clips_to_pop != 0 {
                 self.send_canvas_command(CanvasCommand::PopClips(clips_to_pop));
             }
-            self.state.borrow_mut().clone_from(&state);
+            *self.state.borrow_mut() = state;
         }
     }
 
@@ -1790,13 +2067,22 @@ impl CanvasState {
         ) else {
             return;
         };
+        let (style, shadow_options, composition_options, transform) = {
+            let state = self.state.borrow();
+            (
+                state.fill_style.to_fill_or_stroke_style(),
+                state.shadow_options(),
+                state.composition_options(),
+                state.transform,
+            )
+        };
         self.send_canvas_command(CanvasCommand::FillText(
             bounds,
             text_run,
-            self.state.borrow().fill_style.to_fill_or_stroke_style(),
-            self.state.borrow().shadow_options(),
-            self.state.borrow().composition_options(),
-            self.state.borrow().transform,
+            style,
+            shadow_options,
+            composition_options,
+            transform,
         ));
     }
 
@@ -1839,14 +2125,24 @@ impl CanvasState {
         ) else {
             return;
         };
+        let (style, line_options, shadow_options, composition_options, transform) = {
+            let state = self.state.borrow();
+            (
+                state.stroke_style.to_fill_or_stroke_style(),
+                state.line_options(),
+                state.shadow_options(),
+                state.composition_options(),
+                state.transform,
+            )
+        };
         self.send_canvas_command(CanvasCommand::StrokeText(
             bounds,
             text_run,
-            self.state.borrow().stroke_style.to_fill_or_stroke_style(),
-            self.state.borrow().line_options(),
-            self.state.borrow().shadow_options(),
-            self.state.borrow().composition_options(),
-            self.state.borrow().transform,
+            style,
+            line_options,
+            shadow_options,
+            composition_options,
+            transform,
         ));
     }
 
@@ -2157,7 +2453,7 @@ impl CanvasState {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-setlinedash>
-    pub(super) fn set_line_dash(&self, segments: Vec<f64>) {
+    pub(super) fn set_line_dash(&self, mut segments: Vec<f64>) {
         // > If any value in segments is not finite (e.g. an Infinity or a NaN value),
         // > or if any value is negative (less than zero), then return (without throwing
         // > an exception; user agents could show a message on a developer console,
@@ -2171,13 +2467,12 @@ impl CanvasState {
 
         // > If the number of elements in segments is odd, then let segments
         // > be the concatenation of two copies of segments.
-        let mut line_dash: Vec<_> = segments.clone();
         if segments.len() & 1 == 1 {
-            line_dash.extend(line_dash.clone());
+            segments.extend_from_within(..);
         }
 
         // > Let the object's dash list be segments.
-        self.state.borrow_mut().line_dash = line_dash.clone();
+        self.state.borrow_mut().line_dash = segments;
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-linedashoffset>
@@ -2255,20 +2550,61 @@ impl CanvasState {
         };
 
         let data = if self.is_paintable() {
-            let (sender, receiver) = generic_channel::channel().unwrap();
-            self.send_canvas_command_immediate(CanvasCommand::GetImageData(
-                Some(read_rect),
-                sender,
-            ));
+            let state_size = self.size.get();
+            let cache_hit = {
+                let cached = self.cached_full_image_data.borrow();
+                cached.as_ref().and_then(|entry| {
+                    if entry.size == canvas_size &&
+                        u64::from(canvas_size.width) == state_size.width &&
+                        u64::from(canvas_size.height) == state_size.height
+                    {
+                        Some(entry.extract_straight_rgba(origin, size))
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(cached_bytes) = cache_hit {
+                Some(cached_bytes)
+            } else {
+                let (sender, receiver) = generic_channel::channel().unwrap();
+                self.send_canvas_command_immediate(CanvasCommand::GetImageData(
+                    Some(read_rect),
+                    sender,
+                ));
 
-            let mut snapshot = receiver.recv().unwrap().to_owned();
-            snapshot.transform(
-                SnapshotAlphaMode::Transparent {
-                    premultiplied: false,
-                },
-                SnapshotPixelFormat::RGBA,
-            );
-            Some(snapshot.into())
+                let mut snapshot = receiver.recv().unwrap().into_owned();
+                if read_rect == Rect::from_size(canvas_size) &&
+                    u64::from(canvas_size.width) == state_size.width &&
+                    u64::from(canvas_size.height) == state_size.height &&
+                    u64::from(canvas_size.width).saturating_mul(u64::from(canvas_size.height)) <=
+                        MAX_CACHED_IMAGE_DATA_PIXELS &&
+                    snapshot.format() == SnapshotPixelFormat::RGBA &&
+                    matches!(
+                        snapshot.alpha_mode(),
+                        SnapshotAlphaMode::Opaque |
+                            SnapshotAlphaMode::Transparent {
+                                premultiplied: true
+                            }
+                    )
+                {
+                    let is_opaque = snapshot.alpha_mode() == SnapshotAlphaMode::Opaque;
+                    let cached = CachedFullImageData::from_premultiplied_rgba(
+                        canvas_size,
+                        Arc::new(snapshot.as_raw_bytes().to_vec()),
+                        is_opaque,
+                    );
+                    *self.cached_full_image_data.borrow_mut() = Some(cached);
+                }
+
+                snapshot.transform(
+                    SnapshotAlphaMode::Transparent {
+                        premultiplied: false,
+                    },
+                    SnapshotPixelFormat::RGBA,
+                );
+                Some(snapshot.into())
+            }
         } else {
             None
         };
@@ -2351,13 +2687,48 @@ impl CanvasState {
         };
 
         // Step 7.
-        let snapshot =
-            imagedata.get_snapshot_rect(no_gc, Rect::new(src_rect.origin, dst_rect.size));
-        // Flushing is not required for correctness, but optimization heuristics for heavy command.
-        self.send_canvas_command_immediate(CanvasCommand::PutImageData(
-            dst_rect,
-            snapshot.into_shared(),
-        ));
+        let state_size = self.size.get();
+        let pixel_count =
+            u64::from(dst_rect.size.width).saturating_mul(u64::from(dst_rect.size.height));
+        let is_full_canvas_cacheable = dst_origin == Point2D::zero() &&
+            dst_rect == Rect::from_size(canvas_size) &&
+            dst_rect.size == src_rect.size &&
+            u64::from(canvas_size.width) == state_size.width &&
+            u64::from(canvas_size.height) == state_size.height &&
+            pixel_count <= MAX_CACHED_IMAGE_DATA_PIXELS;
+
+        if is_full_canvas_cacheable {
+            // Copy from JS TypedArray once, premultiply once, cache the Arc<Vec<u8>> on Script,
+            // and share the exact same Arc with CanvasPaintThread (zero second copy and zero
+            // redundant premultiplication on CanvasPaintThread).
+            let raw_bytes = imagedata
+                .get_rect(no_gc, Rect::new(src_rect.origin, dst_rect.size))
+                .into_owned();
+            let cached = CachedFullImageData::from_straight_rgba(canvas_size, raw_bytes);
+            let snapshot = cached.to_snapshot();
+            *self.cached_full_image_data.borrow_mut() = Some(cached);
+            // Buffer small PutImageData commands so they batch with UpdateImage into a single send.
+            self.send_canvas_command(CanvasCommand::PutImageData(
+                dst_rect,
+                snapshot.into_shared(),
+            ));
+        } else {
+            self.invalidate_image_data_cache();
+            let snapshot =
+                imagedata.get_snapshot_rect(no_gc, Rect::new(src_rect.origin, dst_rect.size));
+            if pixel_count <= MAX_CACHED_IMAGE_DATA_PIXELS {
+                self.send_canvas_command(CanvasCommand::PutImageData(
+                    dst_rect,
+                    snapshot.into_shared(),
+                ));
+            } else {
+                // Flushing is not required for correctness, but optimization heuristics for heavy command.
+                self.send_canvas_command_immediate(CanvasCommand::PutImageData(
+                    dst_rect,
+                    snapshot.into_shared(),
+                ));
+            }
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-drawimage>
@@ -2451,38 +2822,97 @@ impl CanvasState {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fill>
     pub(super) fn fill(&self, fill_rule: CanvasFillRule) {
-        let path = self.current_default_path.borrow().clone();
+        if !self.is_paintable() {
+            return;
+        }
+        let path = {
+            let current = self.current_default_path.borrow();
+            if current.is_empty() &&
+                self.state.borrow().global_composition ==
+                    CompositionOrBlending::Composition(CompositionStyle::SourceOver)
+            {
+                return;
+            }
+            current.clone()
+        };
         self.fill_(path, fill_rule);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fill>
     pub(super) fn fill_(&self, path: Path, fill_rule: CanvasFillRule) {
-        let style = self.state.borrow().fill_style.to_fill_or_stroke_style();
+        if !self.is_paintable() {
+            return;
+        }
+        let (style, shadow_options, composition_options, transform) = {
+            let state = self.state.borrow();
+            if path.is_empty() &&
+                state.global_composition ==
+                    CompositionOrBlending::Composition(CompositionStyle::SourceOver)
+            {
+                return;
+            }
+            (
+                state.fill_style.to_fill_or_stroke_style(),
+                state.shadow_options(),
+                state.composition_options(),
+                state.transform,
+            )
+        };
         self.send_canvas_command(CanvasCommand::FillPath(
             style,
             path,
             fill_rule.convert(),
-            self.state.borrow().shadow_options(),
-            self.state.borrow().composition_options(),
-            self.state.borrow().transform,
+            shadow_options,
+            composition_options,
+            transform,
         ));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-stroke>
     pub(super) fn stroke(&self) {
-        let path = self.current_default_path.borrow().clone();
+        if !self.is_paintable() {
+            return;
+        }
+        let path = {
+            let current = self.current_default_path.borrow();
+            if current.is_empty() &&
+                self.state.borrow().global_composition ==
+                    CompositionOrBlending::Composition(CompositionStyle::SourceOver)
+            {
+                return;
+            }
+            current.clone()
+        };
         self.stroke_(path);
     }
 
     pub(super) fn stroke_(&self, path: Path) {
-        let style = self.state.borrow().stroke_style.to_fill_or_stroke_style();
+        if !self.is_paintable() {
+            return;
+        }
+        let (style, line_options, shadow_options, composition_options, transform) = {
+            let state = self.state.borrow();
+            if path.is_empty() &&
+                state.global_composition ==
+                    CompositionOrBlending::Composition(CompositionStyle::SourceOver)
+            {
+                return;
+            }
+            (
+                state.stroke_style.to_fill_or_stroke_style(),
+                state.line_options(),
+                state.shadow_options(),
+                state.composition_options(),
+                state.transform,
+            )
+        };
         self.send_canvas_command(CanvasCommand::StrokePath(
             path,
             style,
-            self.state.borrow().line_options(),
-            self.state.borrow().shadow_options(),
-            self.state.borrow().composition_options(),
-            self.state.borrow().transform,
+            line_options,
+            shadow_options,
+            composition_options,
+            transform,
         ));
     }
 
@@ -2494,11 +2924,15 @@ impl CanvasState {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-clip>
     pub(super) fn clip_(&self, path: Path, fill_rule: CanvasFillRule) {
-        self.state.borrow_mut().clips_pushed += 1;
+        let transform = {
+            let mut state = self.state.borrow_mut();
+            state.clips_pushed += 1;
+            state.transform
+        };
         self.send_canvas_command(CanvasCommand::ClipPath(
             path,
             fill_rule.convert(),
-            self.state.borrow().transform,
+            transform,
         ));
     }
 
@@ -3680,7 +4114,14 @@ mod tests {
     use style::values::specified::color::Color;
     use style_traits::ParsingMode;
 
-    use super::{ColorCache, fast_parse_ascii_color, is_absolute_cacheable_font};
+    use euclid::default::{Point2D, Size2D};
+    use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
+    use servo_canvas_traits::canvas::{CanvasCommand, CanvasId};
+
+    use super::{
+        CachedFullImageData, ColorCache, command_mutates_bitmap, fast_parse_ascii_color,
+        is_absolute_cacheable_font,
+    };
     use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
 
     fn parse_with_stylo(input: &str) -> Result<AbsoluteColor, ()> {
@@ -3781,22 +4222,25 @@ mod tests {
     #[test]
     fn color_cache_lru_behavior() {
         let mut cache = ColorCache::default();
-        let c1 = AbsoluteColor::srgb_legacy(1, 0, 0, 1.0);
-        let c2 = AbsoluteColor::srgb_legacy(2, 0, 0, 1.0);
-        let c3 = AbsoluteColor::srgb_legacy(3, 0, 0, 1.0);
-        let c4 = AbsoluteColor::srgb_legacy(4, 0, 0, 1.0);
-        let c5 = AbsoluteColor::srgb_legacy(5, 0, 0, 1.0);
+        let colors: Vec<_> = (0..=super::COLOR_CACHE_LEN)
+            .map(|i| AbsoluteColor::srgb_legacy((i + 1) as u8, 0, 0, 1.0))
+            .collect();
 
-        cache.insert("c1", c1);
-        cache.insert("c2", c2);
-        cache.insert("c3", c3);
-        cache.insert("c4", c4);
+        for (i, &color) in colors.iter().take(super::COLOR_CACHE_LEN).enumerate() {
+            cache.insert(&format!("c{}", i + 1), color);
+        }
         // Touch c1 so it becomes MRU; c2 is now LRU.
-        assert_eq!(cache.get("c1"), Some(c1));
-        cache.insert("c5", c5);
+        assert_eq!(cache.get("c1"), Some(colors[0]));
+        cache.insert(
+            &format!("c{}", super::COLOR_CACHE_LEN + 1),
+            colors[super::COLOR_CACHE_LEN],
+        );
         assert_eq!(cache.get("c2"), None);
-        assert_eq!(cache.get("c1"), Some(c1));
-        assert_eq!(cache.get("c5"), Some(c5));
+        assert_eq!(cache.get("c1"), Some(colors[0]));
+        assert_eq!(
+            cache.get(&format!("c{}", super::COLOR_CACHE_LEN + 1)),
+            Some(colors[super::COLOR_CACHE_LEN])
+        );
     }
 
     #[test]
@@ -3821,5 +4265,76 @@ mod tests {
         assert!(!is_absolute_cacheable_font("inherit"));
         assert!(!is_absolute_cacheable_font("menu"));
         assert!(!is_absolute_cacheable_font("12px /* 2em */ sans-serif"));
+    }
+
+    #[test]
+    fn cached_full_image_data_matches_premul_roundtrip_and_subrects() {
+        // 2x2 image: opaque, semi-transparent, zero-alpha with nonzero RGB, opaque blue.
+        let straight = vec![
+            255, 10, 20, 255, // (0, 0) opaque
+            200, 100, 50, 128, // (1, 0) semi-transparent
+            123, 234, 45, 0, // (0, 1) zero alpha -> RGB must clear to 0
+            0, 0, 255, 255, // (1, 1) opaque blue
+        ];
+        let size = Size2D::new(2, 2);
+        let cached = CachedFullImageData::from_straight_rgba(size, straight.clone());
+        assert!(!cached.is_opaque);
+
+        // Compare full extraction against canonical Snapshot premultiply + unpremultiply roundtrip.
+        let mut ref_snap = Snapshot::from_vec(
+            size,
+            SnapshotPixelFormat::RGBA,
+            SnapshotAlphaMode::Transparent {
+                premultiplied: false,
+            },
+            straight,
+        );
+        ref_snap.transform(
+            SnapshotAlphaMode::Transparent {
+                premultiplied: true,
+            },
+            SnapshotPixelFormat::RGBA,
+        );
+        ref_snap.transform(
+            SnapshotAlphaMode::Transparent {
+                premultiplied: false,
+            },
+            SnapshotPixelFormat::RGBA,
+        );
+        let expected_full: Vec<u8> = ref_snap.into();
+        let actual_full = cached.extract_straight_rgba(Point2D::zero(), size);
+        assert_eq!(actual_full, expected_full);
+        assert_eq!(&actual_full[8..12], &[0, 0, 0, 0]);
+
+        // In-bounds sub-rect (1, 1, 1x1) -> opaque blue pixel.
+        let sub = cached.extract_straight_rgba(Point2D::new(1, 1), Size2D::new(1, 1));
+        assert_eq!(sub, vec![0, 0, 255, 255]);
+
+        // Out-of-bounds partial overlap (-1, -1, 2x2) -> only bottom-right pixel (1,1) maps to (0,0).
+        let padded = cached.extract_straight_rgba(Point2D::new(-1, -1), Size2D::new(2, 2));
+        assert_eq!(&padded[0..12], &[0u8; 12]);
+        assert_eq!(&padded[12..16], &[255, 10, 20, 255]);
+
+        // Opaque fast path preserves bytes directly and sets is_opaque = true.
+        let opaque_bytes = vec![10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 1, 2, 3, 255];
+        let opaque_cached = CachedFullImageData::from_straight_rgba(size, opaque_bytes.clone());
+        assert!(opaque_cached.is_opaque);
+        assert_eq!(
+            opaque_cached.extract_straight_rgba(Point2D::zero(), size),
+            opaque_bytes
+        );
+    }
+
+    #[test]
+    fn command_mutates_bitmap_classifies_read_and_write_commands() {
+        let id = CanvasId(7);
+        assert!(!command_mutates_bitmap(&CanvasCommand::UpdateImage(None), id));
+        assert!(!command_mutates_bitmap(&CanvasCommand::PopClips(1), id));
+        assert!(!command_mutates_bitmap(
+            &CanvasCommand::SetWillReadFrequently(true),
+            id
+        ));
+        assert!(command_mutates_bitmap(&CanvasCommand::Recreate(None), id));
+        assert!(command_mutates_bitmap(&CanvasCommand::Destroy, id));
     }
 }

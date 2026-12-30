@@ -88,13 +88,41 @@ impl TextEncoderMethods<crate::DomTypeHolder> for TextEncoder {
             };
         }
 
-        let mut read = 0;
-        let mut written = 0;
+        let src_bytes = source.0.as_bytes();
+        let copy_len = src_bytes.len().min(available);
+        if copy_len == 0 {
+            return TextEncoderEncodeIntoResult {
+                read: Some(0),
+                written: Some(0),
+            };
+        }
+
+        // Fast path: if the slice to copy is pure ASCII, copy it in a single memcpy
+        // (1 UTF-16 code unit == 1 UTF-8 byte for every ASCII scalar).
+        if src_bytes[..copy_len].is_ascii() {
+            dest[..copy_len].copy_from_slice(&src_bytes[..copy_len]);
+            return TextEncoderEncodeIntoResult {
+                read: Some(copy_len as u64),
+                written: Some(copy_len as u64),
+            };
+        }
+
+        // Bulk-copy any leading ASCII prefix before processing non-ASCII scalars.
+        let ascii_prefix = src_bytes[..copy_len]
+            .iter()
+            .position(|&b| b >= 0x80)
+            .unwrap_or(copy_len);
+        if ascii_prefix > 0 {
+            dest[..ascii_prefix].copy_from_slice(&src_bytes[..ascii_prefix]);
+        }
+
+        let mut read = ascii_prefix as u64;
+        let mut written = ascii_prefix;
 
         // Step 3, 4, 5, 6
         // Turn the source into a queue of scalar values.
-        // Iterate over the source values.
-        for result in source.0.chars() {
+        // Iterate over the remaining source values.
+        for result in source.0[ascii_prefix..].chars() {
             let utf8_len = result.len_utf8();
             if available - written >= utf8_len {
                 // Step 6.4.1

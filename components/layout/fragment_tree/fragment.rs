@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 use std::sync::atomic::AtomicBool;
 
 use app_units::Au;
-use atomic_refcell::AtomicRef;
+use atomic_refcell::{AtomicRef, AtomicRefCell};
 use euclid::{Point2D, Rect, Size2D};
 use fonts::{FontRef, ShapedTextSlice};
 use layout_api::BoxAreaType;
@@ -22,7 +22,7 @@ use style::Zero;
 use style::logical_geometry::{LogicalPoint, WritingMode};
 use style::properties::ComputedValues;
 use style_traits::CSSPixel;
-use webrender_api::{FontInstanceKey, ImageKey};
+use webrender_api::{FontInstanceKey, GlyphInstance, ImageKey};
 
 use super::{BaseFragment, BoxFragment, HoistedSharedFragment, PositioningFragment, Tag};
 use crate::SharedStyle;
@@ -121,6 +121,16 @@ impl LayoutRootFragment {
     }
 }
 
+/// Cached positioned WebRender [`GlyphInstance`]s for a [`TextFragment`] keyed by the
+/// physical baseline origin used to generate them, avoiding re-iterating shaped glyphs on
+/// style-only display list rebuilds (e.g. animating `color` in MotionMark `Design`).
+#[derive(MallocSizeOf)]
+pub(crate) struct CachedGlyphRun {
+    pub baseline_origin: PhysicalPoint<Au>,
+    pub glyphs: Vec<GlyphInstance>,
+    pub largest_advance: Au,
+}
+
 #[derive(MallocSizeOf)]
 pub(crate) struct TextFragment {
     pub base: BaseFragment,
@@ -143,6 +153,8 @@ pub(crate) struct TextFragment {
     pub is_empty_for_text_cursor: bool,
     /// Whether or not this [`TextFragment`] is using a font that has synthetic oblique.
     pub synthetic_oblique: bool,
+    /// Lazily populated cache of WebRender glyph instances for display list construction.
+    pub cached_glyph_run: AtomicRefCell<Option<CachedGlyphRun>>,
 }
 
 #[derive(MallocSizeOf)]

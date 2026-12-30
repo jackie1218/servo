@@ -5,9 +5,9 @@
 use std::cell::{Cell, LazyCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use embedder_traits::{EventLoopWaker, RefreshDriver};
@@ -197,6 +197,19 @@ enum TimerThreadMessage {
     Quit,
 }
 
+/// Default fallback refresh rate when the embedder does not supply a hardware VSync driver (60 Hz).
+pub(crate) const DEFAULT_REFRESH_RATE_MILLIHERTZ: u32 = 60_000;
+/// Minimum supported refresh rate for [`TimerRefreshDriver`] (30 Hz).
+pub(crate) const MIN_REFRESH_RATE_MILLIHERTZ: u32 = 30_000;
+/// Maximum supported refresh rate for [`TimerRefreshDriver`] (240 Hz).
+pub(crate) const MAX_REFRESH_RATE_MILLIHERTZ: u32 = 240_000;
+
+/// Converts a display refresh rate in millihertz (clamped to `[30 Hz, 240 Hz]`) into its frame period.
+pub(crate) fn frame_duration_from_millihertz(millihertz: u32) -> Duration {
+    let clamped = millihertz.clamp(MIN_REFRESH_RATE_MILLIHERTZ, MAX_REFRESH_RATE_MILLIHERTZ) as u64;
+    Duration::from_nanos((1_000_000_000_000u64 + clamped / 2) / clamped)
+}
+
 /// A thread that manages a [`TimerScheduler`] running in the background of the
 /// [`RefreshDriver`]. This is necessary because we need a reliable way of waking up the
 /// embedder's main thread, which may just be sleeping until the `EventLoopWaker` asks it
@@ -208,10 +221,18 @@ enum TimerThreadMessage {
 pub(crate) struct TimerRefreshDriver {
     sender: Sender<TimerThreadMessage>,
     join_handle: Option<JoinHandle<()>>,
+    frame_duration_nanos: AtomicU64,
+    last_frame_deadline: Cell<Option<Instant>>,
 }
 
 impl Default for TimerRefreshDriver {
     fn default() -> Self {
+        Self::new_with_refresh_rate_millihertz(DEFAULT_REFRESH_RATE_MILLIHERTZ)
+    }
+}
+
+impl TimerRefreshDriver {
+    pub(crate) fn new_with_refresh_rate_millihertz(refresh_rate_millihertz: u32) -> Self {
         let (sender, receiver) = crossbeam_channel::unbounded::<TimerThreadMessage>();
         let join_handle = thread::Builder::new()
             .name(String::from("PaintTimerThread"))
@@ -236,14 +257,27 @@ impl Default for TimerRefreshDriver {
             })
             .expect("Could not create RefreshDriver timer thread.");
 
+        let frame_duration = frame_duration_from_millihertz(refresh_rate_millihertz);
         Self {
             sender,
             join_handle: Some(join_handle),
+            frame_duration_nanos: AtomicU64::new(frame_duration.as_nanos() as u64),
+            last_frame_deadline: Cell::new(None),
         }
     }
-}
 
-impl TimerRefreshDriver {
+    #[allow(dead_code)]
+    pub(crate) fn set_refresh_rate_millihertz(&self, refresh_rate_millihertz: u32) {
+        let frame_duration = frame_duration_from_millihertz(refresh_rate_millihertz);
+        self.frame_duration_nanos
+            .store(frame_duration.as_nanos() as u64, Ordering::Relaxed);
+        self.last_frame_deadline.set(None);
+    }
+
+    pub(crate) fn frame_duration(&self) -> Duration {
+        Duration::from_nanos(self.frame_duration_nanos.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn queue_timer(&self, duration: Duration, callback: BoxedTimerCallback) {
         let _ = self
             .sender
@@ -254,11 +288,39 @@ impl TimerRefreshDriver {
     }
 }
 
+fn compute_next_frame_deadline(
+    last_frame_deadline: Option<Instant>,
+    now: Instant,
+    frame_duration: Duration,
+) -> Instant {
+    // Pace on-time frames on a phase-aligned grid (`prev + frame_duration`) so normal OS timer
+    // and compositor jitter (up to `frame_duration / 4`, ~4.17ms at 60 Hz) catches back up to
+    // exact 60.00 Hz without dropping below ~12.5ms minimum frame spacing. When a frame genuinely
+    // overruns past `prev + frame_duration / 4`, re-anchor at `now + frame_duration` instead of
+    // keeping the old grid phase, preventing truncated mini-frames and sawtooth frame deltas.
+    let jitter_tolerance = frame_duration / 4;
+    match last_frame_deadline {
+        Some(prev) if now.saturating_duration_since(prev) <= jitter_tolerance => {
+            let candidate = prev + frame_duration;
+            if candidate > now {
+                candidate
+            } else {
+                now + frame_duration
+            }
+        },
+        _ => now + frame_duration,
+    }
+}
+
 impl RefreshDriver for TimerRefreshDriver {
     fn observe_next_frame(&self, new_start_frame_callback: Box<dyn Fn() + Send + 'static>) {
-        // Exact 120 Hz (8.333 ms) avoids 8 ms vs 8.33 ms beat jitter against 60/120 Hz displays.
-        const FRAME_DURATION: Duration = Duration::from_nanos(1_000_000_000 / 120);
-        self.queue_timer(FRAME_DURATION, new_start_frame_callback);
+        let frame_duration = self.frame_duration();
+        let now = Instant::now();
+        let next_deadline =
+            compute_next_frame_deadline(self.last_frame_deadline.get(), now, frame_duration);
+        self.last_frame_deadline.set(Some(next_deadline));
+        let delay = next_deadline.saturating_duration_since(now);
+        self.queue_timer(delay, new_start_frame_callback);
     }
 }
 
@@ -268,5 +330,67 @@ impl Drop for TimerRefreshDriver {
         if let Some(join_handle) = self.join_handle.take() {
             let _ = join_handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_duration_defaults_to_60hz_and_clamps_bounds() {
+        assert_eq!(
+            frame_duration_from_millihertz(DEFAULT_REFRESH_RATE_MILLIHERTZ),
+            Duration::from_nanos(16_666_667)
+        );
+        assert_eq!(
+            frame_duration_from_millihertz(120_000),
+            Duration::from_nanos(8_333_333)
+        );
+        assert_eq!(
+            frame_duration_from_millihertz(144_000),
+            Duration::from_nanos(6_944_444)
+        );
+        assert_eq!(
+            frame_duration_from_millihertz(0),
+            frame_duration_from_millihertz(MIN_REFRESH_RATE_MILLIHERTZ)
+        );
+        assert_eq!(
+            frame_duration_from_millihertz(500_000),
+            frame_duration_from_millihertz(MAX_REFRESH_RATE_MILLIHERTZ)
+        );
+    }
+
+    #[test]
+    fn timer_refresh_driver_defaults_to_60hz_and_updates_rate() {
+        let driver = TimerRefreshDriver::default();
+        assert_eq!(driver.frame_duration(), Duration::from_nanos(16_666_667));
+        driver.set_refresh_rate_millihertz(120_000);
+        assert_eq!(driver.frame_duration(), Duration::from_nanos(8_333_333));
+    }
+
+    #[test]
+    fn next_frame_deadline_preserves_phase_on_time_and_avoids_sawtooth_on_overrun() {
+        let frame = Duration::from_nanos(16_666_667);
+        let t0 = Instant::now();
+        // On-time wakeup with 0.5ms OS timer jitter stays phase-locked to `t0 + frame`.
+        let on_time_now = t0 + Duration::from_micros(500);
+        assert_eq!(
+            compute_next_frame_deadline(Some(t0), on_time_now, frame),
+            t0 + frame
+        );
+        // 1-frame overrun finishing 7ms past `t0` (23.7ms total frame) must re-anchor instead of
+        // scheduling a truncated ~9.7ms sawtooth mini-frame.
+        let one_frame_overrun = t0 + Duration::from_millis(7);
+        assert_eq!(
+            compute_next_frame_deadline(Some(t0), one_frame_overrun, frame),
+            one_frame_overrun + frame
+        );
+        // Multi-frame overrun finishing 24ms past `t0` also re-anchors cleanly.
+        let multi_frame_overrun = t0 + Duration::from_millis(24);
+        assert_eq!(
+            compute_next_frame_deadline(Some(t0), multi_frame_overrun, frame),
+            multi_frame_overrun + frame
+        );
     }
 }

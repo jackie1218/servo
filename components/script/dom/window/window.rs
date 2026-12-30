@@ -220,6 +220,20 @@ use crate::tasks::task_manager::TaskManager;
 use crate::tasks::task_source::SendableTaskSource;
 use crate::window_named_properties;
 
+thread_local! {
+    static PENDING_CROSS_ORIGIN_ISOLATED: Cell<Option<(PipelineId, bool)>> = const { Cell::new(None) };
+}
+
+pub(crate) struct PendingCrossOriginIsolatedGuard {
+    previous: Option<(PipelineId, bool)>,
+}
+
+impl Drop for PendingCrossOriginIsolatedGuard {
+    fn drop(&mut self) {
+        PENDING_CROSS_ORIGIN_ISOLATED.with(|cell| cell.set(self.previous));
+    }
+}
+
 #[derive(PartialEq)]
 pub(crate) enum PerformReflow {
     No,
@@ -2553,6 +2567,11 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         self.as_global_scope().is_secure_context()
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-crossoriginisolated>
+    fn CrossOriginIsolated(&self) -> bool {
+        self.as_global_scope().cross_origin_isolated()
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-window-nameditem>
     fn NamedGetter(&self, cx: &mut JSContext, name: DOMString) -> Option<NamedPropertyValue> {
         if name.is_empty() {
@@ -4549,6 +4568,30 @@ impl Window {
         inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
         weak_script_thread: Weak<ScriptThread>,
     ) -> DomRoot<Self> {
+        let is_about_blank = creation_url.as_str() == "about:blank";
+        let cross_origin_isolated =
+            if let Some(pending) = Self::take_pending_cross_origin_isolated(pipeline_id) {
+                pending
+            } else if let Some(parent_pipeline_id) = parent_info {
+                ScriptThread::find_window(parent_pipeline_id).is_some_and(|parent_window| {
+                    parent_window.as_global_scope().cross_origin_isolated() &&
+                        origin.same_origin(&parent_window.origin()) &&
+                        GlobalScope::is_trustworthy_origin_for_cross_origin_isolation(
+                            origin.immutable(),
+                        )
+                })
+            } else if is_about_blank {
+                GlobalScope::current().is_some_and(|creator| {
+                    creator.cross_origin_isolated() &&
+                        origin.same_origin(&creator.origin()) &&
+                        GlobalScope::is_trustworthy_origin_for_cross_origin_isolation(
+                            origin.immutable(),
+                        )
+                })
+            } else {
+                false
+            };
+
         let error_reporter = CSSErrorReporter {
             pipelineid: pipeline_id,
             script_chan: control_chan,
@@ -4662,8 +4705,37 @@ impl Window {
             status_bar: MutNullableDom::new(None),
             toolbar: MutNullableDom::new(None),
         });
+        win.globalscope
+            .set_cross_origin_isolated(cross_origin_isolated);
 
-        WindowBinding::Wrap::<crate::DomTypeHolder>(cx, &origin, win)
+        WindowBinding::WrapWithSharedMemory::<crate::DomTypeHolder>(
+            cx,
+            &origin,
+            win,
+            cross_origin_isolated,
+        )
+    }
+
+    pub(crate) fn enter_pending_cross_origin_isolated(
+        pipeline_id: PipelineId,
+        cross_origin_isolated: bool,
+    ) -> PendingCrossOriginIsolatedGuard {
+        let previous = PENDING_CROSS_ORIGIN_ISOLATED
+            .with(|cell| cell.replace(Some((pipeline_id, cross_origin_isolated))));
+        PendingCrossOriginIsolatedGuard { previous }
+    }
+
+    fn take_pending_cross_origin_isolated(pipeline_id: PipelineId) -> Option<bool> {
+        PENDING_CROSS_ORIGIN_ISOLATED.with(|cell| {
+            if let Some((pending_id, value)) = cell.get() &&
+                pending_id == pipeline_id
+            {
+                cell.set(None);
+                Some(value)
+            } else {
+                None
+            }
+        })
     }
 
     pub(crate) fn task_manager(&self) -> Rc<TaskManager> {
