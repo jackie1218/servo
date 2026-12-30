@@ -181,6 +181,7 @@ impl Render for RenderUnix {
                 .as_ref()
                 .map(|glupload| glupload.property::<gstreamer_gl::GLContext>("context"));
         }
+        let gst_context = self.gst_context.lock().unwrap().clone();
 
         let buffer = sample.buffer_owned()?;
         let caps = sample.caps()?;
@@ -199,7 +200,26 @@ impl Render for RenderUnix {
             .is_some();
 
         let info = gstreamer_video::VideoInfo::from_caps(caps).ok()?;
+
+        if let Some(gst_context) = gst_context.as_ref() &&
+            let Some(sync_meta) = buffer.meta::<gstreamer_gl::GLSyncMeta>()
+        {
+            sync_meta.set_sync_point(gst_context);
+        }
+
         let frame = gstreamer_gl::GLVideoFrame::from_buffer_readable(buffer, &info).ok()?;
+
+        if let Some(gst_context) = gst_context.as_ref() &&
+            let Some(sync_meta) = frame.buffer().meta::<gstreamer_gl::GLSyncMeta>()
+        {
+            // This should possibly be `sync_meta.wait(&self.app_context);`
+            // since we want the main app thread to sync its GPU pipeline too,
+            // but the main thread and the app context aren't managed by gstreamer,
+            // so we can't do that directly.
+            // https://github.com/servo/media/issues/309
+            sync_meta.wait(gst_context);
+        }
+
         VideoFrame::new(
             info.width() as i32,
             info.height() as i32,

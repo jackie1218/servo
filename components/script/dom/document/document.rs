@@ -183,6 +183,7 @@ use crate::dom::hashchangeevent::HashChangeEvent;
 use crate::dom::history::History;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlbaseelement::HTMLBaseElement;
+use crate::dom::html::htmlallcollection::HTMLAllCollection;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlembedelement::HTMLEmbedElement;
@@ -499,13 +500,13 @@ pub(crate) struct Document {
     #[no_trace]
     quirks_mode: Cell<QuirksMode>,
     /// A helper used to process and store data related to input event handling.
-    event_handler: DocumentEventHandler,
+    event_handler: OnceCell<Box<DocumentEventHandler>>,
     /// A helper used to process and store data related to focus handling.
-    focus_handler: DocumentFocusHandler,
+    focus_handler: OnceCell<Box<DocumentFocusHandler>>,
     /// A helper used to process and store data related to overlays.
-    overlay_handler: OnceCell<DocumentOverlayHandler>,
+    overlay_handler: OnceCell<Box<DocumentOverlayHandler>>,
     /// A helper to handle showing and hiding user interface controls in the embedding layer.
-    embedder_controls: DocumentEmbedderControls,
+    embedder_controls: OnceCell<Box<DocumentEmbedderControls>>,
     id_map: TreeOrderedIndexMap,
     name_map: TreeOrderedIndexMap,
     has_indexed_attrs: Cell<bool>,
@@ -520,6 +521,7 @@ pub(crate) struct Document {
     scripts: MutNullableDom<HTMLCollection>,
     anchors: MutNullableDom<HTMLCollection>,
     applets: MutNullableDom<HTMLCollection>,
+    all_collection: MutNullableDom<HTMLAllCollection>,
     children: MutNullableDom<HTMLCollection>,
     /// Information about the `<iframes>` in this [`Document`].
     iframes: IFrameCollection,
@@ -616,9 +618,9 @@ pub(crate) struct Document {
     form_id_listener_map:
         DomRefCell<HashMapTracedValues<Atom, HashSet<Dom<Element>>, FxBuildHasher>>,
     #[no_trace]
-    interactive_time: DomRefCell<ProgressiveWebMetrics>,
+    interactive_time: OnceCell<Box<DomRefCell<ProgressiveWebMetrics>>>,
     #[no_trace]
-    tti_window: DomRefCell<InteractiveWindow>,
+    tti_window: OnceCell<Box<DomRefCell<InteractiveWindow>>>,
     /// <https://html.spec.whatwg.org/multipage/#throw-on-dynamic-markup-insertion-counter>
     throw_on_dynamic_markup_insertion_counter: Cell<u64>,
     /// <https://html.spec.whatwg.org/multipage/#page-showing>
@@ -636,7 +638,7 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#load-timing-info>
     #[no_trace]
     #[conditional_malloc_size_of]
-    navigation_timing: Rc<NavigationTiming>,
+    navigation_timing: OnceCell<Rc<NavigationTiming>>,
 
     /// A [`ResourceFetchTiming`] that holds timing information for this [`Document`].
     #[no_trace]
@@ -668,9 +670,9 @@ pub(crate) struct Document {
     selection: MutNullableDom<Selection>,
     /// A timeline for animations which is used for synchronizing animations.
     /// <https://drafts.csswg.org/web-animations/#timeline>
-    timeline: Dom<DocumentTimeline>,
+    timeline: MutNullableDom<DocumentTimeline>,
     /// Animations for this Document
-    animation_manager: AnimationManager,
+    animation_manager: OnceCell<Box<AnimationManager>>,
     /// The nearest inclusive ancestors to all the nodes that require a restyle.
     dirty_root: MutNullableDom<Element>,
     /// <https://html.spec.whatwg.org/multipage/#will-declaratively-refresh>
@@ -723,7 +725,7 @@ pub(crate) struct Document {
     /// The [`PaintTimingInfo`] for this document with [`rendering_update_end_time`] set.
     /// <https://www.w3.org/TR/paint-timing/#paint-timing-info>
     #[no_trace]
-    paint_timing_info: Cell<PaintTimingInfo>,
+    paint_timing_info: Cell<Option<PaintTimingInfo>>,
     /// Container Timing updates awaiting a paint time, keyed by their [ContainerTimingID].
     container_timing_records:
         DomRefCell<HashMapTracedValues<ContainerTimingID, ContainerTimingRecordAndElements>>,
@@ -824,7 +826,7 @@ pub(crate) struct Document {
     css_styling_flag: Cell<bool>,
 
     /// Data necessary for maintaining the accessibility tree.
-    accessibility_data: DomRefCell<AccessibilityData>,
+    accessibility_data: OnceCell<Box<DomRefCell<AccessibilityData>>>,
 
     /// <https://html.spec.whatwg.org/multipage/#iframe-load-in-progress>
     iframe_load_in_progress: Cell<bool>,
@@ -833,14 +835,14 @@ pub(crate) struct Document {
 
     /// The mechanism by which time-outs and intervals are scheduled.
     /// <https://html.spec.whatwg.org/multipage/#timers>
-    timers: OneshotTimers,
+    timers: OnceCell<Box<OneshotTimers>>,
 
     #[no_trace]
     pipeline_id: PipelineId,
 
     /// A [`TaskManager`] for this [`Window`].
     #[conditional_malloc_size_of]
-    task_manager: Rc<TaskManager>,
+    task_manager: OnceCell<Rc<TaskManager>>,
 
     #[ignore_malloc_size_of = "ImageCache"]
     #[no_trace]
@@ -1025,11 +1027,20 @@ impl Document {
     }
 
     pub(crate) fn task_manager(&self) -> Rc<TaskManager> {
-        self.task_manager.clone()
+        self.task_manager
+            .get_or_init(|| {
+                Rc::new(TaskManager::new(
+                    Some(self.window.event_loop_sender()),
+                    self.pipeline_id,
+                    None,
+                ))
+            })
+            .clone()
     }
 
     pub(crate) fn timers(&self) -> &OneshotTimers {
-        &self.timers
+        self.timers
+            .get_or_init(|| Box::new(OneshotTimers::new(self.window.upcast())))
     }
 
     pub(crate) fn pipeline_id(&self) -> PipelineId {
@@ -1040,13 +1051,25 @@ impl Document {
     fn unloading_cleanup_steps(&self, cx: &mut JSContext) {
         // > https://fullscreen.spec.whatwg.org/#model
         // > "Whenever the unloading document cleanup steps run with a document, fully exit fullscreen document."
-        self.overlay_handler().fully_exit_fullscreen(cx);
+        if let Some(overlay_handler) = self.overlay_handler.get() {
+            overlay_handler.fully_exit_fullscreen(cx);
+        }
 
         // Step 1. Let window be document's relevant global object.
         // Step 2. For each WebSocket object webSocket whose relevant global object is window, make disappear webSocket.
         if self.close_outstanding_websockets() {
             // If this affected any WebSocket objects, then make document unsalvageable given document and "websocket".
             self.salvageable.set(false);
+        }
+
+        // Open IndexedDB connections or active transactions cannot safely remain frozen
+        // in bfcache because suspended documents cannot execute tasks to commit or finish
+        // transactions, which would deadlock subsequent same-origin navigations.
+        if let Some(factory) = self.window.as_global_scope().indexeddb_factory() {
+            if factory.has_open_connections_or_transactions() {
+                factory.abort_pending_upgrades_and_close_databases();
+                self.salvageable.set(false);
+            }
         }
 
         self.clean_up_media_elements(cx.no_gc());
@@ -1063,7 +1086,9 @@ impl Document {
             global_scope.close_event_sources();
 
             // Step 4.2. Clear window's map of active timers.
-            self.timers.clear();
+            if let Some(timers) = self.timers.get() {
+                timers.clear();
+            }
 
             // Ensure the constellation discards all bfcache information for this document.
             let msg = ScriptToConstellationMessage::DiscardDocument;
@@ -1071,9 +1096,13 @@ impl Document {
         }
 
         // If any element has requested to open a control, we should hide all of them
-        self.embedder_controls().hide_all_embedder_controls();
+        if let Some(embedder_controls) = self.embedder_controls.get() {
+            embedder_controls.hide_all_embedder_controls();
+        }
 
-        self.event_handler().clear_custom_cursors();
+        if let Some(event_handler) = self.event_handler.get() {
+            event_handler.clear_custom_cursors();
+        }
     }
 
     pub(crate) fn track_websocket(&self, websocket: &WebSocket) {
@@ -2109,7 +2138,7 @@ impl Document {
         // From <https://w3c.github.io/navigation-timing/#dom-performancetiming-domloading>:
         // > This attribute must return the time immediately before the user agent sets the
         // > current document readiness to "loading".
-        update_with_current_instant(&self.navigation_timing.dom_loading);
+        update_with_current_instant(&self.navigation_timing.get_or_init(Default::default).dom_loading);
 
         if self.window.is_top_level() {
             let webview_id = self.webview_id();
@@ -2145,14 +2174,21 @@ impl Document {
                 // DOM complete time is 0, then set document's load timing info's DOM complete
                 // time to now.
                 // Note: "check for zero" is handled by `.update_with_current_instant`.
-                update_with_current_instant(&self.navigation_timing.dom_complete);
+                update_with_current_instant(
+                    &self.navigation_timing.get_or_init(Default::default).dom_complete,
+                );
             },
             DocumentReadyState::Interactive => {
                 // Step 3.3: Otherwise, if readinessValue is "interactive", and document's load timing
                 // info's DOM interactive time is 0, then set document's load timing info's DOM
                 // interactive time to now.
                 // Note: "check for zero" is handled by `.update_with_current_instant`.
-                update_with_current_instant(&self.navigation_timing.dom_interactive)
+                update_with_current_instant(
+                    &self
+                        .navigation_timing
+                        .get_or_init(Default::default)
+                        .dom_interactive,
+                )
             },
         };
 
@@ -3125,7 +3161,7 @@ impl Document {
                 }
 
                 // Step 9.4. Set the Document's load timing info's load event start time to the current high resolution time given window.
-                update_with_current_instant(&document.navigation_timing.load_event_start);
+                update_with_current_instant(&document.navigation_timing().load_event_start);
 
                 // Step 9.5. Fire an event named load at window, with legacy target override flag set.
                 let load_event = Event::new(
@@ -3148,7 +3184,7 @@ impl Document {
                 // TODO
 
                 // Step 9.8. Set the Document's load timing info's load event end time to the current high resolution time given window.
-                update_with_current_instant(&document.navigation_timing.load_event_end);
+                update_with_current_instant(&document.navigation_timing().load_event_end);
 
                 // Step 9.9. Assert: Document's page showing is false.
                 // TODO: Adding this assert fails a lot of tests
@@ -3396,12 +3432,12 @@ impl Document {
                 // Step 6.1. Set the Document's load timing info's DOM content loaded event start time to
                 // the current high resolution time given the Document's relevant global object.
                 let document = document.root();
-                update_with_current_instant(&document.navigation_timing.dom_content_loaded_event_start);
+                update_with_current_instant(&document.navigation_timing().dom_content_loaded_event_start);
                 // Step 6.2. Fire an event named DOMContentLoaded at the Document object, with its bubbles attribute initialized to true.
                 document.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("DOMContentLoaded"));
                 // Step 6.3. Set the Document's load timing info's DOM content loaded event end time to
                 // the current high resolution time given the Document's relevant global object.
-                update_with_current_instant(&document.navigation_timing.dom_content_loaded_event_end);
+                update_with_current_instant(&document.navigation_timing().dom_content_loaded_event_end);
                 // Step 6.4. Enable the client message queue of the ServiceWorkerContainer object
                 // whose associated service worker client is the Document object's relevant settings object.
                 // TODO
@@ -3413,7 +3449,7 @@ impl Document {
             }));
 
         // html parsing has finished - set dom content loaded
-        self.interactive_time
+        self.interactive_time()
             .borrow()
             .maybe_set_tti(InteractiveFlag::DOMContentLoaded);
 
@@ -3470,14 +3506,11 @@ impl Document {
             let loader = self.loader.borrow();
 
             // Servo measures when the top-level content (not iframes) is loaded.
-            if self
-                .navigation_timing
-                .top_level_dom_complete
-                .get()
-                .is_none() &&
+            let navigation_timing = self.navigation_timing.get_or_init(Default::default);
+            if navigation_timing.top_level_dom_complete.get().is_none() &&
                 loader.is_only_blocked_by_iframes()
             {
-                update_with_current_instant(&self.navigation_timing.top_level_dom_complete);
+                update_with_current_instant(&navigation_timing.top_level_dom_complete);
             }
 
             let not_ready_for_load = loader.is_blocked() || loader.events_inhibited();
@@ -3759,23 +3792,44 @@ impl Document {
         &self.iframes
     }
 
+    fn interactive_time(&self) -> &DomRefCell<ProgressiveWebMetrics> {
+        self.interactive_time.get_or_init(|| {
+            let frame_type = match self.window.is_top_level() {
+                true => TimerMetadataFrameType::RootWindow,
+                false => TimerMetadataFrameType::IFrame,
+            };
+            Box::new(DomRefCell::new(ProgressiveWebMetrics::new(
+                self.window.time_profiler_chan().clone(),
+                self.url(),
+                frame_type,
+            )))
+        })
+    }
+
+    fn tti_window(&self) -> &DomRefCell<InteractiveWindow> {
+        self.tti_window
+            .get_or_init(|| Box::new(DomRefCell::new(InteractiveWindow::default())))
+    }
+
     pub(crate) fn set_navigation_start(&self, navigation_start: CrossProcessInstant) {
-        self.interactive_time
+        self.interactive_time()
             .borrow_mut()
             .set_navigation_start(navigation_start);
     }
 
     pub(crate) fn get_interactive_metrics(&self) -> Ref<'_, ProgressiveWebMetrics> {
-        self.interactive_time.borrow()
+        self.interactive_time().borrow()
     }
 
     pub(crate) fn has_recorded_tti_metric(&self) -> bool {
-        self.get_interactive_metrics().get_tti().is_some()
+        self.interactive_time
+            .get()
+            .is_some_and(|metrics| metrics.borrow().get_tti().is_some())
     }
 
     pub(crate) fn start_tti(&self) {
         if self.get_interactive_metrics().needs_tti() {
-            self.tti_window.borrow_mut().start_window();
+            self.tti_window().borrow_mut().start_window();
         }
     }
 
@@ -3786,10 +3840,14 @@ impl Document {
         if self.has_recorded_tti_metric() {
             return;
         }
-        if self.tti_window.borrow().needs_check() {
+        if self
+            .tti_window
+            .get()
+            .is_some_and(|window| window.borrow().needs_check())
+        {
             self.get_interactive_metrics()
                 .maybe_set_tti(InteractiveFlag::TimeToInteractive(
-                    self.tti_window.borrow().get_start(),
+                    self.tti_window().borrow().get_start(),
                 ));
         }
     }
@@ -3918,13 +3976,21 @@ impl Document {
         if !self.rendering_update_reasons.get().is_empty() {
             return true;
         }
-        if self.event_handler.has_pending_input_events() {
+        if self
+            .event_handler
+            .get()
+            .is_some_and(|handler| handler.has_pending_input_events())
+        {
             return true;
         }
         if self.has_pending_scroll_events() {
             return true;
         }
-        if self.overlay_handler().has_pending_fullscreen_events() {
+        if self
+            .overlay_handler
+            .get()
+            .is_some_and(|handler| handler.has_pending_fullscreen_events())
+        {
             return true;
         }
         if self.window().has_unhandled_resize_event() {
@@ -3955,12 +4021,14 @@ impl Document {
         // Step 2. Let paintTimingInfo be a new paint timing info, whose
         // rendering update end time is the current high resolution time given
         // document's relevant global object.
-        self.paint_timing_info.set(PaintTimingInfo::now());
+        self.paint_timing_info.set(Some(PaintTimingInfo::now()));
     }
 
     /// <https://www.w3.org/TR/paint-timing/#paint-timing-info>
     pub(crate) fn paint_timing_info(&self) -> PaintTimingInfo {
-        self.paint_timing_info.get()
+        self.paint_timing_info
+            .get()
+            .unwrap_or_else(PaintTimingInfo::now)
     }
 
     /// An implementation of step 21, 22 from
@@ -3979,10 +4047,12 @@ impl Document {
         // doc and its node navigable to reflect the current state.
         let mut phases = ReflowPhasesRun::empty();
         if self.has_pending_animated_image_update.get() {
-            self.animation_manager.update_active_image_animation_frames(
-                &self.window,
-                self.current_animation_timeline_value(),
-            );
+            if let Some(manager) = self.animation_manager.get() {
+                manager.update_active_image_animation_frames(
+                    &self.window,
+                    self.current_animation_timeline_value(),
+                );
+            }
             self.has_pending_animated_image_update.set(false);
             phases.insert(ReflowPhasesRun::UpdatedImageData);
         }
@@ -4493,7 +4563,7 @@ impl Document {
     }
 
     pub(crate) fn handle_paint_metric(&self, cx: &mut JSContext, event: PaintMetricEvent) {
-        let metrics = self.interactive_time.borrow();
+        let metrics = self.interactive_time().borrow();
         let entry = match event {
             PaintMetricEvent::FirstPaint(paint_timing_info, first_reflow) => {
                 metrics.set_first_paint(paint_timing_info.default_paint_timestamp(), first_reflow);
@@ -4648,11 +4718,13 @@ impl Document {
     }
 
     pub(crate) fn accessibility_data_mut(&self) -> RefMut<'_, AccessibilityData> {
-        self.accessibility_data.borrow_mut()
+        self.accessibility_data
+            .get_or_init(|| Box::new(DomRefCell::new(AccessibilityData::default())))
+            .borrow_mut()
     }
 
     pub(crate) fn accessibility_active(&self) -> bool {
-        self.window().layout().accessibility_active()
+        self.has_browsing_context && self.window().layout().accessibility_active()
     }
 
     pub(crate) fn rooted_nodes_for_accessibility_integrity_check(
@@ -4889,6 +4961,14 @@ pub(crate) enum HasBrowsingContext {
     Yes,
 }
 
+static DEFAULT_POLICY_CONTAINER: LazyLock<StdArc<PolicyContainer>> =
+    LazyLock::new(|| StdArc::new(PolicyContainer::default()));
+static ABOUT_BLANK_URL: LazyLock<ServoUrl> =
+    LazyLock::new(|| ServoUrl::parse("about:blank").unwrap());
+static TEXT_HTML_MIME: LazyLock<Mime> = LazyLock::new(|| "text/html".parse().unwrap());
+static APPLICATION_XML_MIME: LazyLock<Mime> =
+    LazyLock::new(|| "application/xml".parse().unwrap());
+
 impl Document {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn new_inherited(
@@ -4915,27 +4995,64 @@ impl Document {
         pipeline_id: PipelineId,
         image_cache: StdArc<dyn ImageCache>,
     ) -> Document {
-        let url = url.unwrap_or_else(|| ServoUrl::parse("about:blank").unwrap());
+        Self::new_inherited_with_optional_timeline(
+            window,
+            has_browsing_context,
+            url,
+            about_base_url,
+            origin,
+            inherited_cookie_url,
+            is_html_document,
+            content_type,
+            last_modified,
+            activity,
+            doc_loader,
+            referrer,
+            status_code,
+            is_initial_about_blank,
+            allow_declarative_shadow_roots,
+            inherited_insecure_requests_policy,
+            has_trustworthy_ancestor_origin,
+            custom_element_reaction_stack,
+            creation_sandboxing_flag_set,
+            Some(timeline),
+            pipeline_id,
+            image_cache,
+        )
+    }
 
-        let frame_type = match window.is_top_level() {
-            true => TimerMetadataFrameType::RootWindow,
-            false => TimerMetadataFrameType::IFrame,
-        };
-        let interactive_time = ProgressiveWebMetrics::new(
-            window.time_profiler_chan().clone(),
-            url.clone(),
-            frame_type,
-        );
+    #[expect(clippy::too_many_arguments)]
+    fn new_inherited_with_optional_timeline(
+        window: &Window,
+        has_browsing_context: HasBrowsingContext,
+        url: Option<ServoUrl>,
+        about_base_url: Option<ServoUrl>,
+        origin: MutableOrigin,
+        inherited_cookie_url: Option<ServoUrl>,
+        is_html_document: IsHTMLDocument,
+        content_type: Option<Mime>,
+        last_modified: Option<String>,
+        activity: DocumentActivity,
+        doc_loader: DocumentLoader,
+        referrer: Option<String>,
+        status_code: Option<u16>,
+        is_initial_about_blank: bool,
+        allow_declarative_shadow_roots: bool,
+        inherited_insecure_requests_policy: Option<InsecureRequestsPolicy>,
+        has_trustworthy_ancestor_origin: bool,
+        custom_element_reaction_stack: Rc<CustomElementReactionStack>,
+        creation_sandboxing_flag_set: SandboxingFlagSet,
+        timeline: Option<&DocumentTimeline>,
+        pipeline_id: PipelineId,
+        image_cache: StdArc<dyn ImageCache>,
+    ) -> Document {
+        let url = url.unwrap_or_else(|| ABOUT_BLANK_URL.clone());
 
-        let content_type = content_type.unwrap_or_else(|| {
-            match is_html_document {
-                // https://dom.spec.whatwg.org/#dom-domimplementation-createhtmldocument
-                IsHTMLDocument::HTMLDocument => "text/html",
-                // https://dom.spec.whatwg.org/#concept-document-content-type
-                IsHTMLDocument::NonHTMLDocument => "application/xml",
-            }
-            .parse()
-            .unwrap()
+        let content_type = content_type.unwrap_or_else(|| match is_html_document {
+            // https://dom.spec.whatwg.org/#dom-domimplementation-createhtmldocument
+            IsHTMLDocument::HTMLDocument => TEXT_HTML_MIME.clone(),
+            // https://dom.spec.whatwg.org/#concept-document-content-type
+            IsHTMLDocument::NonHTMLDocument => APPLICATION_XML_MIME.clone(),
         });
 
         let encoding = content_type
@@ -4943,7 +5060,6 @@ impl Document {
             .and_then(|charset| Encoding::for_label(charset.as_bytes()))
             .unwrap_or(UTF_8);
 
-        let has_focus = window.parent_info().is_none();
         let has_browsing_context = has_browsing_context == HasBrowsingContext::Yes;
         let shared_style_locks = window.script_thread().shared_style_locks().clone();
         // <https://html.spec.whatwg.org/multipage/#creating-a-new-browsing-context>
@@ -4967,10 +5083,10 @@ impl Document {
             url: AtomicRefCell::new(url),
             about_base_url: DomRefCell::new(about_base_url),
             quirks_mode: Cell::new(quirks_mode),
-            event_handler: DocumentEventHandler::new(window),
-            focus_handler: DocumentFocusHandler::new(window, has_focus),
-            overlay_handler: Default::default(),
-            embedder_controls: DocumentEmbedderControls::new(window),
+            event_handler: OnceCell::new(),
+            focus_handler: OnceCell::new(),
+            overlay_handler: OnceCell::new(),
+            embedder_controls: OnceCell::new(),
             id_map: TreeOrderedIndexMap::id(),
             name_map: TreeOrderedIndexMap::name(),
             has_indexed_attrs: Cell::new(false),
@@ -4990,6 +5106,7 @@ impl Document {
             scripts: Default::default(),
             anchors: Default::default(),
             applets: Default::default(),
+            all_collection: Default::default(),
             children: Default::default(),
             iframes: IFrameCollection::new(),
             shared_style_locks,
@@ -5022,21 +5139,21 @@ impl Document {
             inherited_cookie_url,
             referrer,
             target_element: MutNullableDom::new(None),
-            policy_container: DomRefCell::new(StdArc::new(PolicyContainer::default())),
+            policy_container: DomRefCell::new(StdArc::clone(&DEFAULT_POLICY_CONTAINER)),
             preloaded_resources: Default::default(),
             ignore_destructive_writes_counter: Default::default(),
             ignore_opens_during_unload_counter: Default::default(),
             spurious_animation_frames: Cell::new(0),
             form_id_listener_map: Default::default(),
-            interactive_time: DomRefCell::new(interactive_time),
-            tti_window: DomRefCell::new(InteractiveWindow::default()),
+            interactive_time: OnceCell::new(),
+            tti_window: OnceCell::new(),
             throw_on_dynamic_markup_insertion_counter: Cell::new(0),
             page_showing: Cell::new(false),
             salvageable: Cell::new(true),
             active_parser_was_aborted: Cell::new(false),
             fired_unload: Cell::new(false),
             responsive_images: Default::default(),
-            navigation_timing: Default::default(),
+            navigation_timing: OnceCell::new(),
             resource_fetch_timing: RefCell::new(None),
             completely_loaded: Cell::new(false),
             script_and_layout_blockers: Cell::new(0),
@@ -5047,8 +5164,8 @@ impl Document {
             dirty_canvases: DomRefCell::new(Default::default()),
             has_pending_animated_image_update: Cell::new(false),
             selection: MutNullableDom::new(None),
-            timeline: Dom::from_ref(timeline),
-            animation_manager: AnimationManager::new(),
+            timeline: MutNullableDom::new(timeline),
+            animation_manager: OnceCell::new(),
             dirty_root: Default::default(),
             declarative_refresh: Default::default(),
             resize_observers: Default::default(),
@@ -5067,7 +5184,7 @@ impl Document {
             lazy_load_intersection_observer: Default::default(),
             highlighted_dom_node: Default::default(),
             lcp_candidates: DomRefCell::new(Default::default()),
-            paint_timing_info: Cell::new(PaintTimingInfo::now()),
+            paint_timing_info: Cell::new(has_browsing_context.then(PaintTimingInfo::now)),
             container_timing_records: DomRefCell::new(Default::default()),
             container_first_render_times: DomRefCell::new(Default::default()),
             adopted_stylesheets: Default::default(),
@@ -5093,16 +5210,12 @@ impl Document {
             value_override: Default::default(),
             default_single_line_container_name: Default::default(),
             css_styling_flag: Default::default(),
-            accessibility_data: Default::default(),
+            accessibility_data: OnceCell::new(),
             iframe_load_in_progress: Default::default(),
             mute_iframe_load: Default::default(),
-            timers: OneshotTimers::new(window.upcast()),
+            timers: OnceCell::new(),
             pipeline_id,
-            task_manager: Rc::new(TaskManager::new(
-                Some(window.event_loop_sender()),
-                pipeline_id,
-                None,
-            )),
+            task_manager: OnceCell::new(),
             image_cache,
             history: Default::default(),
             theme: Default::default(),
@@ -5127,8 +5240,9 @@ impl Document {
         // <https://html.spec.whatwg.org/multipage/#destroy-a-document>. Eventually
         // document replacement should call `Document::destroy` via step 20 in
         // "unload" <https://html.spec.whatwg.org/multipage/#unload-a-document>.
-        self.task_manager()
-            .cancel_all_tasks_and_ignore_future_tasks();
+        if let Some(task_manager) = self.task_manager.get() {
+            task_manager.cancel_all_tasks_and_ignore_future_tasks();
+        }
     }
 
     pub(crate) fn window_detached(&self) -> bool {
@@ -5154,29 +5268,40 @@ impl Document {
 
     /// Get the [`Document`]'s [`DocumentEventHandler`].
     pub(crate) fn event_handler(&self) -> &DocumentEventHandler {
-        &self.event_handler
+        self.event_handler
+            .get_or_init(|| Box::new(DocumentEventHandler::new(&self.window)))
+    }
+
+    /// Get the [`Document`]'s [`DocumentFocusHandler`] if it has already been initialized.
+    #[inline]
+    pub(crate) fn maybe_focus_handler(&self) -> Option<&DocumentFocusHandler> {
+        self.focus_handler.get().map(|handler| &**handler)
     }
 
     /// Get the [`Document`]'s [`DocumentFocusHandler`].
     pub(crate) fn focus_handler(&self) -> &DocumentFocusHandler {
-        &self.focus_handler
+        self.focus_handler.get_or_init(|| {
+            let has_focus = self.window.parent_info().is_none();
+            Box::new(DocumentFocusHandler::new(&self.window, has_focus))
+        })
     }
 
     /// Get the [`Document`]'s [`DocumentOverlayHandler`] if it has already been initialized.
     #[inline]
     pub(crate) fn maybe_overlay_handler(&self) -> Option<&DocumentOverlayHandler> {
-        self.overlay_handler.get()
+        self.overlay_handler.get().map(|handler| &**handler)
     }
 
     /// Get the [`Document`]'s [`DocumentOverlayHandler`].
     pub(crate) fn overlay_handler(&self) -> &DocumentOverlayHandler {
         self.overlay_handler
-            .get_or_init(|| DocumentOverlayHandler::new(self))
+            .get_or_init(|| Box::new(DocumentOverlayHandler::new(self)))
     }
 
     /// Get the [`Document`]'s [`DocumentEmbedderControls`].
     pub(crate) fn embedder_controls(&self) -> &DocumentEmbedderControls {
-        &self.embedder_controls
+        self.embedder_controls
+            .get_or_init(|| Box::new(DocumentEmbedderControls::new(&self.window)))
     }
 
     /// Whether or not this [`Document`] has any pending scroll events to be processed during
@@ -5322,10 +5447,11 @@ impl Document {
         pipeline_id: PipelineId,
         image_cache: StdArc<dyn ImageCache>,
     ) -> DomRoot<Document> {
-        let timeline = DocumentTimeline::new(cx, window);
+        let timeline = (has_browsing_context == HasBrowsingContext::Yes)
+            .then(|| DocumentTimeline::new(cx, window));
         let document = reflect_dom_object_with_proto(
             cx,
-            Box::new(Document::new_inherited(
+            Box::new(Document::new_inherited_with_optional_timeline(
                 window,
                 has_browsing_context,
                 url,
@@ -5345,7 +5471,7 @@ impl Document {
                 has_trustworthy_ancestor_origin,
                 custom_element_reaction_stack,
                 creation_sandboxing_flag_set,
-                &timeline,
+                timeline.as_deref(),
                 pipeline_id,
                 image_cache,
             )),
@@ -5376,7 +5502,7 @@ impl Document {
     }
 
     pub(crate) fn navigation_timing(&self) -> Rc<NavigationTiming> {
-        self.navigation_timing.clone()
+        self.navigation_timing.get_or_init(Default::default).clone()
     }
 
     pub(crate) fn performance_timing_attribute(
@@ -5554,6 +5680,8 @@ impl Document {
     }
 
     pub(crate) fn ensure_pending_restyle(&self, el: &Element) -> RefMut<'_, PendingRestyle> {
+        el.upcast::<Node>()
+            .set_flag(NodeFlags::HAS_PENDING_RESTYLE, true);
         let map = self.pending_restyles.borrow_mut();
         RefMut::map(map, |m| {
             &mut m
@@ -5561,6 +5689,16 @@ impl Document {
                 .or_insert_with(|| NoTrace(PendingRestyle::default()))
                 .0
         })
+    }
+
+    pub(crate) fn remove_pending_restyle(&self, el: &Element) {
+        let node = el.upcast::<Node>();
+        if node.get_flag(NodeFlags::HAS_PENDING_RESTYLE) {
+            self.pending_restyles
+                .borrow_mut()
+                .remove(&Dom::from_ref(el));
+            node.set_flag(NodeFlags::HAS_PENDING_RESTYLE, false);
+        }
     }
 
     pub(crate) fn element_attr_will_change(
@@ -5867,6 +6005,7 @@ impl Document {
             .drain()
             .filter_map(|(element, restyle)| {
                 let node = element.upcast::<Node>();
+                node.set_flag(NodeFlags::HAS_PENDING_RESTYLE, false);
                 if !node.get_flag(NodeFlags::IS_CONNECTED) {
                     return None;
                 }
@@ -5876,37 +6015,50 @@ impl Document {
             .collect()
     }
 
+    pub(crate) fn timeline(&self, cx: &mut JSContext) -> DomRoot<DocumentTimeline> {
+        self.timeline
+            .or_init(|| DocumentTimeline::new(cx, &self.window))
+    }
+
     pub(crate) fn advance_animation_timeline_for_testing(&self, delta: TimeDuration) {
-        self.timeline.advance_specific(delta);
-        let current_timeline_value = self.current_animation_timeline_value();
-        self.animation_manager
-            .update_for_new_timeline_value(&self.window, current_timeline_value);
+        self.Timeline().advance_specific(delta);
+        if let Some(manager) = self.animation_manager.get() {
+            let current_timeline_value = self.current_animation_timeline_value();
+            manager.update_for_new_timeline_value(&self.window, current_timeline_value);
+        }
     }
 
     pub(crate) fn maybe_mark_animating_nodes_as_dirty(&self, no_gc: &NoGC) {
-        let current_timeline_value = self.current_animation_timeline_value();
-        self.animation_manager
-            .mark_animating_nodes_as_dirty(no_gc, current_timeline_value);
+        if let Some(manager) = self.animation_manager.get() {
+            let current_timeline_value = self.current_animation_timeline_value();
+            manager.mark_animating_nodes_as_dirty(no_gc, current_timeline_value);
+        }
     }
 
     pub(crate) fn current_animation_timeline_value(&self) -> f64 {
-        self.timeline
-            .upcast::<AnimationTimeline>()
-            .current_time_in_seconds()
+        self.timeline.get().map_or(0.0, |timeline| {
+            timeline
+                .upcast::<AnimationTimeline>()
+                .current_time_in_seconds()
+        })
     }
 
     pub(crate) fn animation_manager(&self) -> &AnimationManager {
-        &self.animation_manager
+        self.animation_manager
+            .get_or_init(|| Box::new(AnimationManager::new()))
     }
 
     pub(crate) fn update_animations_post_reflow(&self) {
-        let current_timeline_value = self.current_animation_timeline_value();
-        self.animation_manager
-            .do_post_reflow_update(&self.window, current_timeline_value);
+        if let Some(manager) = self.animation_manager.get() {
+            let current_timeline_value = self.current_animation_timeline_value();
+            manager.do_post_reflow_update(&self.window, current_timeline_value);
+        }
     }
 
     pub(crate) fn cancel_animations_for_node(&self, node: &Node) {
-        self.animation_manager.cancel_animations_for_node(node);
+        if let Some(manager) = self.animation_manager.get() {
+            manager.cancel_animations_for_node(node);
+        }
     }
 
     /// Clear style and layout data on this [`Node`] and all descendants. This is used to clean
@@ -5926,6 +6078,7 @@ impl Document {
         node.clear_layout_data();
         if let Some(element) = node.downcast::<Element>() {
             element.clean_up_style_data();
+            self.remove_pending_restyle(element);
 
             // If this element no longer has any layout or style data, nothing underneath it
             // can either, and it no longer needs to serve as a layout root. This method is
@@ -5944,8 +6097,10 @@ impl Document {
     /// An implementation of <https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events>.
     pub(crate) fn update_animations_and_send_events(&self, cx: &mut CurrentRealm) {
         // Only update the time if it isn't being managed by a test.
-        if !self.layout_animations_test_enabled {
-            self.timeline.update(self.window());
+        if !self.layout_animations_test_enabled &&
+            let Some(timeline) = self.timeline.get()
+        {
+            timeline.update(self.window());
         }
 
         // > 1. Update the current time of all timelines associated with doc passing now
@@ -5954,17 +6109,19 @@ impl Document {
         //
         // We still want to update the animations, because our timeline
         // value might have been advanced previously via the TestBinding.
-        let current_timeline_value = self.current_animation_timeline_value();
-        self.animation_manager
-            .update_for_new_timeline_value(&self.window, current_timeline_value);
-        self.maybe_mark_animating_nodes_as_dirty(cx.no_gc());
+        if let Some(manager) = self.animation_manager.get() {
+            let current_timeline_value = self.current_animation_timeline_value();
+            manager.update_for_new_timeline_value(&self.window, current_timeline_value);
+            manager.mark_animating_nodes_as_dirty(cx.no_gc(), current_timeline_value);
+        }
 
         // > 3. Perform a microtask checkpoint.
         self.window().perform_a_microtask_checkpoint(cx);
 
         // Steps 4 through 7 occur inside `send_pending_events().`
-        self.animation_manager()
-            .send_pending_events(self.window(), cx);
+        if let Some(manager) = self.animation_manager.get() {
+            manager.send_pending_events(self.window(), cx);
+        }
     }
 
     pub(crate) fn set_has_pending_animated_image_update(&self) {
@@ -6638,7 +6795,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             self.is_fully_active()
         } else {
             // 2 → 3 → 3.2 → (⋯ → 3.1 || ⋯ → 3.3)
-            self.is_fully_active() && self.focus_handler.has_focus()
+            self.is_fully_active() && self.focus_handler().has_focus()
         }
     }
 
@@ -7515,6 +7672,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             .or_init(|| HTMLCollection::always_empty(cx, &self.window, self.upcast()))
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-document-all>
+    fn All(&self, cx: &mut JSContext) -> DomRoot<HTMLAllCollection> {
+        self.all_collection
+            .or_init(|| HTMLAllCollection::new(cx, self))
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-document-location>
     fn GetLocation(&self, cx: &mut JSContext) -> Option<DomRoot<Location>> {
         if self.is_fully_active() {
@@ -8308,7 +8471,14 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     }
 
     fn Timeline(&self) -> DomRoot<DocumentTimeline> {
-        self.timeline.as_rooted()
+        self.timeline.or_init(|| {
+            #[expect(unsafe_code)]
+            let mut cx = unsafe {
+                JSContext::get_from_thread()
+                    .expect("Document::Timeline called without active JSContext")
+            };
+            DocumentTimeline::new(&mut cx, &self.window)
+        })
     }
 }
 

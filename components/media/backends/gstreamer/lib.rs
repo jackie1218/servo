@@ -92,10 +92,14 @@ impl GStreamerBackend {
 
         #[cfg(target_os = "linux")]
         {
-            // Remove the va plugins that have some issues on certain platforms.
-            // When the driver is fixed we will remove this.
+            // Always remove the legacy `vaapi` plugin, which has stability issues.
+            // Keep the modern GStreamer `va` plugin (`libgstva.so`) enabled by default
+            // for VA-API hardware video decoding unless explicitly disabled via
+            // `ASTRALIS_DISABLE_GST_VA=1`.
             let registry = gstreamer::Registry::get();
-            if let Some(plugin) = registry.find_plugin("va") {
+            if std::env::var("ASTRALIS_DISABLE_GST_VA").is_ok_and(|value| value == "1") &&
+                let Some(plugin) = registry.find_plugin("va")
+            {
                 registry.remove_plugin(&plugin);
             }
             if let Some(plugin) = registry.find_plugin("vaapi") {

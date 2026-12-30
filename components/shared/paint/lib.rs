@@ -654,10 +654,12 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
         channel_index: u8,
         _is_composited: bool,
     ) -> ExternalImage<'_> {
-        let handler_type = self
-            .id_manager()
-            .get(&key)
-            .expect("Tried to get unknown external image");
+        let Some(handler_type) = self.id_manager().get(&key) else {
+            return ExternalImage {
+                uv: TexelRect::new(0.0, 0.0, 0.0, 0.0),
+                source: ExternalImageSource::Invalid,
+            };
+        };
         match handler_type {
             WebRenderImageHandlerType::WebGl => {
                 let (source, size) = self.webgl_handler.as_mut().unwrap().lock(key.0);
@@ -671,15 +673,21 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
                 }
             },
             WebRenderImageHandlerType::Media => {
-                let (source, size) = self.media_handler.as_mut().unwrap().lock(key.0);
-                let texture_id = match source {
-                    ExternalImageSource::NativeTexture(b) => b,
+                let Some(handler) = self.media_handler.as_mut() else {
+                    return ExternalImage {
+                        uv: TexelRect::new(0.0, 0.0, 0.0, 0.0),
+                        source: ExternalImageSource::Invalid,
+                    };
+                };
+                let (source, size) = handler.lock(key.0);
+                let uv = match source {
+                    ExternalImageSource::NativeTexture(_) => {
+                        TexelRect::new(0.0, 0.0, size.width as f32, size.height as f32)
+                    },
+                    ExternalImageSource::Invalid => TexelRect::new(0.0, 0.0, 0.0, 0.0),
                     _ => panic!("Wrong type"),
                 };
-                ExternalImage {
-                    uv: TexelRect::new(0.0, size.height as f32, size.width as f32, 0.0),
-                    source: ExternalImageSource::NativeTexture(texture_id),
-                }
+                ExternalImage { uv, source }
             },
             WebRenderImageHandlerType::WebGpu => {
                 let (source, size) = self
@@ -701,13 +709,16 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
     /// Unlock the external image. The WR should not read the image
     /// content after this call.
     fn unlock(&mut self, key: ExternalImageId, _channel_index: u8) {
-        let handler_type = self
-            .id_manager()
-            .get(&key)
-            .expect("Tried to get unknown external image");
+        let Some(handler_type) = self.id_manager().get(&key) else {
+            return;
+        };
         match handler_type {
             WebRenderImageHandlerType::WebGl => self.webgl_handler.as_mut().unwrap().unlock(key.0),
-            WebRenderImageHandlerType::Media => self.media_handler.as_mut().unwrap().unlock(key.0),
+            WebRenderImageHandlerType::Media => {
+                if let Some(handler) = self.media_handler.as_mut() {
+                    handler.unlock(key.0);
+                }
+            },
             WebRenderImageHandlerType::WebGpu => {
                 self.webgpu_handler.as_mut().unwrap().unlock(key.0)
             },

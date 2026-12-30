@@ -20,6 +20,7 @@ use storage_traits::indexeddb::{
     TxnCompleteMsg,
 };
 use stylo_atoms::Atom;
+use uuid::Uuid;
 
 use crate::dom::bindings::codegen::Bindings::DOMStringListBinding::DOMStringListMethods;
 use crate::dom::bindings::codegen::Bindings::IDBDatabaseBinding::{
@@ -142,8 +143,13 @@ impl IDBTransaction {
         durability: IDBTransactionDurability,
         scope: &DOMStringList,
     ) -> DomRoot<IDBTransaction> {
-        let serial_number =
-            IDBTransaction::create_transaction(global, connection.get_name(), mode, scope);
+        let serial_number = IDBTransaction::create_transaction(
+            global,
+            connection.get_name(),
+            connection.id(),
+            mode,
+            scope,
+        );
         IDBTransaction::new_with_serial(
             cx,
             global,
@@ -180,6 +186,7 @@ impl IDBTransaction {
     fn create_transaction(
         global: &GlobalScope,
         db_name: DOMString,
+        connection_id: Uuid,
         mode: IDBTransactionMode,
         scope: &DOMStringList,
     ) -> u64 {
@@ -200,12 +207,27 @@ impl IDBTransaction {
                 sender,
                 origin: global.origin().immutable().clone(),
                 db_name: String::from(db_name),
+                connection_id,
                 mode: backend_mode,
                 scope,
             }))
             .expect("Failed to send IndexedDBThreadMsg::Sync");
 
         receiver.recv().unwrap().expect("CreateTransaction failed")
+    }
+
+    /// Mark a live transaction aborted/finished locally during global teardown when
+    /// script tasks will no longer execute and the backend is forcibly closing the
+    /// owning connection.
+    pub(crate) fn abort_on_unload(&self) {
+        self.active.set(false);
+        self.committing.set(false);
+        self.commit_started.set(false);
+        self.abort_initiated.set(true);
+        self.abort_requested.set(true);
+        self.finished.set(true);
+        self.registered_in_global.set(false);
+        self.cleanup_event_loop.set(None);
     }
 
     /// <https://w3c.github.io/IndexedDB/#transaction-lifecycle>

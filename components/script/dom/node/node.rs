@@ -126,6 +126,8 @@ use crate::dom::raredata::NodeRareData;
 use crate::dom::servoparser::html::HtmlSerialize;
 use crate::dom::servoparser::serialize_html_fragment;
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
+use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::text::Text;
 use crate::dom::traversal::LightDomNoGcTraversal;
 use crate::dom::types::{CDATASection, KeyboardEvent, ProcessingInstruction};
@@ -190,10 +192,10 @@ impl fmt::Debug for Node {
 
 /// Flags for node items
 #[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
-pub(crate) struct NodeFlags(u16);
+pub(crate) struct NodeFlags(u32);
 
 bitflags! {
-    impl NodeFlags: u16 {
+    impl NodeFlags: u32 {
         /// Specifies whether this node is in a document.
         ///
         /// <https://dom.spec.whatwg.org/#in-a-document-tree>
@@ -260,6 +262,10 @@ bitflags! {
         /// For nodes with the `OVERLAPS_DOCUMENT_SELECTION`, whether the used value of
         /// [`user-select`](https://drafts.csswg.org/css-ui-4/#propdef-user-select) is `none`.
         const SELECTION_INHIBITED = 1 << 15;
+
+        /// Whether this element currently has an entry in `owner_doc().pending_restyles`.
+        /// Cleared only when the entry is removed or drained from `pending_restyles`.
+        const HAS_PENDING_RESTYLE = 1 << 16;
     }
 }
 
@@ -715,11 +721,12 @@ impl Node {
             let document = root.owner_document_unrooted(no_gc);
             let unregister_indexed_attrs =
                 context.tree_is_in_a_document_tree && document.has_indexed_attrs();
-            let focused_element = document
-                .focus_handler()
-                .focused_area()
-                .element()
-                .map(|el| el as *const Element);
+            let focused_element = document.maybe_focus_handler().and_then(|focus_handler| {
+                focus_handler
+                    .focused_area()
+                    .element()
+                    .map(|el| el as *const Element)
+            });
             for node in root.traverse_preorder_unrooted(no_gc, ShadowIncluding::No) {
                 node.set_flag(RESET_FLAGS | NodeFlags::IS_IN_SHADOW_TREE, false);
 
@@ -1548,12 +1555,51 @@ impl Node {
         self.owner_window().padding_query_without_reflow(self)
     }
 
+    /// Returns `true` if this node is a non-root `SVGElement` inside an inline `<svg>`
+    /// and not inside a `<foreignObject>`. Servo's layout treats `<svg>` (`SVGSVGElement`)
+    /// as a replaced element and never creates CSS boxes for its non-root SVG descendants,
+    /// so box-area / client-rect queries on them always return empty rects.
+    pub(crate) fn is_non_root_inline_svg_element(&self, no_gc: &NoGC) -> bool {
+        if !self.is::<SVGElement>() || self.is::<SVGSVGElement>() {
+            return false;
+        }
+        if self
+            .downcast::<Element>()
+            .is_some_and(|el| el.local_name() == &local_name!("foreignObject"))
+        {
+            return false;
+        }
+        let mut ancestor = self.parent_in_flat_tree(no_gc).into_parent();
+        while let Some(node) = ancestor {
+            let Some(element) = node.downcast::<Element>() else {
+                return false;
+            };
+            if element.local_name() == &local_name!("foreignObject") {
+                return false;
+            }
+            if element.is::<SVGSVGElement>() {
+                return true;
+            }
+            if element.namespace() != &ns!(svg) {
+                return false;
+            }
+            ancestor = node.parent_in_flat_tree(no_gc).into_parent();
+        }
+        false
+    }
+
     pub(crate) fn content_box(&self, cx: &mut JSContext) -> Option<Rect<Au, CSSPixel>> {
+        if self.is_non_root_inline_svg_element(cx.no_gc()) {
+            return None;
+        }
         self.owner_window()
             .box_area_query(cx, self, BoxAreaType::Content, false)
     }
 
     pub(crate) fn border_box(&self, cx: &mut JSContext) -> Option<Rect<Au, CSSPixel>> {
+        if self.is_non_root_inline_svg_element(cx.no_gc()) {
+            return None;
+        }
         self.owner_window()
             .box_area_query(cx, self, BoxAreaType::Border, false)
     }
@@ -1564,6 +1610,9 @@ impl Node {
     }
 
     pub(crate) fn padding_box(&self, cx: &mut JSContext) -> Option<Rect<Au, CSSPixel>> {
+        if self.is_non_root_inline_svg_element(cx.no_gc()) {
+            return None;
+        }
         self.owner_window()
             .box_area_query(cx, self, BoxAreaType::Padding, false)
     }
@@ -1574,11 +1623,17 @@ impl Node {
     }
 
     pub(crate) fn border_boxes(&self, cx: &mut JSContext) -> CSSPixelRectVec {
+        if self.is_non_root_inline_svg_element(cx.no_gc()) {
+            return Vec::new();
+        }
         self.owner_window()
             .box_areas_query(cx, self, BoxAreaType::Border)
     }
 
     pub(crate) fn client_rect(&self, cx: &mut JSContext) -> Rect<i32, CSSPixel> {
+        if self.is_non_root_inline_svg_element(cx.no_gc()) {
+            return Rect::zero();
+        }
         self.owner_window().client_rect_query(cx, self)
     }
 
@@ -1975,6 +2030,7 @@ impl Node {
                         continue;
                     }
                     if let Some(element) = node.downcast::<Element>() {
+                        old_doc.remove_pending_restyle(element);
                         if unregister_old_indexed_attrs {
                             old_doc.unregister_element_indexed_attrs(element);
                         }
@@ -2021,6 +2077,9 @@ impl Node {
                         .traverse_preorder(ShadowIncluding::Yes)
                     {
                         shadow_node.set_flag(RESET_FLAGS, false);
+                        if let Some(element) = shadow_node.downcast::<Element>() {
+                            old_doc.remove_pending_restyle(element);
+                        }
                         vtable_for(&shadow_node).unbind_from_tree(cx, &unbind_ctx);
                         if is_parent_connected &&
                             let Some(element) = shadow_node.as_custom_element()
@@ -3695,6 +3754,9 @@ impl Node {
             let windows_differ = old_doc.window() != document.window();
             rooted_vec!(let nodes <- node.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes).map(|node| Dom::from_ref(&**node)));
             for descendant in nodes.iter() {
+                if let Some(element) = descendant.downcast::<Element>() {
+                    old_doc.remove_pending_restyle(element);
+                }
                 if windows_differ {
                     descendant
                         .transfer_mutation_observer_counts(old_doc.window(), document.window());

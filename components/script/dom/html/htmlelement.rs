@@ -129,7 +129,6 @@ impl PopoverState {
 pub(crate) struct HTMLElement {
     element: Element,
     style_decl: MutNullableDom<CSSStyleProperties>,
-    dataset: MutNullableDom<DOMStringMap>,
 }
 
 impl HTMLElement {
@@ -156,7 +155,6 @@ impl HTMLElement {
                 document,
             ),
             style_decl: Default::default(),
-            dataset: Default::default(),
         }
     }
 
@@ -1265,8 +1263,7 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-dataset>
     fn Dataset(&self, cx: &mut JSContext) -> DomRoot<DOMStringMap> {
-        self.dataset
-            .or_init(|| DOMStringMap::new(cx, self.upcast()))
+        self.element.dataset(cx)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#handler-onerror>

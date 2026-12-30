@@ -567,6 +567,7 @@ pub enum SyncOperation {
         sender: GenericSender<BackendResult<u64>>,
         origin: ImmutableOrigin,
         db_name: String,
+        connection_id: Uuid,
         mode: IndexedDBTxnMode,
         scope: Vec<String>,
     },
@@ -582,11 +583,12 @@ pub enum SyncOperation {
         txn: u64,
     },
 
-    CloseDatabase(
-        ImmutableOrigin,
-        Uuid,
-        String, // Database
-    ),
+    CloseDatabase {
+        origin: ImmutableOrigin,
+        id: Uuid,
+        db_name: String,
+        forced: bool,
+    },
 
     OpenDatabase(
         // Callback for the result.

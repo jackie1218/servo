@@ -4,6 +4,7 @@
 
 use std::thread;
 
+use euclid::default::Size2D;
 use log::{trace, warn};
 use paint_api::{WebRenderExternalImageIdManager, WebRenderImageHandlerType};
 use rustc_hash::FxHashMap;
@@ -41,7 +42,9 @@ impl GLPlayerThread {
             .spawn(move || {
                 let mut renderer = GLPlayerThread::new(external_image_id_manager);
                 loop {
-                    let msg = receiver.recv().unwrap();
+                    let Ok(msg) = receiver.recv() else {
+                        return;
+                    };
                     let exit = renderer.handle_msg(msg);
                     if exit {
                         return;
@@ -63,7 +66,10 @@ impl GLPlayerThread {
                     .external_image_id_manager
                     .next_id(WebRenderImageHandlerType::Media);
                 self.players.insert(id.0, sender.clone());
-                sender.send(GLPlayerMsgForward::PlayerId(id.0)).unwrap();
+                if sender.send(GLPlayerMsgForward::PlayerId(id.0)).is_err() {
+                    self.players.remove(&id.0);
+                    self.external_image_id_manager.remove(&id);
+                }
             },
             GLPlayerMsg::UnregisterPlayer(id) => {
                 self.external_image_id_manager.remove(&ExternalImageId(id));
@@ -72,8 +78,13 @@ impl GLPlayerThread {
                 }
             },
             GLPlayerMsg::Lock(id, handler_sender) => {
-                if let Some(sender) = self.players.get(&id) {
-                    sender.send(GLPlayerMsgForward::Lock(handler_sender)).ok();
+                let forwarded = self.players.get(&id).is_some_and(|sender| {
+                    sender
+                        .send(GLPlayerMsgForward::Lock(handler_sender.clone()))
+                        .is_ok()
+                });
+                if !forwarded {
+                    let _ = handler_sender.send((0, Size2D::zero(), 0));
                 }
             },
             GLPlayerMsg::Unlock(id) => {

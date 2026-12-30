@@ -6,7 +6,7 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use layout_api::AnimatingImages;
 use libc::c_void;
 use paint_api::ImageUpdate;
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::domstring::TracedDOMString;
@@ -67,12 +67,23 @@ pub(crate) struct AnimationManager {
     /// Whether or not we have animations that are running.
     has_running_animations: Cell<bool>,
 
+    /// The last animation-presence state sent to the constellation, used to skip
+    /// redundant `ChangeRunningAnimationsState` IPC messages.
+    #[no_trace]
+    #[ignore_malloc_size_of = "No heap allocations"]
+    last_sent_animation_state: Cell<Option<AnimationsPresentState>>,
+
     /// A map of nodes with in-progress CSS transitions or pending events.
     rooted_animation_nodes: DomRefCell<FxHashMap<NoTrace<OpaqueNode>, Dom<Node>>>,
 
     /// A map of nodes with in-progress image animations. This is kept outside
     /// of [`Self::animating_images`] as that data structure is shared with layout.
     rooted_image_nodes: DomRefCell<FxHashMap<NoTrace<OpaqueNode>, Dom<Node>>>,
+
+    /// Nodes whose CSS animations or transitions just transitioned to `Finished` and
+    /// still need one final style invalidation to apply their terminal computed styles.
+    #[no_trace]
+    finished_nodes_needing_restyle: RefCell<FxHashSet<OpaqueNode>>,
 
     /// A list of pending animation-related events.
     pending_events: DomRefCell<Vec<TransitionOrAnimationEvent>>,
@@ -93,8 +104,10 @@ impl AnimationManager {
             sets: Default::default(),
             animating_images: Default::default(),
             has_running_animations: Cell::new(false),
+            last_sent_animation_state: Cell::new(None),
             rooted_animation_nodes: Default::default(),
             rooted_image_nodes: Default::default(),
+            finished_nodes_needing_restyle: Default::default(),
             pending_events: Default::default(),
             timeline_value_at_last_dirty: Cell::new(0.0),
             image_callback_timer_id: Default::default(),
@@ -114,7 +127,10 @@ impl AnimationManager {
         self.animating_images.write().node_to_state_map.clear();
         self.rooted_animation_nodes.borrow_mut().clear();
         self.rooted_image_nodes.borrow_mut().clear();
+        self.finished_nodes_needing_restyle.borrow_mut().clear();
         self.pending_events.borrow_mut().clear();
+        self.has_running_animations.set(false);
+        self.last_sent_animation_state.set(None);
     }
 
     // Mark all animations dirty, if they haven't been marked dirty since the
@@ -125,15 +141,31 @@ impl AnimationManager {
         no_gc: &NoGC,
         current_timeline_value: f64,
     ) -> bool {
+        let rooted_nodes = self.rooted_animation_nodes.borrow();
+        let mut marked_any = false;
+
+        // Always mark nodes whose animations or transitions just finished so they
+        // receive a final restyle to their terminal styles even if the timeline
+        // has not advanced past `timeline_value_at_last_dirty`.
+        {
+            let mut finished_nodes = self.finished_nodes_needing_restyle.borrow_mut();
+            if !finished_nodes.is_empty() {
+                for opaque_node in finished_nodes.drain() {
+                    if let Some(node) = rooted_nodes.get(&NoTrace(opaque_node)) {
+                        node.dirty(no_gc, NodeDamage::Style);
+                        marked_any = true;
+                    }
+                }
+            }
+        }
+
         if current_timeline_value <= self.timeline_value_at_last_dirty.get() {
-            return false;
+            return marked_any;
         }
         self.timeline_value_at_last_dirty
             .set(current_timeline_value);
 
         let sets = self.sets.sets.read();
-        let rooted_nodes = self.rooted_animation_nodes.borrow();
-        let mut marked_any = false;
         for node in sets
             .iter()
             .filter(|(_, set)| set.needs_animation_ticks())
@@ -194,6 +226,9 @@ impl AnimationManager {
             }
         }
 
+        self.finished_nodes_needing_restyle
+            .borrow_mut()
+            .remove(&opaque_node);
         self.animating_images().write().remove(opaque_node);
         self.rooted_image_nodes
             .borrow_mut()
@@ -350,6 +385,10 @@ impl AnimationManager {
             true => AnimationsPresentState::AnimationsPresent,
             false => AnimationsPresentState::NoAnimationsPresent,
         };
+        if self.last_sent_animation_state.get() == Some(state) {
+            return;
+        }
+        self.last_sent_animation_state.set(Some(state));
         window.send_to_constellation(ScriptToConstellationMessage::ChangeRunningAnimationsState(
             state,
         ));
@@ -409,9 +448,11 @@ impl AnimationManager {
         now: f64,
         pipeline_id: PipelineId,
     ) {
+        let mut finished_any = false;
         for animation in set.animations.iter_mut() {
             if animation.state == AnimationState::Running && animation.has_ended(now) {
                 animation.state = AnimationState::Finished;
+                finished_any = true;
                 self.add_animation_event(
                     key,
                     animation,
@@ -425,6 +466,7 @@ impl AnimationManager {
         for transition in set.transitions.iter_mut() {
             if transition.state == AnimationState::Running && transition.has_ended(now) {
                 transition.state = AnimationState::Finished;
+                finished_any = true;
                 self.add_transition_event(
                     key,
                     transition,
@@ -433,6 +475,12 @@ impl AnimationManager {
                     pipeline_id,
                 );
             }
+        }
+
+        if finished_any {
+            self.finished_nodes_needing_restyle
+                .borrow_mut()
+                .insert(key.node);
         }
     }
 
@@ -522,12 +570,15 @@ impl AnimationManager {
     // Unroot any nodes that we have rooted but are no longer tracking animations for.
     fn unroot_unused_nodes(&self, sets: &style::FxHashMap<AnimationSetKey, ElementAnimationSet>) {
         let pending_events = self.pending_events.borrow();
+        let finished_nodes = self.finished_nodes_needing_restyle.borrow();
         let nodes: style::FxHashSet<OpaqueNode> = sets.keys().map(|key| key.node).collect();
         let pending_nodes: style::FxHashSet<OpaqueNode> =
             pending_events.iter().map(|event| event.node).collect();
-        self.rooted_animation_nodes
-            .borrow_mut()
-            .retain(|node, _| nodes.contains(&node.0) || pending_nodes.contains(&node.0));
+        self.rooted_animation_nodes.borrow_mut().retain(|node, _| {
+            nodes.contains(&node.0) ||
+                pending_nodes.contains(&node.0) ||
+                finished_nodes.contains(&node.0)
+        });
     }
 
     fn add_transition_event(

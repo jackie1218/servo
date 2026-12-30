@@ -24,7 +24,9 @@ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, RectExt};
 use crate::display_list::clip::{Clip, ClipId};
 use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler};
 use crate::display_list::{StackingContext, StackingContextTree, ToWebRender, TraversalState};
-use crate::fragment_tree::{BoxFragmentWithStyle, Fragment, FragmentFlags, TextFragment};
+use crate::fragment_tree::{
+    BoxFragmentWithStyle, Fragment, FragmentFlags, PositioningFragment, Tag, TextFragment,
+};
 use crate::geom::PhysicalRect;
 use crate::style_ext::ComputedValuesExt;
 
@@ -173,11 +175,100 @@ impl<'a> HitTest<'a> {
         self.projected_point_to_test = Some((scroll_tree_node_id, projected_point, transform));
         Some((projected_point, transform))
     }
+
+    #[expect(clippy::too_many_arguments)]
+    fn hit_test_fragment_inner(
+        &mut self,
+        state: &TraversalState,
+        tag: Tag,
+        style: &ComputedValues,
+        fragment_rect: PhysicalRect<Au>,
+        border_radius: impl FnOnce() -> BorderRadius,
+        fragment_flags: FragmentFlags,
+        auto_cursor: CursorKind,
+        make_dom_position_fragment: impl FnOnce() -> Fragment,
+    ) {
+        if !self.hit_test_clip_id(state.clip_id) {
+            return;
+        }
+        if !style.participates_in_hit_testing(fragment_flags) {
+            return;
+        }
+
+        let (point_in_spatial_node, transform) =
+            match self.location_in_spatial_node(state.spatial_id) {
+                Some(point) => point,
+                None => return,
+            };
+
+        let is_root_element = fragment_flags.contains(FragmentFlags::IS_ROOT_ELEMENT);
+        if !is_root_element &&
+            style.get_box().backface_visibility == BackfaceVisibility::Hidden &&
+            transform.is_backface_visible()
+        {
+            return;
+        }
+
+        let fragment_rect = fragment_rect.translate(state.origin.to_vector());
+        if is_root_element {
+            let viewport_size = self
+                .stacking_context_tree
+                .paint_info
+                .viewport_details
+                .size;
+            let viewport_rect = LayoutRect::from_origin_and_size(
+                Default::default(),
+                viewport_size.cast_unit(),
+            );
+            if !viewport_rect.contains(self.point_to_test) {
+                return;
+            }
+        } else {
+            let layout_rect = fragment_rect.to_webrender();
+            if !layout_rect.contains(point_in_spatial_node) {
+                return;
+            }
+            let border_radius = border_radius();
+            if !border_radius.is_zero() &&
+                !rounded_rect_contains_point(layout_rect, &border_radius, point_in_spatial_node)
+            {
+                return;
+            }
+        }
+
+        let point_in_target = point_in_spatial_node.cast_unit() -
+            Vector2D::new(
+                fragment_rect.origin.x.to_f32_px(),
+                fragment_rect.origin.y.to_f32_px(),
+            );
+
+        let (named_cursor, custom_cursors) = cursor(style, auto_cursor);
+        self.items.push(HitTestResultItem {
+            node: tag.node,
+            point_in_target,
+            named_cursor,
+            custom_cursors,
+        });
+
+        // Selection boundaries cannot intersect generated content, which is what
+        // the pseudo_element_chain check does here.
+        if self.flags.intersects(HitTestFlags::IncludeDomPosition) &&
+            tag.pseudo_element_chain.is_empty()
+        {
+            self.dom_position_candidate = Some(DomPositionCandidate {
+                fragment: make_dom_position_fragment(),
+                node: tag.node,
+                point_in_target,
+            });
+        }
+    }
 }
 
 impl PaintTraversalHandler for HitTest<'_> {
     /// `true` if we pushed a reference frame clip and `false` otherwise.
     type StackingContextState = bool;
+
+    const COLLECTS_PAINT_STATE: bool = false;
 
     fn visit_stacking_context(
         &mut self,
@@ -203,8 +294,126 @@ impl PaintTraversalHandler for HitTest<'_> {
         }
     }
 
+    fn should_enter_box(
+        &mut self,
+        state: &TraversalState,
+        fragment: &BoxFragmentWithStyle<'_>,
+    ) -> bool {
+        if !self.hit_test_clip_id(state.clip_id) {
+            return false;
+        }
+        if fragment.is_root_element() || fragment.is_inline_box() {
+            return true;
+        }
+
+        if let Some(child_clip_id) = fragment.generated_clip_id() {
+            if self.hit_test_clip_id(child_clip_id) {
+                return true;
+            }
+            // No descendant can hit because the child clip excludes the hit point;
+            // only enter if the box's own border rect can hit.
+            let Some((point, _)) = self.location_in_spatial_node(state.spatial_id) else {
+                return false;
+            };
+            let border_rect = fragment
+                .border_rect()
+                .translate(state.origin.to_vector())
+                .to_webrender();
+            return !border_rect.is_empty() && border_rect.inflate(1.0, 1.0).contains(point);
+        }
+
+        if fragment.generated_scroll_tree_node_id().is_some() ||
+            fragment
+                .style()
+                .has_effective_transform_or_perspective(fragment.base.flags)
+        {
+            return true;
+        }
+
+        let Some((point, _)) = self.location_in_spatial_node(state.spatial_id) else {
+            return false;
+        };
+        let bounds = fragment
+            .border_rect()
+            .union(&fragment.scrollable_overflow())
+            .translate(state.origin.to_vector())
+            .to_webrender();
+        !bounds.is_empty() && bounds.inflate(1.0, 1.0).contains(point)
+    }
+
+    fn should_enter_box_children(
+        &mut self,
+        state: &TraversalState,
+        child_state: &TraversalState,
+        fragment: &BoxFragmentWithStyle<'_>,
+    ) -> bool {
+        if !self.hit_test_clip_id(child_state.clip_id) {
+            return false;
+        }
+        if fragment.is_root_element() || fragment.is_inline_box() {
+            return true;
+        }
+        if fragment.generated_scroll_tree_node_id().is_some() ||
+            fragment.generated_clip_id().is_some() ||
+            fragment
+                .style()
+                .has_effective_transform_or_perspective(fragment.base.flags)
+        {
+            return true;
+        }
+
+        let Some((point, _)) = self.location_in_spatial_node(state.spatial_id) else {
+            return false;
+        };
+        let bounds = fragment
+            .border_rect()
+            .union(&fragment.scrollable_overflow())
+            .translate(state.origin.to_vector())
+            .to_webrender();
+        !bounds.is_empty() && bounds.inflate(1.0, 1.0).contains(point)
+    }
+
+    fn should_enter_line_box(
+        &mut self,
+        parent_state: &TraversalState,
+        line_box_rect: PhysicalRect<Au>,
+        fragment: &Arc<PositioningFragment>,
+    ) -> bool {
+        if !self.hit_test_clip_id(parent_state.clip_id) {
+            return false;
+        }
+        let Some((point, _)) = self.location_in_spatial_node(parent_state.spatial_id) else {
+            return false;
+        };
+        let overflow = fragment
+            .scrollable_overflow_for_parent()
+            .translate(parent_state.origin.to_vector());
+        let bounds = line_box_rect.union(&overflow).to_webrender();
+        if bounds.is_empty() {
+            return false;
+        }
+        let inflated = bounds.inflate(1.0, 1.0);
+        let style = fragment.style.borrow();
+        if style.writing_mode.is_horizontal() && style.white_space_may_hang_conditionally() {
+            return point.y >= inflated.min.y && point.y <= inflated.max.y;
+        }
+        inflated.contains(point)
+    }
+
     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
-        Fragment::Box(fragment.box_fragment.clone()).hit_test(state, self);
+        let Some(tag) = fragment.base.tag else {
+            return;
+        };
+        self.hit_test_fragment_inner(
+            state,
+            tag,
+            fragment.style(),
+            fragment.border_rect(),
+            || fragment.border_radius(),
+            fragment.base.flags,
+            CursorKind::Default,
+            || Fragment::Box(fragment.box_fragment.clone()),
+        );
     }
 
     fn visit_text(
@@ -213,128 +422,38 @@ impl PaintTraversalHandler for HitTest<'_> {
         _line_box_rect: PhysicalRect<Au>,
         fragment: &Arc<TextFragment>,
     ) {
-        Fragment::Text(fragment.clone()).hit_test(state, self);
+        let Some(tag) = fragment.base.tag else {
+            return;
+        };
+        let Some((point_in_spatial_node, _)) = self.location_in_spatial_node(state.spatial_id)
+        else {
+            return;
+        };
+        let rect = fragment
+            .base
+            .rect()
+            .translate(state.origin.to_vector())
+            .to_webrender();
+        if !rect.contains(point_in_spatial_node) {
+            return;
+        }
+        let style = fragment.style();
+        self.hit_test_fragment_inner(
+            state,
+            tag,
+            &style,
+            fragment.base.rect(),
+            BorderRadius::zero,
+            FragmentFlags::empty(),
+            CursorKind::Text,
+            || Fragment::Text(fragment.clone()),
+        );
     }
 }
 
 impl Clip {
     fn contains(&self, point: LayoutPoint) -> bool {
         rounded_rect_contains_point(self.rect, &self.radii, point)
-    }
-}
-
-impl Fragment {
-    pub(crate) fn hit_test(&self, state: &TraversalState, hit_test: &mut HitTest) -> bool {
-        let Some(tag) = self.tag() else {
-            return false;
-        };
-        if !hit_test.hit_test_clip_id(state.clip_id) {
-            return false;
-        }
-
-        let mut hit_test_fragment_inner =
-            |style: &ComputedValues,
-             fragment_rect: PhysicalRect<Au>,
-             border_radius: BorderRadius,
-             fragment_flags: FragmentFlags,
-             auto_cursor: CursorKind| {
-                if !style.participates_in_hit_testing(fragment_flags) {
-                    return false;
-                }
-
-                let (point_in_spatial_node, transform) =
-                    match hit_test.location_in_spatial_node(state.spatial_id) {
-                        Some(point) => point,
-                        None => return false,
-                    };
-
-                let is_root_element = fragment_flags.contains(FragmentFlags::IS_ROOT_ELEMENT);
-                if !is_root_element &&
-                    style.get_box().backface_visibility == BackfaceVisibility::Hidden &&
-                    transform.is_backface_visible()
-                {
-                    return false;
-                }
-
-                let fragment_rect = fragment_rect.translate(state.origin.to_vector());
-                if is_root_element {
-                    let viewport_size = hit_test
-                        .stacking_context_tree
-                        .paint_info
-                        .viewport_details
-                        .size;
-                    let viewport_rect = LayoutRect::from_origin_and_size(
-                        Default::default(),
-                        viewport_size.cast_unit(),
-                    );
-                    if !viewport_rect.contains(hit_test.point_to_test) {
-                        return false;
-                    }
-                } else if !rounded_rect_contains_point(
-                    fragment_rect.to_webrender(),
-                    &border_radius,
-                    point_in_spatial_node,
-                ) {
-                    return false;
-                }
-
-                let point_in_target = point_in_spatial_node.cast_unit() -
-                    Vector2D::new(
-                        fragment_rect.origin.x.to_f32_px(),
-                        fragment_rect.origin.y.to_f32_px(),
-                    );
-
-                let (named_cursor, custom_cursors) = cursor(style, auto_cursor);
-                hit_test.items.push(HitTestResultItem {
-                    node: tag.node,
-                    point_in_target,
-                    named_cursor,
-                    custom_cursors,
-                });
-
-                // Selection boundaries cannot intersect generated content, which is what
-                // the pseudo_element_chain check does here.
-                if hit_test.flags.intersects(HitTestFlags::IncludeDomPosition) &&
-                    tag.pseudo_element_chain.is_empty()
-                {
-                    hit_test.dom_position_candidate = Some(DomPositionCandidate {
-                        fragment: self.clone(),
-                        node: tag.node,
-                        point_in_target,
-                    });
-                }
-
-                // Since there is no reverse PaintTraversal, hit testing always searches
-                // the entire fragment tree (in stacking context order), which is why this
-                // is always returning `false` (keep looking). Once PaintTraversal can
-                // walk backward through fragments, this can return `true` if FindAll
-                // isn't specified.
-                false
-            };
-
-        match self {
-            Fragment::LayoutRoot(layout_root_fragment) => {
-                layout_root_fragment.inner().hit_test(state, hit_test)
-            },
-            Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => hit_test_fragment_inner(
-                &box_fragment.style(),
-                box_fragment.border_rect(),
-                box_fragment.border_radius(),
-                box_fragment.base.flags,
-                CursorKind::Default,
-            ),
-            Fragment::Text(text) => {
-                let style = text.style();
-                hit_test_fragment_inner(
-                    &style,
-                    text.base.rect(),
-                    BorderRadius::zero(),
-                    FragmentFlags::empty(),
-                    CursorKind::Text,
-                )
-            },
-            _ => false,
-        }
     }
 }
 

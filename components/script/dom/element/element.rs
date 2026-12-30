@@ -138,6 +138,7 @@ use crate::dom::document::focus::FocusableArea;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::domrect::DOMRect;
 use crate::dom::domrectlist::DOMRectList;
+use crate::dom::domstringmap::DOMStringMap;
 use crate::dom::domtokenlist::DOMTokenList;
 use crate::dom::element::attributes::storage::{
     AttrName, AttrRef, AttrValueRef, AttributeEntry, AttributeStorage, ContentAttributeData,
@@ -225,17 +226,13 @@ pub struct Element {
     local_name: LocalName,
     #[no_trace]
     namespace: Namespace,
-    #[no_trace]
-    prefix: DomRefCell<Option<Prefix>>,
     attrs: AttributeStorage,
     #[no_trace]
     id_attribute: AtomicRefCell<Option<Atom>>,
     #[conditional_malloc_size_of]
     #[no_trace]
     style_attribute: DomRefCell<Option<ServoArc<Locked<PropertyDeclarationBlock>>>>,
-    attr_list: MutNullableDom<NamedNodeMap>,
     class_list: MutNullableDom<DOMTokenList>,
-    children: MutNullableDom<HTMLCollection>,
     #[no_trace]
     state: Cell<ElementState>,
     /// These flags are set by the style system to indicate the that certain
@@ -346,20 +343,23 @@ impl Element {
         prefix: Option<Prefix>,
         document: &Document,
     ) -> Element {
+        let rare_data = prefix.map(|prefix| {
+            Box::new(ElementRareData {
+                prefix: Some(prefix),
+                ..Default::default()
+            })
+        });
         Element {
             node: Node::new_inherited(document),
             local_name,
             namespace,
-            prefix: DomRefCell::new(prefix),
             attrs: Default::default(),
             id_attribute: Default::default(),
             style_attribute: DomRefCell::new(None),
-            attr_list: Default::default(),
             class_list: Default::default(),
-            children: Default::default(),
             state: Cell::new(state),
             selector_flags: Default::default(),
-            rare_data: Default::default(),
+            rare_data: DomRefCell::new(rare_data),
             style_data: Default::default(),
         }
     }
@@ -410,6 +410,9 @@ impl Element {
     }
 
     pub(crate) fn restyle(&self, no_gc: &NoGC, damage: NodeDamage) {
+        if !self.upcast::<Node>().is_connected() {
+            return;
+        }
         let doc = self.node.owner_document_unrooted(no_gc);
         let mut restyle = doc.ensure_pending_restyle(self);
 
@@ -1979,11 +1982,37 @@ impl Element {
     }
 
     pub(crate) fn prefix(&self) -> Ref<'_, Option<Prefix>> {
-        self.prefix.borrow()
+        static NO_PREFIX: Option<Prefix> = None;
+        Ref::map(self.rare_data.borrow(), |rare_data| {
+            rare_data
+                .as_ref()
+                .map_or(&NO_PREFIX, |rare_data| &rare_data.prefix)
+        })
     }
 
     pub(crate) fn set_prefix(&self, prefix: Option<Prefix>) {
-        *self.prefix.borrow_mut() = prefix;
+        if prefix.is_none() && self.rare_data().is_none() {
+            return;
+        }
+        self.rare_data
+            .borrow_mut()
+            .get_or_insert_with(Default::default)
+            .prefix = prefix;
+    }
+
+    pub(crate) fn dataset(&self, cx: &mut JSContext) -> DomRoot<DOMStringMap> {
+        if let Some(dataset) = self
+            .rare_data()
+            .as_ref()
+            .and_then(|data| data.dataset.get())
+        {
+            return dataset;
+        }
+        let dataset = DOMStringMap::new(cx, self);
+        self.ensure_rare_data(cx.no_gc())
+            .dataset
+            .set(Some(&*dataset));
+        dataset
     }
 
     pub(crate) fn set_custom_element_registry(
@@ -3691,7 +3720,7 @@ impl Element {
     /// otherwise its namespace prefix, followed by ":", followed by its local name.
     /// <https://dom.spec.whatwg.org/#concept-element-qualified-name>
     pub(crate) fn qualified_name(&self) -> Cow<'_, str> {
-        match &*self.prefix.borrow() {
+        match &*self.prefix() {
             Some(prefix) => Cow::Owned(format!("{}:{}", prefix, &*self.local_name)),
             None => Cow::Borrowed(&*self.local_name),
         }
@@ -3807,8 +3836,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-prefix>
     fn GetPrefix(&self) -> Option<DOMString> {
-        self.prefix
-            .borrow()
+        self.prefix()
             .as_ref()
             .map(|p| TracedDOMString::from(p.clone()).root())
     }
@@ -3819,7 +3847,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         //
         // An element's HTML-uppercased qualified name is the return value of these steps:
         let key = TagNameKey {
-            prefix: self.prefix.borrow().clone(),
+            prefix: self.prefix().clone(),
             local_name: self.local_name.clone(),
             html_element_in_html_document: self.html_element_in_html_document(),
         };
@@ -3887,8 +3915,18 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-attributes>
     fn Attributes(&self, cx: &mut JSContext) -> DomRoot<NamedNodeMap> {
-        self.attr_list
-            .or_init(|| NamedNodeMap::new(cx, &self.owner_window(), self))
+        if let Some(attr_list) = self
+            .rare_data()
+            .as_ref()
+            .and_then(|data| data.attr_list.get())
+        {
+            return attr_list;
+        }
+        let attr_list = NamedNodeMap::new(cx, &self.owner_window(), self);
+        self.ensure_rare_data(cx.no_gc())
+            .attr_list
+            .set(Some(&*attr_list));
+        attr_list
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-hasattributes>
@@ -4922,10 +4960,19 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-children>
     fn Children(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
-        self.children.or_init(|| {
-            let window = self.owner_window();
-            HTMLCollection::children(cx, &window, self.upcast())
-        })
+        if let Some(children) = self
+            .rare_data()
+            .as_ref()
+            .and_then(|data| data.children.get())
+        {
+            return children;
+        }
+        let window = self.owner_window();
+        let children = HTMLCollection::children(cx, &window, self.upcast());
+        self.ensure_rare_data(cx.no_gc())
+            .children
+            .set(Some(&*children));
+        children
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild>
@@ -5887,7 +5934,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         };
         let timeline = timeline.unwrap_or_else(|| {
             let document = self.owner_document();
-            DomRoot::upcast(document.Timeline())
+            DomRoot::upcast(document.timeline(cx))
         });
 
         // Step 2. Construct a new KeyframeEffect object effect in the relevant Realm
@@ -6190,6 +6237,7 @@ impl VirtualMethods for Element {
         //
         // 1. Let document be removedNode's node document.
         let document = self.owner_document_unrooted(cx.no_gc());
+        document.remove_pending_restyle(self);
 
         // 2. If document's focused area is removedNode, then set document's focused area to
         // document's viewport, and set document's relevant global object's navigation API's focus
@@ -6201,12 +6249,12 @@ impl VirtualMethods for Element {
         // > This does not perform the unfocusing steps, focusing steps, or focus update steps, and
         // > thus no blur or change events are fired.
         let element_had_focus_within = self.focus_within_state();
-        if document
-            .focus_handler()
-            .focused_area()
-            .element()
-            .is_some_and(|focused_element| focused_element == self)
-        {
+        if document.maybe_focus_handler().is_some_and(|focus_handler| {
+            focus_handler
+                .focused_area()
+                .element()
+                .is_some_and(|focused_element| focused_element == self)
+        }) {
             document
                 .focus_handler()
                 .set_focused_area(cx.no_gc(), FocusableArea::Viewport);
@@ -6555,8 +6603,9 @@ impl Element {
         }
 
         // Add a pending restyle for this node which captures a snapshot of the state
-        // before the change.
-        {
+        // before the change. Disconnected elements do not need styling and will receive
+        // a full style pass if connected later.
+        if self.upcast::<Node>().is_connected() {
             let document = self.owner_document_unrooted(no_gc);
             let mut entry = document.ensure_pending_restyle(self);
             if entry.snapshot.is_none() {

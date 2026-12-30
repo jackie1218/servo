@@ -30,18 +30,12 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeTraits};
-use crate::dom::svg::svgcircleelement::SVGCircleElement;
-use crate::dom::svg::svgellipseelement::SVGEllipseElement;
-use crate::dom::svg::svgimageelement::SVGImageElement;
-use crate::dom::svg::svgpathelement::SVGPathElement;
-use crate::dom::svg::svgrectelement::SVGRectElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
 #[dom_struct]
 pub(crate) struct SVGElement {
     element: Element,
     style_decl: MutNullableDom<CSSStyleProperties>,
-    dataset: MutNullableDom<DOMStringMap>,
 }
 
 impl SVGElement {
@@ -62,7 +56,6 @@ impl SVGElement {
         SVGElement {
             element: Element::new_inherited_with_state(state, tag_name, ns!(svg), prefix, document),
             style_decl: Default::default(),
-            dataset: Default::default(),
         }
     }
 
@@ -144,17 +137,7 @@ impl VirtualMethods for SVGElement {
                 &local_name!("word-spacing") |
                 &local_name!("display") |
                 &local_name!("visibility") |
-                &local_name!("opacity") |
-                &local_name!("cx") |
-                &local_name!("cy") |
-                &local_name!("r") |
-                &local_name!("rx") |
-                &local_name!("ry") |
-                &local_name!("x") |
-                &local_name!("y") |
-                &local_name!("width") |
-                &local_name!("height") |
-                &local_name!("d")
+                &local_name!("opacity")
         ) || self
             .super_type()
             .unwrap()
@@ -182,8 +165,7 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-dataset>
     fn Dataset(&self, cx: &mut JSContext) -> DomRoot<DOMStringMap> {
-        self.dataset
-            .or_init(|| DOMStringMap::new(cx, self.upcast()))
+        self.element.dataset(cx)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-noncedelement-nonce>
@@ -260,11 +242,6 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
     ) {
         let element = self.upcast::<Element>();
         let is_svg_root = element.is::<SVGSVGElement>();
-        let is_circle = !is_svg_root && element.downcast::<SVGCircleElement>().is_some();
-        let is_ellipse = !is_svg_root && !is_circle && element.downcast::<SVGEllipseElement>().is_some();
-        let is_rect = !is_svg_root && !is_circle && !is_ellipse && element.downcast::<SVGRectElement>().is_some();
-        let is_image = !is_svg_root && !is_circle && !is_ellipse && !is_rect && element.downcast::<SVGImageElement>().is_some();
-        let is_path = !is_svg_root && !is_circle && !is_ellipse && !is_rect && !is_image && element.downcast::<SVGPathElement>().is_some();
 
         let mut url_data_slot: Option<UrlExtraData> = None;
         let quirks_mode = document.quirks_mode();
@@ -292,40 +269,6 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
                     },
                     _ => {},
                 }
-            }
-
-            if is_path && name == "d" {
-                let value: &str = attr_val;
-                let url_data = url_data_slot
-                    .get_or_insert_with(|| UrlExtraData(document.url_for_layout().get_arc()));
-                let parser_context = ParserContext::new(
-                    Origin::Author,
-                    url_data,
-                    Some(CssRuleType::Style),
-                    ParsingMode::ALLOW_UNITLESS_LENGTH | ParsingMode::ALLOW_ALL_NUMERIC_VALUES,
-                    quirks_mode,
-                    Default::default(),
-                    None,
-                    None,
-                    Default::default(),
-                );
-                if value.eq_ignore_ascii_case("none") {
-                    let mut parser = cssparser::Parser::new(value);
-                    if let Ok(property) =
-                        parser.parse_entirely(|i| longhands::d::parse_declared(&parser_context, i))
-                    {
-                        push(property);
-                    }
-                } else {
-                    let wrapped = format!("path(\"{}\")", value);
-                    let mut parser = cssparser::Parser::new(&wrapped);
-                    if let Ok(property) = parser.parse_entirely(|parse_input| {
-                        longhands::d::parse_declared(&parser_context, parse_input)
-                    }) {
-                        push(property);
-                    }
-                }
-                return;
             }
 
             type ParseFn = for<'i> fn(
@@ -362,15 +305,6 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
                 "display" => Some(longhands::display::parse_declared),
                 "visibility" => Some(longhands::visibility::parse_declared),
                 "opacity" => Some(longhands::opacity::parse_declared),
-                "cx" if is_circle || is_ellipse => Some(longhands::cx::parse_declared),
-                "cy" if is_circle || is_ellipse => Some(longhands::cy::parse_declared),
-                "r" if is_circle => Some(longhands::r::parse_declared),
-                "rx" if is_ellipse || is_rect => Some(longhands::rx::parse_declared),
-                "ry" if is_ellipse || is_rect => Some(longhands::ry::parse_declared),
-                "x" if is_rect || is_image => Some(longhands::x::parse_declared),
-                "y" if is_rect || is_image => Some(longhands::y::parse_declared),
-                "width" if is_rect || is_image => Some(longhands::width::parse_declared),
-                "height" if is_rect || is_image => Some(longhands::height::parse_declared),
                 _ => None,
             };
 

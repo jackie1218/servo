@@ -585,6 +585,9 @@ where
             if let Some(ts) = &descriptor.timestampWrites {
                 self.retain_query_set(&ts.querySet);
             }
+            if let Some(qs) = &descriptor.occlusionQuerySet {
+                self.retain_query_set(qs);
+            }
             Some(RenderPassDescriptor {
                 label: (&descriptor.parent).convert(),
                 depth_stencil_attachment,
@@ -593,7 +596,7 @@ where
                     .timestampWrites
                     .as_ref()
                     .map(WebGPUConvert::convert),
-                occlusion_query_set: None,
+                occlusion_query_set: descriptor.occlusionQuerySet.as_ref().map(|qs| qs.id().0),
             })
         } else {
             None

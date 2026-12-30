@@ -32,6 +32,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::indexeddb::idbdatabase::IDBDatabase;
 use crate::dom::indexeddb::idbopendbrequest::IDBOpenDBRequest;
 use crate::dom::indexeddb::key::{convert_value_to_key, map_backend_error_to_dom_error};
 use crate::dom::promise::Promise;
@@ -492,40 +493,81 @@ impl IDBFactory {
         Ok(())
     }
 
+    pub(crate) fn has_open_connections_or_transactions(&self) -> bool {
+        !self.connections.borrow().is_empty() || !self.indexeddb_transactions.borrow().is_empty()
+    }
+
     pub(crate) fn abort_pending_upgrades_and_close_databases(&self) {
         let global = self.global();
-        let connections = self.connections.borrow();
-        let pending_upgrades = connections
-            .iter()
-            .map(|(key, val)| {
-                let ids: HashSet<Uuid> = val.iter().map(|(k, _v)| *k).collect();
-                (key.0.clone(), ids)
-            })
-            .collect();
         let origin = global.origin().immutable().clone();
-        let Ok(proxy_map) = self.obtain_a_local_storage_bottle_map(&global, origin.clone()) else {
-            debug_assert!(false, "Failed to obtain a proxy map.");
-            return;
+
+        // Drain all tracked transactions on this unloading global so they are marked
+        // finished locally and every owning connection is guaranteed to receive a
+        // forced close on the backend (releasing transaction locks even if JS tasks
+        // can no longer execute to send `SyncOperation::TransactionFinished`).
+        let tracked_transactions: Vec<DomRoot<IDBTransaction>> = {
+            let mut map = self.indexeddb_transactions.borrow_mut();
+            let txns = map
+                .iter()
+                .flat_map(|(_db, bucket)| bucket.iter())
+                .map(|txn| DomRoot::from_ref(&**txn))
+                .collect();
+            drop(map.drain());
+            txns
         };
-        if global
-            .storage_threads()
-            .send(IndexedDBThreadMsg::Sync(
-                SyncOperation::AbortPendingUpgrades {
-                    pending_upgrades,
-                    origin,
-                    proxy_map,
-                },
-            ))
-            .is_err()
-        {
-            error!("Failed to send SyncOperation::AbortPendingUpgrade");
+        let mut tracked_databases: Vec<DomRoot<IDBDatabase>> = Vec::new();
+        for txn in tracked_transactions {
+            if !txn.is_finished() {
+                txn.abort_on_unload();
+                tracked_databases.push(DomRoot::from_ref(txn.get_db()));
+            } else {
+                txn.clear_registered_in_global();
+            }
         }
 
-        for requests in connections.values() {
-            for request in requests.values() {
-                if let Some(database) = request.pending_connection() {
-                    database.close_a_database_connection(true /* forced */);
+        let (pending_upgrades, connection_databases): (_, Vec<DomRoot<IDBDatabase>>) = {
+            let mut connections = self.connections.borrow_mut();
+            let pending_upgrades = connections
+                .iter()
+                .map(|(key, val)| {
+                    let ids: HashSet<Uuid> = val.iter().map(|(k, _v)| *k).collect();
+                    (key.0.clone(), ids)
+                })
+                .collect();
+            let databases = connections
+                .values()
+                .flat_map(|requests| requests.values())
+                .filter_map(|request| request.pending_connection())
+                .collect();
+            drop(connections.drain());
+            (pending_upgrades, databases)
+        };
+
+        match self.obtain_a_local_storage_bottle_map(&global, origin.clone()) {
+            Ok(proxy_map) => {
+                if global
+                    .storage_threads()
+                    .send(IndexedDBThreadMsg::Sync(
+                        SyncOperation::AbortPendingUpgrades {
+                            pending_upgrades,
+                            origin,
+                            proxy_map,
+                        },
+                    ))
+                    .is_err()
+                {
+                    error!("Failed to send SyncOperation::AbortPendingUpgrade");
                 }
+            },
+            Err(_) => {
+                debug_assert!(false, "Failed to obtain a proxy map.");
+            },
+        }
+
+        let mut closed_connection_ids = HashSet::new();
+        for database in connection_databases.into_iter().chain(tracked_databases) {
+            if closed_connection_ids.insert(database.id()) {
+                database.close_a_database_connection(true /* forced */);
             }
         }
     }

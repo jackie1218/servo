@@ -2,6 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::LazyLock;
+
+use data_url::mime::Mime;
 use dom_struct::dom_struct;
 use js::rust::HandleObject;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
@@ -22,6 +25,13 @@ use crate::dom::servoparser::ServoParser;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::window::Window;
 use crate::event_loop::document_loader::DocumentLoader;
+
+static TEXT_HTML_MIME: LazyLock<Mime> = LazyLock::new(|| "text/html".parse().unwrap());
+static TEXT_XML_MIME: LazyLock<Mime> = LazyLock::new(|| "text/xml".parse().unwrap());
+static APPLICATION_XML_MIME: LazyLock<Mime> = LazyLock::new(|| "application/xml".parse().unwrap());
+static APPLICATION_XHTML_XML_MIME: LazyLock<Mime> =
+    LazyLock::new(|| "application/xhtml+xml".parse().unwrap());
+static IMAGE_SVG_XML_MIME: LazyLock<Mime> = LazyLock::new(|| "image/svg+xml".parse().unwrap());
 
 #[dom_struct]
 pub(crate) struct DOMParser {
@@ -78,10 +88,13 @@ impl DOMParserMethods<crate::DomTypeHolder> for DOMParser {
             "DOMParser parseFromString",
         )?;
         let url = self.window.get_url();
-        let content_type = ty
-            .as_str()
-            .parse()
-            .expect("Supported type is not a MIME type");
+        let content_type = match ty {
+            Text_html => TEXT_HTML_MIME.clone(),
+            Text_xml => TEXT_XML_MIME.clone(),
+            Application_xml => APPLICATION_XML_MIME.clone(),
+            Application_xhtml_xml => APPLICATION_XHTML_XML_MIME.clone(),
+            Image_svg_xml => IMAGE_SVG_XML_MIME.clone(),
+        };
         let doc = self.window.Document();
         let loader = DocumentLoader::new(&doc.loader());
         // Step 3. Switch on type:

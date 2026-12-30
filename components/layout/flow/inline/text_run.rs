@@ -495,14 +495,18 @@ impl TextRun {
         bidi_levels: &BidiLevels,
         parent_style: &ServoArc<ComputedValues>,
     ) -> Vec<TextRunItem> {
+        let text_run_text =
+            &formatting_context_text[Utf8CodeUnits::to_usize_range(&self.text_range)];
+        if text_run_text.is_empty() {
+            return Vec::new();
+        }
+
         let font_style = parent_style.clone_font();
         let language = font_style._x_lang.0.clone();
         let language_override = Some(font_style.font_language_override)
             .filter(|language_override| *language_override != FontLanguageOverride::normal())
             .map(|language_override| Tag::from_u32(language_override.0));
-        let language_for_fallback = LanguageIdentifier::try_from_locale_bytes(language.as_bytes())
-            .unwrap_or(LanguageIdentifier::UNKNOWN)
-            .language;
+        let mut language_for_fallback = None;
 
         let font_size = font_style.font_size.computed_size().into();
         let kerning = font_style.font_kerning;
@@ -528,18 +532,47 @@ impl TextRun {
         let text_rendering = inherited_text_style.text_rendering;
 
         let mut current: Option<TextRunSegment> = None;
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(1);
         let finish_current_segment =
             |current: &mut Option<TextRunSegment>, results: &mut Vec<TextRunItem>| {
                 if let Some(current) = current.take() {
                     results.push(TextRunItem::TextSegment(Box::new(current)));
                 }
             };
+        let make_font_and_script_info =
+            |font: FontRef, script: Script, orientation: TypesetOrientation, bidi_level: Level| {
+                let alternates = layout_context
+                    .font_context
+                    .resolve_font_variant_alternate_identifiers_for(
+                        &font,
+                        &alternates,
+                        layout_context.style_context.stylist,
+                    );
+                FontAndScriptInfo {
+                    script,
+                    orientation,
+                    font_info: Arc::new(FontInfo {
+                        font,
+                        bidi_level,
+                        language: language.clone(),
+                        language_override,
+                        word_spacing,
+                        letter_spacing,
+                        text_rendering,
+                        kerning,
+                        ligatures,
+                        numeric,
+                        east_asian,
+                        feature_settings: feature_settings.clone(),
+                        alternates,
+                        position,
+                    }),
+                }
+            };
 
-        let text_run_text =
-            &formatting_context_text[Utf8CodeUnits::to_usize_range(&self.text_range)];
-        let char_iterator = TwoCharsAtATimeIterator::new(text_run_text.chars());
+        let bytes = text_run_text.as_bytes();
         let is_horizontal_writing_mode = !parent_style.writing_mode.is_vertical();
+        let is_uniform_ltr = bidi_levels.info.is_none();
         let primary_latin1_font = font_group.primary_latin1_font(&layout_context.font_context);
 
         enum MatchedFont<'a> {
@@ -568,15 +601,114 @@ impl TextRun {
             }
         }
 
-        // The next bytes index of the character within the entire inline formatting context's text.
-        let mut next_byte_index = self.text_range.start;
-        for (relative_character_index, (character, next_character)) in char_iterator.enumerate() {
+        let mut offset = 0usize;
+        let mut relative_character_index = 0usize;
+        while offset < bytes.len() {
+            // Fast path: scan contiguous printable ASCII (`0x20..=0x7E`) runs covered by the
+            // primary Latin-1 font in horizontal uniform-LTR text without per-character UTF-8
+            // decoding, script lookups, or `TextRunSegment::is_compatible` checks.
+            if is_horizontal_writing_mode &&
+                is_uniform_ltr &&
+                let Some(primary_font) = primary_latin1_font &&
+                (0x20..=0x7E).contains(&bytes[offset]) &&
+                primary_font.has_glyph_for(char::from(bytes[offset]))
+            {
+                let common_only = current.as_ref().is_some_and(|segment| {
+                    script_is_specific(segment.info.script) &&
+                        segment.info.script != Script::Latin &&
+                        Arc::ptr_eq(&segment.info.font_info.font, primary_font) &&
+                        segment.info.orientation == TypesetOrientation::Horizontal &&
+                        segment.info.font_info.bidi_level == Level::ltr()
+                });
+
+                let mut end = offset;
+                let mut has_latin = false;
+                while end < bytes.len() {
+                    let byte = bytes[end];
+                    if !(0x20..=0x7E).contains(&byte) ||
+                        !primary_font.has_glyph_for(char::from(byte))
+                    {
+                        break;
+                    }
+                    let is_latin = byte.is_ascii_alphabetic();
+                    if common_only && is_latin {
+                        break;
+                    }
+                    has_latin |= is_latin;
+                    end += 1;
+                }
+
+                // Never absorb a character immediately followed by U+FE0F so emoji variation
+                // selection runs through `find_by_codepoint` with exact lookahead.
+                if end > offset &&
+                    end < bytes.len() &&
+                    bytes[end] == 0xEF &&
+                    text_run_text[end..].starts_with('\u{FE0F}')
+                {
+                    end -= 1;
+                    if end > offset && has_latin {
+                        has_latin = bytes[offset..end].iter().any(u8::is_ascii_alphabetic);
+                    }
+                }
+
+                if end > offset {
+                    let run_len = (end - offset) as u32;
+                    let start_byte = self.text_range.start + Utf8CodeUnits(offset as u32);
+                    let end_byte = start_byte + Utf8CodeUnits(run_len);
+                    let start_char = self.run_data.character_range_in_ifc_text.start +
+                        Utf32CodeUnits(relative_character_index as u32);
+                    let end_char = start_char + Utf32CodeUnits(run_len);
+                    let script = if has_latin {
+                        Script::Latin
+                    } else {
+                        Script::Common
+                    };
+
+                    if let Some(segment) = current.as_mut() &&
+                        segment.is_compatible(
+                            Some(primary_font),
+                            script,
+                            TypesetOrientation::Horizontal,
+                            Level::ltr(),
+                        )
+                    {
+                        segment.update(end_byte, end_char, script);
+                    } else {
+                        let info = make_font_and_script_info(
+                            primary_font.clone(),
+                            script,
+                            TypesetOrientation::Horizontal,
+                            Level::ltr(),
+                        );
+                        finish_current_segment(&mut current, &mut results);
+                        assert!(current.is_none());
+                        current = Some(TextRunSegment::new(
+                            info,
+                            start_byte..end_byte,
+                            start_char..end_char,
+                        ));
+                    }
+
+                    offset = end;
+                    relative_character_index += run_len as usize;
+                    continue;
+                }
+            }
+
+            let mut chars = text_run_text[offset..].chars();
+            let character = chars.next().expect("offset < bytes.len()");
+            let next_character = chars.next();
+            let char_utf8_len = character.len_utf8();
+
             // The current character index within the entire inline formatting context's text.
             let current_character_index = self.run_data.character_range_in_ifc_text.start +
                 Utf32CodeUnits(relative_character_index as u32);
+            let current_byte_index = self.text_range.start + Utf8CodeUnits(offset as u32);
+            let next_byte_index = current_byte_index + Utf8CodeUnits(char_utf8_len as u32);
+            let this_relative_character_index = relative_character_index;
 
-            let current_byte_index = next_byte_index;
-            next_byte_index += Utf8CodeUnits::length_of_char(character);
+            offset += char_utf8_len;
+            relative_character_index += 1;
 
             if character == '\n' {
                 finish_current_segment(&mut current, &mut results);
@@ -587,7 +719,7 @@ impl TextRun {
                         base_fragment_info: self.base_fragment_info,
                         // The placeholder that is placed after a newline is for the index after that newline.
                         // The newline itself is at the end of the previous line.
-                        character_index: Utf32CodeUnits((relative_character_index + 1) as u32),
+                        character_index: Utf32CodeUnits((this_relative_character_index + 1) as u32),
                     }
                 })));
                 continue;
@@ -643,11 +775,16 @@ impl TextRun {
                 {
                     MatchedFont::Borrowed(primary_font)
                 } else {
+                    let fallback_language = *language_for_fallback.get_or_insert_with(|| {
+                        LanguageIdentifier::try_from_locale_bytes(language.as_bytes())
+                            .unwrap_or(LanguageIdentifier::UNKNOWN)
+                            .language
+                    });
                     match font_group.find_by_codepoint(
                         &layout_context.font_context,
                         character,
                         next_character,
-                        language_for_fallback,
+                        fallback_language,
                     ) {
                         Some(font) => MatchedFont::Owned(font),
                         None => MatchedFont::None,
@@ -680,33 +817,7 @@ impl TextRun {
                 continue;
             };
 
-            let alternates = layout_context
-                .font_context
-                .resolve_font_variant_alternate_identifiers_for(
-                    &font,
-                    &alternates,
-                    layout_context.style_context.stylist,
-                );
-            let info = FontAndScriptInfo {
-                script,
-                orientation,
-                font_info: Arc::new(FontInfo {
-                    font,
-                    bidi_level,
-                    language: language.clone(),
-                    language_override,
-                    word_spacing,
-                    letter_spacing,
-                    text_rendering,
-                    kerning,
-                    ligatures,
-                    numeric,
-                    east_asian,
-                    feature_settings: feature_settings.clone(),
-                    alternates,
-                    position,
-                }),
-            };
+            let info = make_font_and_script_info(font, script, orientation, bidi_level);
 
             finish_current_segment(&mut current, &mut results);
             assert!(current.is_none());
@@ -890,38 +1001,6 @@ pub(crate) fn get_font_for_first_font_for_style(
         warn!("Could not find font for style: {:?}", style.clone_font());
     }
     font
-}
-pub(crate) struct TwoCharsAtATimeIterator<InputIterator> {
-    /// The input character iterator.
-    iterator: InputIterator,
-    /// The first character to produce in the next run of the iterator.
-    next_character: Option<char>,
-}
-
-impl<InputIterator> TwoCharsAtATimeIterator<InputIterator> {
-    fn new(iterator: InputIterator) -> Self {
-        Self {
-            iterator,
-            next_character: None,
-        }
-    }
-}
-
-impl<InputIterator> Iterator for TwoCharsAtATimeIterator<InputIterator>
-where
-    InputIterator: Iterator<Item = char>,
-{
-    type Item = (char, Option<char>);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        // If the iterator isn't initialized do that now.
-        if self.next_character.is_none() {
-            self.next_character = self.iterator.next();
-        }
-        let character = self.next_character?;
-        self.next_character = self.iterator.next();
-        Some((character, self.next_character))
-    }
 }
 
 pub(crate) fn script_is_specific(script: Script) -> bool {

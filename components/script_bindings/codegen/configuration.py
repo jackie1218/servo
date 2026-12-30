@@ -372,6 +372,7 @@ class Descriptor(DescriptorProvider):
         self.outerObjectHook = desc.get("outerObjectHook", "None")
         self.proxy = False
         self.weakReferenceable = desc.get("weakReferenceable", False)
+        self.emulatesUndefined = desc.get("emulatesUndefined", False)
         self.useSystemCompartment = desc.get("useSystemCompartment", False)
         self.allowDropImpl = desc.get("allowDropImpl", False)
 
@@ -396,6 +397,7 @@ class Descriptor(DescriptorProvider):
             "NamedSetter": None,
             "NamedDeleter": None,
             "Stringifier": None,
+            "LegacyCall": None,
         }
 
         self.hasDefaultToJSON = False
@@ -435,6 +437,10 @@ class Descriptor(DescriptorProvider):
                         addIndexedOrNamedOperation("Setter", m)
                     if m.isDeleter():
                         addIndexedOrNamedOperation("Deleter", m)
+                    if m.isLegacycaller():
+                        if not self.isGlobal():
+                            self.proxy = True
+                        addOperation("LegacyCall", m)
 
                 iface = iface.parent
                 if iface:

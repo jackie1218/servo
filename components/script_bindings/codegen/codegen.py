@@ -3555,7 +3555,10 @@ class CGWrapMethod(CGAbstractMethod):
             proxy_handler = "None"
         proto_object_fn = "GetProtoObject::<D>"
         if self.descriptor.proxy:
-            c = "None"
+            if self.descriptor.emulatesUndefined:
+                c = "Some(&crate::wrap::EMULATES_UNDEFINED_PROXY_CLASS)"
+            else:
+                c = "None"
         else:
             c = "Some(&Class.get().base)"
 
@@ -4394,6 +4397,12 @@ class CGDefineProxyHandler(CGAbstractMethod):
         ):
             getOwnEnumerablePropertyKeys = "getOwnEnumerablePropertyKeys::<D>"
 
+        customCall = "None"
+        customIsCallable = "None"
+        if self.descriptor.operations["LegacyCall"]:
+            customCall = "Some(call::<D>)"
+            customIsCallable = "Some(isCallable)"
+
         return CGGeneric(f"""
 init_proxy_handler_dom_class::<D>();
 
@@ -4413,7 +4422,7 @@ let traps = ProxyTraps {{
     has: None,
     get: Some(get::<D>),
     set: {customSet},
-    call: None,
+    call: {customCall},
     construct: None,
     hasOwn: Some(hasOwn::<D>),
     getOwnEnumerablePropertyKeys: Some({getOwnEnumerablePropertyKeys}),
@@ -4426,7 +4435,7 @@ let traps = ProxyTraps {{
     trace: Some({TRACE_HOOK_NAME}::<D>),
     finalize: Some({FINALIZE_HOOK_NAME}::<D>),
     objectMoved: None,
-    isCallable: None,
+    isCallable: {customIsCallable},
     isConstructor: None,
 }};
 
@@ -7671,6 +7680,39 @@ class CGDOMJSProxyHandler_className(CGAbstractExternMethod):
         return CGGeneric(self.getBody())
 
 
+class CGDOMJSProxyHandler_call(CGAbstractExternMethod):
+    def __init__(self, descriptor: Descriptor) -> None:
+        args = [
+            Argument("*mut RawJSContext", "cx"),
+            Argument("RawHandleObject", "proxy"),
+            Argument("*const CallArgs", "args"),
+        ]
+        CGAbstractExternMethod.__init__(self, descriptor, "call", "bool", args, templateArgs=["D: DomTypes"])
+        self.method = descriptor.operations["LegacyCall"]
+        assert self.method is not None
+
+    def definition_body(self) -> CGThing:
+        nativeName = CGSpecializedMethod.makeNativeName(self.descriptor, self.method)
+        return CGWrapper(
+            CGMethodCall([], nativeName, False, self.descriptor, self.method),
+            pre="let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());\n"
+            "let cx = &mut cx;\n"
+            "let this = UnwrapProxy::<D>(proxy);\n"
+            "let this = &*this;\n"
+            "let args = &*args;\n"
+            "let argc = args.argc_;\n",
+        )
+
+
+class CGDOMJSProxyHandler_isCallable(CGAbstractExternMethod):
+    def __init__(self, descriptor: Descriptor) -> None:
+        args = [Argument("*mut JSObject", "_obj")]
+        CGAbstractExternMethod.__init__(self, descriptor, "isCallable", "bool", args, doesNotPanic=True)
+
+    def definition_body(self) -> CGThing:
+        return CGGeneric("true")
+
+
 class CGAbstractClassHook(CGAbstractExternMethod):
     """
     Meant for implementing JSClass hooks, like Finalize or Trace. Does very raw
@@ -7970,6 +8012,8 @@ class CGInterfaceTrait(CGThing):
                 for name, operation in descriptor.operations.items():
                     if not operation or operation.isStringifier():
                         continue
+                    if operation.isLegacycaller() and not operation.isIdentifierLess():
+                        continue
 
                     assert len(operation.signatures()) == 1
                     rettype, arguments = operation.signatures()[0]
@@ -8253,6 +8297,10 @@ class CGDescriptor(CGThing):
 
                 if descriptor.isMaybeCrossOriginObject():
                     cgThings.append(CGDOMJSProxyHandler_getPrototype(descriptor))
+
+                if descriptor.operations["LegacyCall"]:
+                    cgThings.append(CGDOMJSProxyHandler_call(descriptor))
+                    cgThings.append(CGDOMJSProxyHandler_isCallable(descriptor))
 
                 # cgThings.append(CGDOMJSProxyHandler(descriptor))
                 # cgThings.append(CGIsMethod(descriptor))

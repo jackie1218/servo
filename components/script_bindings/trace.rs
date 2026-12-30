@@ -44,6 +44,7 @@ use crate::tasks::TaskBox;
 ///
 /// # Safety
 /// tracer must point to a valid, non-null JS tracer.
+#[inline]
 pub unsafe fn trace_reflector<T>(
     tracer: *mut JSTracer,
     description: &str,
@@ -57,12 +58,16 @@ pub unsafe fn trace_reflector<T>(
 ///
 /// # Safety
 /// tracer must point to a valid, non-null JS tracer.
+#[inline]
 pub(crate) unsafe fn trace_object(
     tracer: *mut JSTracer,
     description: &str,
     obj: &Heap<*mut JSObject>,
 ) {
     unsafe {
+        if obj.get().is_null() {
+            return;
+        }
         trace!("tracing {}", description);
         CallObjectTracer(
             tracer,

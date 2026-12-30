@@ -460,7 +460,8 @@ impl<'a> ElementDamageSet<'a> {
         // In other situations, such as when layout will not run at all or when we are
         // guaranteed that children are undamaged, we can skip traversing children entirely.
         if has_dirty_descendants ||
-            damage_for_children.intersects(LayoutDamage::BoxDamage | LayoutDamage::Relayout)
+            damage_for_children.contains(LayoutDamage::BoxDamage) ||
+            damage_for_children.contains(LayoutDamage::Relayout)
         {
             let mut saw_layout_damaged_child = false;
             let mut all_out_of_flow_abspos = true;
@@ -475,11 +476,10 @@ impl<'a> ElementDamageSet<'a> {
                         damage_for_children,
                         layout_roots,
                     );
-                    if child_damage.intersects(
-                        LayoutDamage::Relayout |
-                            LayoutDamage::DescendantHasBoxDamage |
-                            LayoutDamage::RecomputeInlineContentSizes,
-                    ) {
+                    if child_damage.contains(LayoutDamage::Relayout) ||
+                        child_damage.contains(LayoutDamage::DescendantHasBoxDamage) ||
+                        child_damage.contains(LayoutDamage::RecomputeInlineContentSizes)
+                    {
                         saw_layout_damaged_child = true;
                         if !child_is_purely_out_of_flow_abspos {
                             all_out_of_flow_abspos = false;
@@ -519,12 +519,17 @@ impl<'a> ElementDamageSet<'a> {
             BoxDamageAction::TryRebuild => {
                 discard_any_descendant_layout_roots(layout_roots);
 
-                // If this element is already an isolated `LayoutRoot` and only its descendants
-                // have box damage, preserve its `LayoutRoot` wrapper across the in-place box
+                // If this element is already an isolated `LayoutRoot` (or a definite-size /
+                // abspos-only-damaged in-flow independent formatting context) and only its
+                // descendants have box damage, preserve its fragment across the in-place box
                 // rebuild so we can re-lay out just this root instead of forcing a full relayout.
                 let existing_layout_root = if self.on_element.is_empty() &&
                     !self.from_parent.contains(LayoutDamage::Relayout) &&
-                    let Ok(layout_root) = LayoutRoot::try_from(self.node)
+                    let Ok(layout_root) = LayoutRoot::try_from_node(
+                        self.node,
+                        true,
+                        self.all_damaged_children_are_out_of_flow_abspos,
+                    )
                 {
                     self.node
                         .with_layout_box_base(|base| base.fragments().first().cloned())
@@ -711,7 +716,11 @@ impl<'a> ElementDamageSet<'a> {
 
         if element_and_children_damage.contains(LayoutDamage::Relayout) &&
             !self.from_parent.contains(LayoutDamage::Relayout) &&
-            let Ok(layout_root) = LayoutRoot::try_from(self.node)
+            let Ok(layout_root) = LayoutRoot::try_from_node(
+                self.node,
+                self.on_element.is_empty(),
+                self.all_damaged_children_are_out_of_flow_abspos,
+            )
         {
             return BoxDamageAction::CollectLayoutRoot(layout_root);
         }

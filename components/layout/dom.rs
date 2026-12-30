@@ -152,7 +152,7 @@ pub(super) enum LayoutBox {
 }
 
 impl LayoutBox {
-    fn parent(&self) -> Option<LayoutBox> {
+    pub(crate) fn parent(&self) -> Option<LayoutBox> {
         match self {
             LayoutBox::Text(text_run) => text_run
                 .borrow()
@@ -160,6 +160,23 @@ impl LayoutBox {
                 .as_ref()
                 .and_then(WeakLayoutBox::upgrade),
             _ => self.with_base(|base| base.parent_box()).flatten(),
+        }
+    }
+
+    pub(crate) fn is_block_container(&self) -> bool {
+        match self {
+            LayoutBox::BlockLevel(block_level) => match &*block_level.borrow() {
+                BlockLevelBox::Independent(ifc) => ifc.is_block_container(),
+                BlockLevelBox::SameFormattingContextBlock(_) => true,
+                _ => false,
+            },
+            LayoutBox::FlexLevel(flex_level) => match &*flex_level.borrow() {
+                FlexLevelBox::FlexItem(flex_item) => {
+                    flex_item.independent_formatting_context.is_block_container()
+                },
+                _ => false,
+            },
+            _ => false,
         }
     }
 

@@ -1178,14 +1178,44 @@ fn do_initial_flex_line_layout<'items>(
     let job_sizes = lines
         .iter()
         .map(|line| line.iter().map(FlexItem::subtree_size).sum());
-    if flex_context
-        .layout_context
-        .should_parallelize_layout(job_sizes)
-    {
+    if should_parallelize_flex_jobs(flex_context.layout_context, job_sizes) {
         lines.par_drain(..).map(construct_line).collect()
     } else {
         lines.into_iter().map(construct_line).collect()
     }
+}
+
+/// Minimum subtree size per flex line/item to parallelize 2–3-column flex layouts
+/// that do not reach the default 4-job count threshold.
+const FLEX_SMALL_FANOUT_SUBTREE_SIZE_MINIMUM: usize = 32;
+
+fn should_parallelize_flex_jobs(
+    layout_context: &LayoutContext,
+    jobs: impl Iterator<Item = usize>,
+) -> bool {
+    if !layout_context.allow_parallel_layout {
+        return false;
+    }
+    let default_min_count = layout_context.parallelism_job_count_minimum;
+    let default_min_size = layout_context.parallelism_job_size_minimum;
+    let small_fanout_min_size = default_min_size.max(FLEX_SMALL_FANOUT_SUBTREE_SIZE_MINIMUM);
+    let mut default_qualifying = 0usize;
+    let mut large_qualifying = 0usize;
+    for size in jobs {
+        if size >= default_min_size {
+            default_qualifying += 1;
+            if default_qualifying >= default_min_count {
+                return true;
+            }
+        }
+        if size >= small_fanout_min_size {
+            large_qualifying += 1;
+            if large_qualifying >= 2 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The result of splitting the flex items into lines using their intrinsic sizes and doing an
@@ -1232,10 +1262,10 @@ impl InitialFlexLineLayout<'_> {
                 used_main_size,
             }
         };
-        let items: Vec<_> = if flex_context
-            .layout_context
-            .should_parallelize_layout(items.iter().map(FlexItem::subtree_size))
-        {
+        let items: Vec<_> = if should_parallelize_flex_jobs(
+            flex_context.layout_context,
+            items.iter().map(FlexItem::subtree_size),
+        ) {
             items
                 .into_par_iter()
                 .zip(item_used_main_sizes.into_par_iter())

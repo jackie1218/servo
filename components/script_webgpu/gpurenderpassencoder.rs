@@ -234,6 +234,16 @@ where
         self.send_render_command(RenderPassEncoderCommand::SetStencilReference(reference));
     }
 
+    /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderpassencoder-beginocclusionquery>
+    fn BeginOcclusionQuery(&self, query_index: u32) {
+        self.send_render_command(RenderPassEncoderCommand::BeginOcclusionQuery(query_index));
+    }
+
+    /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderpassencoder-endocclusionquery>
+    fn EndOcclusionQuery(&self) {
+        self.send_render_command(RenderPassEncoderCommand::EndOcclusionQuery);
+    }
+
     /// <https://gpuweb.github.io/gpuweb/#dom-gpurenderpassencoder-end>
     fn End(&self) {
         let prev_state = self.state.replace(PassState::Ended);

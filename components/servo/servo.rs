@@ -1267,6 +1267,109 @@ impl Servo {
         WindowGLContext::initialize(display, api, context)
     }
 
+    /// Initialize GL accelerated media playback from a [`crate::WindowRenderingContext`].
+    ///
+    /// Returns `true` if a supported native GL display and context were registered for
+    /// zero-copy GL video playback, or `false` if this platform or backend configuration
+    /// does not support zero-copy GL video (in which case playback falls back cleanly to
+    /// the standard video frame path, including platform hardware decoders).
+    ///
+    /// This should be run *before* creating [`Servo`] and its first [`WebView`].
+    pub fn initialize_gl_accelerated_media_for_window(
+        rendering_context: &crate::WindowRenderingContext,
+    ) -> bool {
+        #[cfg(all(
+            feature = "media-gstreamer",
+            target_os = "linux",
+            not(target_env = "ohos")
+        ))]
+        {
+            use surfman::multi::connection::Connection;
+            use surfman::multi::context::Context;
+            use surfman::multi::device::Device;
+
+            let (device, context) = rendering_context.surfman_details();
+            let descriptor = device.context_descriptor(&context);
+            let attributes = device.context_descriptor_attributes(&descriptor);
+            let major = attributes.version.major;
+            let minor = attributes.version.minor;
+            let api = match device.connection().gl_api() {
+                surfman::GLApi::GL if (major, minor) >= (3, 2) => GlApi::OpenGL3,
+                surfman::GLApi::GL => GlApi::OpenGL,
+                surfman::GLApi::GLES if major > 1 => GlApi::Gles2,
+                surfman::GLApi::GLES => GlApi::Gles1,
+            };
+
+            let media_context = match (&*device, &*context) {
+                (
+                    Device::Default(Device::Default(wayland_device)),
+                    Context::Default(Context::Default(wayland_context)),
+                ) => {
+                    let egl_context =
+                        wayland_device.native_context(wayland_context).egl_context as usize;
+                    if egl_context != 0 {
+                        GlContext::Egl(egl_context)
+                    } else {
+                        GlContext::Unknown
+                    }
+                },
+                (
+                    Device::Default(Device::Alternate(x11_device)),
+                    Context::Default(Context::Alternate(x11_context)),
+                ) => {
+                    let egl_context = x11_device.native_context(x11_context).egl_context as usize;
+                    if egl_context != 0 {
+                        GlContext::Egl(egl_context)
+                    } else {
+                        GlContext::Unknown
+                    }
+                },
+                _ => GlContext::Unknown,
+            };
+
+            // On Linux, surfman uses EGL on both Wayland (`EGL_PLATFORM_WAYLAND_KHR`)
+            // and X11 (`EGL_PLATFORM_X11_KHR`), so pass `NativeDisplay::Egl` for both.
+            let media_display = match device.connection() {
+                Connection::Default(Connection::Default(wayland_connection)) => {
+                    let egl_display = wayland_connection.native_connection().0 as usize;
+                    if egl_display != 0 {
+                        NativeDisplay::Egl(egl_display)
+                    } else {
+                        NativeDisplay::Unknown
+                    }
+                },
+                Connection::Default(Connection::Alternate(x11_connection)) => {
+                    let egl_display = x11_connection.native_connection().egl_display as usize;
+                    if egl_display != 0 {
+                        NativeDisplay::Egl(egl_display)
+                    } else {
+                        NativeDisplay::Unknown
+                    }
+                },
+                _ => NativeDisplay::Unknown,
+            };
+
+            if matches!(media_display, NativeDisplay::Unknown) ||
+                matches!(media_context, GlContext::Unknown)
+            {
+                return false;
+            }
+
+            Self::initialize_gl_accelerated_media(media_display, api, media_context);
+            true
+        }
+
+        #[cfg(not(all(
+            feature = "media-gstreamer",
+            target_os = "linux",
+            not(target_env = "ohos")
+        )))]
+        {
+            let _ = rendering_context;
+            false
+        }
+    }
+
     /// Spin the Servo event loop, which:
     ///
     ///   - Performs updates in `Paint`, such as queued pinch zoom events

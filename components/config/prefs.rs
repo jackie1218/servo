@@ -719,6 +719,9 @@ impl Default for Preferences {
         }
 
         preferences.embedder_name = "unknown-servo-embedder".into();
+        if let Ok(parallelism) = std::thread::available_parallelism() {
+            preferences.layout_threads = parallelism.get().saturating_sub(1).clamp(2, 6) as u64;
+        }
 
         preferences
     }

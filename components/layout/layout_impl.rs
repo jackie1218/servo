@@ -94,6 +94,7 @@ use crate::display_list::{
     DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
 };
 use crate::dom::NodeExt;
+use crate::layout_root::LayoutRoot;
 use crate::query::{
     BoxAreaInclusion, can_compute_box_area_without_stacking_context_tree,
     find_character_offset_in_fragment_descendants, get_the_text_steps, process_box_area_request,
@@ -1619,9 +1620,21 @@ impl LayoutThread {
             },
         }
 
+        enum PoolOutcome<'dom> {
+            NoLayoutNeeded,
+            SpliceRoots {
+                layout_roots: Vec<LayoutRoot<'dom>>,
+                replacements: Vec<Option<crate::layout_root::InFlowFragmentReplacement<'dom>>>,
+            },
+            LaidOutFullTree {
+                failed_layout_root_nodes: Vec<ServoLayoutNode<'dom>>,
+                fragment_tree: FragmentTree,
+            },
+        }
+
         let viewport_size = self.stylist.device().au_viewport_size();
         let mut box_tree = self.box_tree.borrow_mut();
-        let (damage, outcome) = {
+        let (damage, pool_outcome) = {
             let box_tree = &mut *box_tree;
             let layout_context = &layout_context;
             let mut run_damage_and_layout = || {
@@ -1638,26 +1651,31 @@ impl LayoutThread {
                 let mut failed_layout_root_nodes = Vec::new();
                 if !damage.contains(LayoutDamage::Relayout) {
                     if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
-                        return (damage, DamageAndLayoutOutcome::NoLayoutNeeded);
+                        return (damage, PoolOutcome::NoLayoutNeeded);
                     }
 
                     debug_assert!(!layout_roots.is_empty());
 
-                    if layout_roots
+                    let root_results: Result<Vec<_>, ()> = layout_roots
                         .iter()
-                        .all(|layout_root| layout_root.try_layout(layout_context))
-                    {
-                        let laid_out_nodes =
-                            layout_roots.iter().map(|root| root.node()).collect();
-                        return (damage, DamageAndLayoutOutcome::LaidOutRoots(laid_out_nodes));
+                        .map(|layout_root| layout_root.try_layout(layout_context))
+                        .collect();
+
+                    if let Ok(replacements) = root_results {
+                        return (
+                            damage,
+                            PoolOutcome::SpliceRoots {
+                                layout_roots,
+                                replacements,
+                            },
+                        );
                     }
 
                     // LayoutRoot layout has failed and now the layout root and descendants may
                     // have been only partially laid out. As the next step is to do a full
                     // `FragmentTree` layout, we need to ensure that none of the partial layout
                     // results corrupt the upcoming full layout.
-                    failed_layout_root_nodes =
-                        layout_roots.iter().map(|root| root.node()).collect();
+                    failed_layout_root_nodes = layout_roots.iter().map(|root| root.node()).collect();
                     for layout_root in layout_roots {
                         layout_root.handle_failed_layout_root_layout();
                     }
@@ -1669,7 +1687,7 @@ impl LayoutThread {
                     .layout(layout_context, viewport_size);
                 (
                     damage,
-                    DamageAndLayoutOutcome::LaidOutFullTree {
+                    PoolOutcome::LaidOutFullTree {
                         failed_layout_root_nodes,
                         fragment_tree,
                     },
@@ -1683,6 +1701,52 @@ impl LayoutThread {
             } else {
                 run_damage_and_layout()
             }
+        };
+
+        let outcome = match pool_outcome {
+            PoolOutcome::NoLayoutNeeded => DamageAndLayoutOutcome::NoLayoutNeeded,
+            PoolOutcome::LaidOutFullTree {
+                failed_layout_root_nodes,
+                fragment_tree,
+            } => DamageAndLayoutOutcome::LaidOutFullTree {
+                failed_layout_root_nodes,
+                fragment_tree,
+            },
+            PoolOutcome::SpliceRoots {
+                layout_roots,
+                replacements,
+            } => {
+                let splice_succeeded = {
+                    let mut fragment_tree = self.fragment_tree.borrow_mut();
+                    replacements.into_iter().flatten().all(|replacement| {
+                        LayoutRoot::splice_in_flow_fragment(replacement, &mut fragment_tree)
+                    })
+                };
+                if splice_succeeded {
+                    let laid_out_nodes = layout_roots.iter().map(|root| root.node()).collect();
+                    DamageAndLayoutOutcome::LaidOutRoots(laid_out_nodes)
+                } else {
+                    let failed_layout_root_nodes =
+                        layout_roots.iter().map(|root| root.node()).collect();
+                    for layout_root in layout_roots {
+                        layout_root.handle_failed_layout_root_layout();
+                    }
+                    let box_tree_ref = box_tree.as_ref().unwrap();
+                    let layout_context = &layout_context;
+                    let run_full = || box_tree_ref.layout(layout_context, viewport_size);
+                    let fragment_tree = if use_parallel_damage_and_layout {
+                        rayon_pool
+                            .expect("Checked rayon_pool.is_some()")
+                            .install(run_full)
+                    } else {
+                        run_full()
+                    };
+                    DamageAndLayoutOutcome::LaidOutFullTree {
+                        failed_layout_root_nodes,
+                        fragment_tree,
+                    }
+                }
+            },
         };
 
         if damage.contains(LayoutDamage::RebuildStackingContextTree) {

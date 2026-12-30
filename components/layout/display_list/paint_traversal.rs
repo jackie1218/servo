@@ -37,6 +37,45 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         .traverse_stacking_context(&TraversalState::default(), root_stacking_context);
     }
 
+    #[inline]
+    fn push_box_fragment(
+        &self,
+        state: &TraversalState,
+        box_fragment: &BoxFragmentWithStyle<'_>,
+    ) -> TraversalState {
+        if Handler::COLLECTS_PAINT_STATE {
+            state.push_box_fragment(box_fragment)
+        } else {
+            state.push_box_fragment_minimal(box_fragment)
+        }
+    }
+
+    #[inline]
+    fn push_positioning_fragment(
+        &self,
+        state: &TraversalState,
+        positioning_fragment: &PositioningFragment,
+    ) -> TraversalState {
+        if Handler::COLLECTS_PAINT_STATE {
+            state.push_positioning_fragment(positioning_fragment)
+        } else {
+            state.push_positioning_fragment_minimal(positioning_fragment)
+        }
+    }
+
+    #[inline]
+    fn push_stacking_context(
+        &self,
+        state: &TraversalState,
+        stacking_context: &StackingContext,
+    ) -> TraversalState {
+        if Handler::COLLECTS_PAINT_STATE {
+            state.push_stacking_context(stacking_context)
+        } else {
+            state.push_stacking_context_minimal(stacking_context)
+        }
+    }
+
     /// <https://drafts.csswg.org/css-position-4/#paint-a-stacking-context>
     fn traverse_stacking_context(
         &mut self,
@@ -45,7 +84,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
     ) {
         let old_outlines_length = self.outlines.len();
         let old_scrollbars_length = self.scrollbars.len();
-        let state = state.push_stacking_context(stacking_context);
+        let state = self.push_stacking_context(state, stacking_context);
         let stacking_context_state = self.handler.visit_stacking_context(stacking_context);
 
         // > Step 1: If root is an element, paint a stacking context given root’s principal
@@ -148,12 +187,24 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         state: &TraversalState,
         root: &BoxFragmentWithStyle<'_>,
     ) {
+        let root_is_inline_box = root.is_inline_box();
+        let inner_state = self.push_box_fragment(state, root);
+        if root_is_inline_box {
+            if !self.handler.should_enter_box(state, root) {
+                return;
+            }
+        } else if !self
+            .handler
+            .should_enter_box_children(state, &inner_state, root)
+        {
+            return;
+        }
+
         let old_float_length = self.floats.len();
         let mut saw_inline_level_or_replaced = root.is_replaced();
 
         // > Step 6: For each of root’s in-flow, non-positioned, block-level descendants, in
         // > tree order, paint a block’s decorations given the descendant and canvas.
-        let inner_state = state.push_box_fragment(root);
         for child in root.children.iter() {
             saw_inline_level_or_replaced |=
                 self.traverse_block_level_descendants_decorations(&inner_state, child);
@@ -171,13 +222,16 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         if old_float_length < self.floats.len() {
             for (state, float_fragment) in &self.floats.split_off(old_float_length) {
                 let float_fragment = &float_fragment.with_style();
+                if !self.handler.should_enter_box(state, float_fragment) {
+                    continue;
+                }
                 self.handle_box(state, float_fragment);
                 self.traverse_stacking_context_inner(state, float_fragment);
             }
         }
 
         // Step 8:
-        if root.is_inline_box() {
+        if root_is_inline_box {
             // >  ↪ If root is an inline-level box
             // >     For each line box root is in, paint a box in a line box given root, the
             // >     line box, and canvas.
@@ -283,6 +337,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                     return false;
                 }
 
+                if !self.handler.should_enter_box(state, box_fragment) {
+                    return false;
+                }
+
                 // We will process inline atomics during the inline level and replaced traversal.
                 if box_fragment.is_atomic_inline_level() || box_fragment.is_flex_or_grid_item() {
                     return true;
@@ -299,10 +357,19 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                     return true;
                 }
 
-                let state_for_children = state.push_box_fragment(box_fragment);
-                for child in box_fragment.children.iter() {
-                    saw_inline_level_or_replaced |= self
-                        .traverse_block_level_descendants_decorations(&state_for_children, child);
+                let state_for_children = self.push_box_fragment(state, box_fragment);
+                if self.handler.should_enter_box_children(
+                    state,
+                    &state_for_children,
+                    box_fragment,
+                ) {
+                    for child in box_fragment.children.iter() {
+                        saw_inline_level_or_replaced |= self
+                            .traverse_block_level_descendants_decorations(
+                                &state_for_children,
+                                child,
+                            );
+                    }
                 }
 
                 // Collapsed table borders are painted after block-level descendants. This isn't
@@ -314,19 +381,36 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
             },
             Fragment::Float(float_box_fragment) => {
                 if float_box_fragment.stacking_context_type().is_none() {
-                    self.floats
-                        .push((state.without_text_decorations(), float_box_fragment.clone()));
+                    let float_with_style = float_box_fragment.with_style();
+                    if self.handler.should_enter_box(state, &float_with_style) {
+                        let float_state = if Handler::COLLECTS_PAINT_STATE {
+                            state.without_text_decorations()
+                        } else {
+                            state.clone()
+                        };
+                        self.floats.push((float_state, float_box_fragment.clone()));
+                    }
                 }
             },
             Fragment::Positioning(positioning_fragment) => {
                 self.handler.visit_positioning(state, positioning_fragment);
 
                 if positioning_fragment.is_line_box() {
+                    let line_box_rect = PhysicalRect::new(
+                        state.origin + positioning_fragment.base.rect().origin.to_vector(),
+                        positioning_fragment.base.rect().size,
+                    );
+                    if !self
+                        .handler
+                        .should_enter_line_box(state, line_box_rect, positioning_fragment)
+                    {
+                        return false;
+                    }
                     saw_inline_level_or_replaced = true;
                 }
 
                 if !positioning_fragment.children.is_empty() {
-                    let state = state.push_positioning_fragment(positioning_fragment);
+                    let state = self.push_positioning_fragment(state, positioning_fragment);
                     for child in positioning_fragment.children.iter() {
                         saw_inline_level_or_replaced |=
                             self.traverse_block_level_descendants_decorations(&state, child);
@@ -348,14 +432,22 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         fragment: &BoxFragmentWithStyle<'_>,
         at_root_of_stacking_context: bool,
     ) {
+        if !at_root_of_stacking_context && !self.handler.should_enter_box(state, fragment) {
+            return;
+        }
         let is_flex_or_grid = fragment.is_flex_or_grid_item();
         if fragment.is_replaced() {
             if is_flex_or_grid {
                 self.handle_box(state, fragment);
             }
 
-            let inner_state = state.push_box_fragment(fragment);
-            self.traverse_replaced_content(&inner_state, fragment);
+            let inner_state = self.push_box_fragment(state, fragment);
+            if self
+                .handler
+                .should_enter_box_children(state, &inner_state, fragment)
+            {
+                self.traverse_replaced_content(&inner_state, fragment);
+            }
             return;
         }
 
@@ -364,7 +456,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
             return;
         }
 
-        let inner_state = state.push_box_fragment(fragment);
+        let inner_state = self.push_box_fragment(state, fragment);
+        if !self
+            .handler
+            .should_enter_box_children(state, &inner_state, fragment)
+        {
+            return;
+        }
         for child in fragment.children.iter() {
             self.traverse_line_boxes_and_replaced(
                 &inner_state,
@@ -410,16 +508,21 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 );
             },
             Fragment::Positioning(positioning_fragment) if positioning_fragment.is_line_box() => {
-                let state = state.push_positioning_fragment(positioning_fragment);
+                let child_state = self.push_positioning_fragment(state, positioning_fragment);
                 let line_box_rect =
-                    PhysicalRect::new(state.origin, positioning_fragment.base.rect().size);
-                for child in &positioning_fragment.children {
-                    self.traverse_fragment_in_a_line_box(&state, child, line_box_rect);
+                    PhysicalRect::new(child_state.origin, positioning_fragment.base.rect().size);
+                if self
+                    .handler
+                    .should_enter_line_box(state, line_box_rect, positioning_fragment)
+                {
+                    for child in &positioning_fragment.children {
+                        self.traverse_fragment_in_a_line_box(&child_state, child, line_box_rect);
+                    }
                 }
             },
             Fragment::Positioning(positioning_fragment) => {
                 if !positioning_fragment.children.is_empty() {
-                    let state = state.push_positioning_fragment(positioning_fragment);
+                    let state = self.push_positioning_fragment(state, positioning_fragment);
                     for child in &positioning_fragment.children {
                         self.traverse_line_boxes_and_replaced(
                             &state, child, false, /* at at_root_of_stacking_context */
@@ -481,6 +584,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
             return;
         }
 
+        if !at_stacking_context_root && !self.handler.should_enter_box(state, box_fragment) {
+            return;
+        }
+
         // Block-in-inline split, return to block mode.
         let is_atomic_inline_level = box_fragment.is_atomic_inline_level();
         if !is_atomic_inline_level && !box_fragment.is_inline_box() {
@@ -504,8 +611,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         // > ↪ If root is an inline-level replaced element
         // >   Paint the replaced content into canvas, atomically.
         if box_fragment.is_replaced() {
-            let state = state.push_box_fragment(box_fragment);
-            self.traverse_replaced_content(&state, box_fragment);
+            let child_state = self.push_box_fragment(state, box_fragment);
+            if self
+                .handler
+                .should_enter_box_children(state, &child_state, box_fragment)
+            {
+                self.traverse_replaced_content(&child_state, box_fragment);
+            }
 
         // > ↪ If root is an inline-level block or table wrapper box
         // >   Paint a stacking container given root and canvas.
@@ -515,9 +627,14 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         // > ↪ If root is an inline box
         // Note: This is handled via recursion into `paint_a_fragment_in_a_line_box`.
         } else {
-            let state = state.push_box_fragment(box_fragment);
-            for child in &box_fragment.children {
-                self.traverse_fragment_in_a_line_box(&state, child, line_box_rect);
+            let child_state = self.push_box_fragment(state, box_fragment);
+            if self
+                .handler
+                .should_enter_box_children(state, &child_state, box_fragment)
+            {
+                for child in &box_fragment.children {
+                    self.traverse_fragment_in_a_line_box(&child_state, child, line_box_rect);
+                }
             }
         }
     }
@@ -530,8 +647,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         for child in &box_fragment.children {
             match child {
                 Fragment::LayoutRoot(layout_root_fragment) => {
+                    let child_state = if Handler::COLLECTS_PAINT_STATE {
+                        state.without_text_decorations()
+                    } else {
+                        state.clone()
+                    };
                     self.traverse_stacking_container(
-                        &state.without_text_decorations(),
+                        &child_state,
                         &layout_root_fragment.inner_box_fragment().with_style(),
                         true, /* is_block_level */
                     );
@@ -546,8 +668,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                     self.handler.visit_iframe(state, iframe_fragment);
                 },
                 Fragment::Box(box_fragment) => {
+                    let child_state = if Handler::COLLECTS_PAINT_STATE {
+                        state.without_text_decorations()
+                    } else {
+                        state.clone()
+                    };
                     self.traverse_stacking_container(
-                        &state.without_text_decorations(),
+                        &child_state,
                         &box_fragment.with_style(),
                         true, /* is_block_level */
                     );
@@ -558,13 +685,15 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
     }
 
     fn handle_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
-        if fragment.has_outline() {
-            self.outlines
-                .push((state.clone(), fragment.box_fragment.clone()));
-        }
-        if fragment.generated_scroll_tree_node_id().is_some() {
-            self.scrollbars
-                .push((state.clone(), fragment.box_fragment.clone()));
+        if Handler::COLLECTS_PAINT_STATE {
+            if fragment.has_outline() {
+                self.outlines
+                    .push((state.clone(), fragment.box_fragment.clone()));
+            }
+            if fragment.generated_scroll_tree_node_id().is_some() {
+                self.scrollbars
+                    .push((state.clone(), fragment.box_fragment.clone()));
+            }
         }
         self.handler.visit_box(state, fragment);
     }
@@ -572,6 +701,11 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
 
 pub(crate) trait PaintTraversalHandler {
     type StackingContextState;
+
+    /// Whether this handler requires paint metadata (`text_decorations`, `accumulated_opacity`,
+    /// `container_timing_roots`, `touch_action`, `outlines`, `scrollbars`). Handlers such as
+    /// `HitTest` can set this to `false` to skip cloning paint metadata during traversal.
+    const COLLECTS_PAINT_STATE: bool = true;
 
     fn visit_stacking_context(
         &mut self,
@@ -582,6 +716,39 @@ pub(crate) trait PaintTraversalHandler {
         state: &TraversalState,
         stacking_context_state: Self::StackingContextState,
     );
+
+    /// Return `false` to prune visiting `fragment` and all of its non-stacking-context
+    /// descendants when neither `fragment` nor its descendants can match.
+    fn should_enter_box(
+        &mut self,
+        _state: &TraversalState,
+        _fragment: &BoxFragmentWithStyle<'_>,
+    ) -> bool {
+        true
+    }
+
+    /// Return `false` to prune descending into `fragment`'s children after `fragment` itself
+    /// has been handled (for example, when `child_state.clip_id` or spatial bounds exclude
+    /// the query point).
+    fn should_enter_box_children(
+        &mut self,
+        _state: &TraversalState,
+        _child_state: &TraversalState,
+        _fragment: &BoxFragmentWithStyle<'_>,
+    ) -> bool {
+        true
+    }
+
+    /// Return `false` to prune descending into a line box whose bounds and overflow cannot
+    /// intersect the query point.
+    fn should_enter_line_box(
+        &mut self,
+        _parent_state: &TraversalState,
+        _line_box_rect: PhysicalRect<Au>,
+        _fragment: &Arc<PositioningFragment>,
+    ) -> bool {
+        true
+    }
 
     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>);
     fn visit_iframe(&mut self, _state: &TraversalState, _fragment: &Arc<IFrameFragment>) {}
@@ -682,6 +849,20 @@ impl TraversalState {
         }
     }
 
+    pub(crate) fn push_box_fragment_minimal(
+        &self,
+        box_fragment: &BoxFragmentWithStyle<'_>,
+    ) -> Self {
+        Self {
+            origin: self.origin + box_fragment.content_rect().origin.to_vector(),
+            spatial_id: box_fragment
+                .generated_scroll_tree_node_id()
+                .unwrap_or(self.spatial_id),
+            clip_id: box_fragment.generated_clip_id().unwrap_or(self.clip_id),
+            ..Self::default()
+        }
+    }
+
     /// The Container Timing roots that apply to the given box fragment, which is visited
     /// with this state, including the fragment itself if it is a root.
     pub(crate) fn container_timing_roots_including(
@@ -716,6 +897,18 @@ impl TraversalState {
         }
     }
 
+    pub(crate) fn push_positioning_fragment_minimal(
+        &self,
+        positioning_fragment: &PositioningFragment,
+    ) -> Self {
+        Self {
+            origin: self.origin + positioning_fragment.base.rect().origin.to_vector(),
+            spatial_id: self.spatial_id,
+            clip_id: self.clip_id,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn push_stacking_context(&self, stacking_context: &StackingContext) -> Self {
         Self {
             origin: stacking_context.containing_block_origin,
@@ -731,6 +924,18 @@ impl TraversalState {
             // Paint order differs from tree order, so this value was captured while
             // building the stacking context tree, which walks the box tree.
             touch_action: stacking_context.touch_action,
+        }
+    }
+
+    pub(crate) fn push_stacking_context_minimal(
+        &self,
+        stacking_context: &StackingContext,
+    ) -> Self {
+        Self {
+            origin: stacking_context.containing_block_origin,
+            spatial_id: stacking_context.scroll_tree_node_id,
+            clip_id: stacking_context.clip_id,
+            ..Self::default()
         }
     }
 }

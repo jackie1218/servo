@@ -4,11 +4,15 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use js::JSCLASS_IS_GLOBAL;
+use js::{JSCLASS_IS_GLOBAL, JSCLASS_RESERVED_SLOTS_MASK};
 use js::context::JSContext;
 use js::gc::{HandleObject, MutableHandleObject};
 use js::glue::SetProxyReservedSlot;
-use js::jsapi::{JS_SetReservedSlot, JSAutoRealm, JSClass, JSObject};
+use js::jsapi::{
+    JS_SetReservedSlot, JSAutoRealm, JSCLASS_DELAY_METADATA_BUILDER, JSCLASS_EMULATES_UNDEFINED,
+    JSCLASS_IS_PROXY, JSCLASS_RESERVED_SLOTS_SHIFT, JSClass, JSClass_NON_NATIVE, JSObject,
+    ProxyClassExtension, ProxyClassOps, ProxyObjectOps,
+};
 use js::jsval::{PrivateValue, UndefinedValue};
 use js::rust::wrappers2::{
     JS_InitializePropertiesFromCompatibleNativeObject, JS_WrapObject, NewProxyObject,
@@ -22,6 +26,22 @@ use crate::proxyhandler::ensure_expando_object;
 use crate::root::{DomRoot, MaybeUnreflectedDom, Root};
 use crate::utils::DOM_PROTO_UNFORGEABLE_HOLDER_SLOT;
 use crate::{DomObject, DomTypes, MutDomObject};
+
+/// Custom proxy `JSClass` with `JSCLASS_EMULATES_UNDEFINED` (`[[IsHTMLDDA]]` semantics) for
+/// `HTMLAllCollection` (`document.all`). Mirrors SpiderMonkey's `PROXY_CLASS_DEF` macro
+/// with `SwappableProxyReservedSlots` (2) reserved slots.
+pub(crate) static EMULATES_UNDEFINED_PROXY_CLASS: JSClass = JSClass {
+    name: c"HTMLAllCollection".as_ptr(),
+    flags: JSClass_NON_NATIVE |
+        JSCLASS_IS_PROXY |
+        JSCLASS_DELAY_METADATA_BUILDER |
+        JSCLASS_EMULATES_UNDEFINED |
+        ((2 & JSCLASS_RESERVED_SLOTS_MASK) << JSCLASS_RESERVED_SLOTS_SHIFT),
+    cOps: &raw const ProxyClassOps,
+    spec: ptr::null(),
+    ext: &raw const ProxyClassExtension,
+    oOps: &raw const ProxyObjectOps,
+};
 
 type ProtoObjectFn = fn(&mut js::context::JSContext, HandleObject, MutableHandleObject);
 
@@ -82,6 +102,7 @@ unsafe fn wrap_object(
 
         if config.is_proxy {
             let handler: *const libc::c_void = config.proxy_handler.unwrap();
+            let class = config.class.map_or(ptr::null(), |c| c as *const JSClass);
 
             if config.is_maybe_cross_origin_object {
                 rval.set(NewProxyObject(
@@ -89,7 +110,7 @@ unsafe fn wrap_object(
                     handler,
                     Handle::undefined(),
                     ptr::null_mut(),
-                    ptr::null(),
+                    class,
                     true,
                 ));
             } else {
@@ -98,7 +119,7 @@ unsafe fn wrap_object(
                     handler,
                     Handle::undefined(),
                     canonical_proto.get(),
-                    ptr::null(),
+                    class,
                     false,
                 ));
             };

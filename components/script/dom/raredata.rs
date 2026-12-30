@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use euclid::Rect;
-use html5ever::LocalName;
+use html5ever::{LocalName, Prefix};
 use rustc_hash::FxBuildHasher;
 use script_bindings::cell::DomRefCell;
 use style::selector_parser::PseudoElement;
@@ -20,12 +20,15 @@ use crate::dom::closewatcher::internalclosewatcher::InternalCloseWatcher;
 use crate::dom::customelementregistry::{
     CustomElementDefinition, CustomElementReaction, CustomElementRegistry, CustomElementState,
 };
+use crate::dom::domstringmap::DOMStringMap;
 use crate::dom::domtokenlist::DOMTokenList;
+use crate::dom::html::htmlcollection::HTMLCollection;
 use crate::dom::html::htmlelement::{HTMLElement, PopoverState};
 use crate::dom::html::htmlslotelement::SlottableData;
 use crate::dom::html::internals::elementinternals::ElementInternals;
 use crate::dom::intersectionobserver::IntersectionObserverRegistration;
 use crate::dom::mutationobserver::RegisteredObserver;
+use crate::dom::namednodemap::NamedNodeMap;
 use crate::dom::nodelist::NodeList;
 use crate::dom::range::Range;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
@@ -142,4 +145,17 @@ pub(crate) struct ElementRareData {
     /// > element or null. It is initially null.
     pub(crate) explicitly_set_attr_elements:
         HashMapTracedValues<LocalName, WeakRef<Element>, FxBuildHasher>,
+
+    /// Namespace prefix of this element, if any (almost always `None` for HTML/SVG).
+    #[no_trace]
+    pub(crate) prefix: Option<Prefix>,
+
+    /// Live `NamedNodeMap` returned by `Element.attributes`.
+    pub(crate) attr_list: MutNullableDom<NamedNodeMap>,
+
+    /// Live `HTMLCollection` returned by `Element.children`.
+    pub(crate) children: MutNullableDom<HTMLCollection>,
+
+    /// Live `DOMStringMap` returned by `HTMLElement.dataset` / `SVGElement.dataset`.
+    pub(crate) dataset: MutNullableDom<DOMStringMap>,
 }

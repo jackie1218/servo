@@ -100,6 +100,10 @@ impl IDBDatabase {
         self.name.clone().root()
     }
 
+    pub(crate) fn id(&self) -> Uuid {
+        self.id
+    }
+
     pub fn object_stores(&self, cx: &mut JSContext) -> DomRoot<DOMStringList> {
         DOMStringList::new(
             cx,
@@ -195,17 +199,17 @@ impl IDBDatabase {
     }
 
     /// <https://w3c.github.io/IndexedDB/#close-a-database-connection>
-    pub(crate) fn close_a_database_connection(&self, _forced: bool) {
+    pub(crate) fn close_a_database_connection(&self, forced: bool) {
         // Step 1: Set connection’s close pending flag to true.
         self.close_pending.set(true);
 
         // Note: rest of the steps run in the storage backend.
-        // TODO: `_forced` either needs to be used here or passed to the backend.
-        let operation = SyncOperation::CloseDatabase(
-            self.global().origin().immutable().clone(),
-            self.id,
-            self.name.to_string(),
-        );
+        let operation = SyncOperation::CloseDatabase {
+            origin: self.global().origin().immutable().clone(),
+            id: self.id,
+            db_name: self.name.to_string(),
+            forced,
+        };
         let _ = self
             .get_idb_thread()
             .send(IndexedDBThreadMsg::Sync(operation));
