@@ -11,6 +11,8 @@ pub mod canvas_paint_thread;
 #[allow(unsafe_code)]
 mod gl_backend;
 mod peniko_conversions;
+#[allow(unsafe_code)]
+mod svg_gl_renderer;
 mod vello_cpu_backend;
 
 pub use crate::gl_backend::Canvas2DSwapChains;

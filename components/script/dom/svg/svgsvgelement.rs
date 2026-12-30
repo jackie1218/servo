@@ -7,38 +7,56 @@ use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use atomic_refcell::AtomicRefCell;
 use base64::Engine as _;
 use bytes::Bytes;
 use cssparser::Parser;
 use dom_struct::dom_struct;
-use euclid::default::Transform3D;
+use euclid::default::{Size2D, Transform3D};
 use flate2::read::GzDecoder;
 use html5ever::{LocalName, Namespace, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use layout_api::{BoxAreaType, SVGElementData};
 use net_traits::request::{Destination, InternalRequest, RequestBuilder, RequestId, RequestMode};
+use net_traits::svg_scene::{
+    InlineSvgClip, InlineSvgDrawItem, InlineSvgFill, InlineSvgGradientStop, InlineSvgScene,
+    InlineSvgShape, compute_linear_gradient_affine, hash_shape_bytes, transform_rect_bbox,
+    union_rect,
+};
 use net_traits::{FetchMetadata, NetworkError, ResourceFetchTiming};
+use resvg::tiny_skia::{
+    FillRule as TinyFillRule, Path as TinyPath, PathBuilder as TinyPathBuilder,
+    PathSegment as TinyPathSegment, Rect as TinyRect, SpreadMode, Transform as TinyTransform,
+};
 use resvg::usvg::roxmltree;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
+use servo_base::Epoch;
+use servo_base::generic_channel::{self, GenericSender};
+use servo_canvas_traits::canvas::{
+    CanvasCommand, CanvasId, CanvasMsg, GpuSvgDrawItem, GpuSvgScene, GpuSvgShape,
+};
+use servo_constellation_traits::ScriptToConstellationMessage;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use style::Atom;
 use style::attr::{AttrValue, parse_double};
 use style::color::{AbsoluteColor, ColorSpace};
+use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
 use style::parser::ParserContext;
 use style::properties::ComputedValues;
 use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::str::char_is_whitespace;
 use style::stylesheets::Origin;
+use style::values::computed::basic_shape::ClipPath as ComputedClipPath;
 use style::values::computed::length_percentage::Unpacked as UnpackedLengthPercentage;
 use style::values::computed::{
     DominantBaseline, FontStyle, FontWeight, FontWidth, SVGPaint as ComputedSVGPaint,
     SVGPaintOrder, TextAnchor,
 };
+use style::values::generics::basic_shape::FillRule as StyleFillRule;
 use style::values::generics::length::GenericSize;
 use style::values::generics::svg::{
     SVGOpacity, SVGPaintFallback, SVGPaintKind, SVGStrokeDashArray,
@@ -46,6 +64,7 @@ use style::values::generics::svg::{
 use style::values::specified::LengthPercentage;
 use style_traits::{ParsingMode, ToCss};
 use uuid::Uuid;
+use webrender_api::ImageKey;
 
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::Bindings::SVGSVGElementBinding::SVGSVGElementMethods;
@@ -788,6 +807,39 @@ struct SvgSerializeContext<'a> {
     decls_buf: String,
 }
 
+/// Outcome of flushing a dirty inline `<svg>` element during rendering.
+pub(crate) enum SvgFlushOutcome {
+    /// Updated asynchronously in place via `ImageCache` (or unchanged): no layout reflow
+    /// needed and no outer WebRender `generate_frame` from `ScriptThread`.
+    UpdatedAsync,
+    /// Cached URL or root sizing metadata changed: layout must be dirtied to re-resolve.
+    NeedsLayoutReflow,
+    /// Rendered on a GPU `CanvasPaintThread` target for the current rendering epoch:
+    /// caller must register `ImageKey` with `delay_new_frame_for_canvas` and emit a frame.
+    GpuRendered(ImageKey),
+}
+
+enum SvgGpuState {
+    Unprobed,
+    Unavailable,
+    Active {
+        sender: GenericSender<CanvasMsg>,
+        canvas_id: CanvasId,
+        uploaded_shapes: FxHashSet<(u64, u8)>,
+    },
+}
+
+impl Drop for SvgGpuState {
+    fn drop(&mut self) {
+        if let SvgGpuState::Active {
+            sender, canvas_id, ..
+        } = self
+        {
+            let _ = sender.send((*canvas_id, CanvasCommand::Destroy));
+        }
+    }
+}
+
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
     svggraphicselement: SVGGraphicsElement,
@@ -823,6 +875,10 @@ pub(crate) struct SVGSVGElement {
     /// Last serialized raw XML string so unchanged re-serializations skip image updates
     /// and a second reflow.
     last_serialized_xml: DomRefCell<Option<String>>,
+    /// Optional GPU `CanvasPaintThread` instanced SVG swap-chain handle (zero-copy `ExternalImage`).
+    #[no_trace]
+    #[ignore_malloc_size_of = "GPU SVG IPC handle"]
+    gpu_svg_state: RefCell<SvgGpuState>,
 }
 
 impl SVGSVGElement {
@@ -844,6 +900,7 @@ impl SVGSVGElement {
             last_serialized_len: Cell::new(256),
             cached_serialized_data_url: Default::default(),
             last_serialized_xml: Default::default(),
+            gpu_svg_state: RefCell::new(SvgGpuState::Unprobed),
         }
     }
 
@@ -863,10 +920,27 @@ impl SVGSVGElement {
         )
     }
 
+    fn can_use_in_place_dirty_flush(&self) -> bool {
+        self.upcast::<Node>().is_connected() &&
+            !self.needs_metadata_refresh.get() &&
+            self.cached_serialized_data_url
+                .borrow()
+                .as_ref()
+                .is_some_and(|res| res.as_ref().is_ok_and(|url| url.scheme() == "about"))
+    }
+
     /// Mark this `<svg>` dirty for re-serialization on the next rendering pass without evicting
     /// its currently displayed rasterized image. O(1) when already marked dirty.
     pub(crate) fn mark_subtree_dirty(&self, no_gc: &NoGC) {
-        if self.dirty_for_serialization.replace(true) {
+        if self.dirty_for_serialization.get() && !self.needs_metadata_refresh.get() {
+            return;
+        }
+        self.dirty_for_serialization.set(true);
+        if self.can_use_in_place_dirty_flush() {
+            self.upcast::<Node>()
+                .owner_doc_unrooted(no_gc)
+                .window()
+                .queue_dirty_inline_svg(self);
             return;
         }
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
@@ -1047,12 +1121,14 @@ impl SVGSVGElement {
         }
     }
 
-    /// Serialize the live SVG subtree directly into XML in a single pass, register it directly
-    /// with `ImageCache::insert_inline_svg` under a compact synthetic URL (falling back to a
-    /// base64 `data:image/svg+xml` URL only if `insert_inline_svg` returns `false`), and cache
-    /// the resulting URL.
-    /// Returns `true` if the cached URL changed and layout needs to be dirtied.
-    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) -> bool {
+    /// Serialize or fast-extract the live SVG subtree and submit it to the GPU SVG renderer
+    /// (Phase 3A), the parallel CPU scene rasterizer (Phase 3B), or the full XML + `resvg`
+    /// fallback path.
+    pub(crate) fn serialize_and_cache_subtree(
+        &self,
+        cx: &mut js::context::JSContext,
+        rendering_epoch: Option<Epoch>,
+    ) -> SvgFlushOutcome {
         self.dirty_for_serialization.set(false);
 
         let no_gc = cx.no_gc();
@@ -1095,6 +1171,46 @@ impl SVGSVGElement {
             None
         };
 
+        // Direct DOM -> `InlineSvgScene` fast path for already-established animated inline
+        // `<svg>` elements: bypasses XML string formatting, `roxmltree`, and `usvg::Tree`
+        // completely and feeds either the hardware GPU instanced renderer (Phase 3A) or the
+        // fast parallel CPU rasterizer (Phase 3B). Falls through cleanly to the full XML +
+        // `resvg` path on any unsupported SVG feature or root size change.
+        let has_cached_about_url = self
+            .cached_serialized_data_url
+            .borrow()
+            .as_ref()
+            .is_some_and(|res| res.as_ref().is_ok_and(|url| url.scheme() == "about"));
+        if !self.needs_metadata_refresh.get() &&
+            has_cached_about_url &&
+            let Some((scene, synth_w, synth_h)) =
+                self.try_extract_fast_scene(no_gc, root_layout_content_size)
+        {
+            let synthetic_size_changed = synth_w != self.last_root_synthetic_width.get() ||
+                synth_h != self.last_root_synthetic_height.get();
+            if !synthetic_size_changed {
+                if let Some(image_key) =
+                    self.try_render_scene_gpu(&owner_window, &scene, rendering_epoch)
+                {
+                    *self.last_serialized_xml.borrow_mut() = None;
+                    return SvgFlushOutcome::GpuRendered(image_key);
+                }
+                if owner_window
+                    .image_cache()
+                    .update_inline_svg_scene_in_place(self.uuid.get(), scene)
+                {
+                    // Invalidate cached XML snapshot so any subsequent fallback to the XML
+                    // path does not mistakenly treat the old pre-fast-path XML as unchanged.
+                    *self.last_serialized_xml.borrow_mut() = None;
+                    return SvgFlushOutcome::UpdatedAsync;
+                }
+            }
+        }
+
+        // Falling back to XML serialization / metadata refresh: release any GPU SVG swap chain
+        // so `ImageCache` cleanly owns the persistent `WebRenderImageKey` with `ImageData::Raw`.
+        self.release_gpu_svg_target();
+
         let prev_len = self.last_serialized_len.get();
         let mut xml_source =
             String::with_capacity(prev_len.saturating_add(prev_len / 8).saturating_add(256));
@@ -1136,7 +1252,7 @@ impl SVGSVGElement {
                 .is_some_and(Result::is_ok) &&
             self.last_serialized_xml.borrow().as_deref() == Some(xml_source.as_str())
         {
-            return false;
+            return SvgFlushOutcome::UpdatedAsync;
         }
 
         let generation = self.serialization_generation.get().wrapping_add(1);
@@ -1167,7 +1283,7 @@ impl SVGSVGElement {
                 .update_inline_svg_in_place(svg_uuid, xml_source.as_bytes().to_vec())
         {
             *self.last_serialized_xml.borrow_mut() = Some(xml_source);
-            return false;
+            return SvgFlushOutcome::UpdatedAsync;
         }
 
         // Insert the new inline SVG payload WITHOUT evicting the persistent WebRender ImageKey
@@ -1195,7 +1311,7 @@ impl SVGSVGElement {
                 .set(ctx.root_synthetic_height);
             *self.cached_serialized_data_url.borrow_mut() = Some(Ok(inline_url));
             *self.last_serialized_xml.borrow_mut() = Some(xml_source);
-            return true;
+            return SvgFlushOutcome::NeedsLayoutReflow;
         }
 
         // Fallback to `data:image/svg+xml;base64,...` if direct `ImageCache::insert_inline_svg`
@@ -1211,7 +1327,7 @@ impl SVGSVGElement {
                     .set(ctx.root_synthetic_height);
                 *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url));
                 *self.last_serialized_xml.borrow_mut() = Some(xml_source);
-                true
+                SvgFlushOutcome::NeedsLayoutReflow
             },
             Err(error) => {
                 error!("Unable to parse serialized SVG data url: {error}");
@@ -1220,7 +1336,7 @@ impl SVGSVGElement {
                 self.last_root_synthetic_height.set(None);
                 *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
                 *self.last_serialized_xml.borrow_mut() = None;
-                false
+                SvgFlushOutcome::UpdatedAsync
             },
         }
     }
@@ -2056,6 +2172,7 @@ impl SVGSVGElement {
     }
 
     fn evict_cached_image_entries(&self) {
+        self.release_gpu_svg_target();
         let owner_window = self.owner_window();
         owner_window.clear_pending_images_for_node(self.upcast());
         owner_window
@@ -2314,5 +2431,2018 @@ impl VirtualMethods for SVGSVGElement {
         if let Some(copy_svg) = copy.downcast::<SVGSVGElement>() {
             copy_svg.viewbox_ratio.set(self.viewbox_ratio.get());
         }
+    }
+}
+
+// ============================================================================
+// Direct DOM -> InlineSvgScene fast-path extractor (bypasses XML/roxmltree/usvg)
+// ============================================================================
+
+const MAX_FAST_PATH_CACHE_ENTRIES: usize = 512;
+
+static UNIT_RECT_SHAPE: LazyLock<Arc<InlineSvgShape>> = LazyLock::new(|| {
+    let rect = TinyRect::from_xywh(0.0, 0.0, 1.0, 1.0).expect("valid unit rect");
+    let path = TinyPathBuilder::from_rect(rect);
+    let bounds = path.bounds();
+    Arc::new(InlineSvgShape {
+        id: hash_shape_bytes(b'R', b"unit_rect"),
+        path,
+        bounds,
+    })
+});
+
+static UNIT_CIRCLE_SHAPE: LazyLock<Arc<InlineSvgShape>> = LazyLock::new(|| {
+    let path = TinyPathBuilder::from_circle(0.0, 0.0, 1.0).expect("valid unit circle");
+    let bounds = path.bounds();
+    Arc::new(InlineSvgShape {
+        id: hash_shape_bytes(b'C', b"unit_circle"),
+        path,
+        bounds,
+    })
+});
+
+thread_local! {
+    static SVG_FAST_PATH_CACHE: RefCell<FxHashMap<String, Option<Arc<InlineSvgShape>>>> =
+        RefCell::new(FxHashMap::default());
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SvgUnits {
+    UserSpaceOnUse,
+    ObjectBoundingBox,
+}
+
+#[derive(Clone)]
+enum ParsedGradientKind {
+    Linear {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    },
+    Radial {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        fx: f32,
+        fy: f32,
+        fr: f32,
+    },
+}
+
+#[derive(Clone)]
+struct ParsedGradientDef {
+    kind: ParsedGradientKind,
+    units: SvgUnits,
+    transform: TinyTransform,
+    spread_method: SpreadMode,
+    stops_start: u32,
+    stops_len: u32,
+}
+
+#[derive(Clone)]
+struct ParsedClipPathDef {
+    units: SvgUnits,
+    transform: TinyTransform,
+    child_shape: Arc<InlineSvgShape>,
+    child_transform: TinyTransform,
+    clip_rule: TinyFillRule,
+}
+
+struct SvgNumberScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SvgNumberScanner<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_ws_comma(&mut self) {
+        self.skip_ws();
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b',' {
+            self.pos += 1;
+            self.skip_ws();
+        }
+    }
+
+    fn is_at_end(&mut self) -> bool {
+        self.skip_ws();
+        self.pos >= self.bytes.len()
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn has_next_number(&mut self) -> bool {
+        self.skip_ws_comma();
+        matches!(
+            self.peek_byte(),
+            Some(b'0'..=b'9' | b'+' | b'-' | b'.')
+        )
+    }
+
+    fn next_f32(&mut self) -> Option<f32> {
+        self.skip_ws_comma();
+        let start = self.pos;
+        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
+            self.pos += 1;
+        }
+        let mut saw_digit = false;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            saw_digit = true;
+            self.pos += 1;
+        }
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
+            self.pos += 1;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                saw_digit = true;
+                self.pos += 1;
+            }
+        }
+        if !saw_digit {
+            self.pos = start;
+            return None;
+        }
+        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
+            let exp_start = self.pos;
+            self.pos += 1;
+            if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
+                self.pos += 1;
+            }
+            let mut saw_exp_digit = false;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                saw_exp_digit = true;
+                self.pos += 1;
+            }
+            if !saw_exp_digit {
+                self.pos = exp_start;
+            }
+        }
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        let val = slice.parse::<f64>().ok()?;
+        val.is_finite().then_some(val as f32)
+    }
+}
+
+fn parse_svg_path_d(d: &str) -> Option<TinyPath> {
+    let mut sc = SvgNumberScanner::new(d);
+    let mut pb = TinyPathBuilder::new();
+
+    let mut cx = 0.0f32;
+    let mut cy = 0.0f32;
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    let mut last_cubic_ctrl: Option<(f32, f32)> = None;
+    let mut last_quad_ctrl: Option<(f32, f32)> = None;
+    let mut cmd = 0u8;
+
+    loop {
+        sc.skip_ws_comma();
+        let Some(b) = sc.peek_byte() else {
+            break;
+        };
+        if b.is_ascii_alphabetic() {
+            cmd = b;
+            sc.pos += 1;
+        } else if cmd == 0 {
+            return None;
+        }
+
+        match cmd {
+            b'M' | b'm' => {
+                let is_rel = cmd == b'm';
+                let x = sc.next_f32()?;
+                let y = sc.next_f32()?;
+                let (nx, ny) = if is_rel { (cx + x, cy + y) } else { (x, y) };
+                pb.move_to(nx, ny);
+                cx = nx;
+                cy = ny;
+                sx = nx;
+                sy = ny;
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+                // Subsequent coordinate pairs after M/m are implicit L/l.
+                cmd = if is_rel { b'l' } else { b'L' };
+            },
+            b'L' | b'l' => {
+                let is_rel = cmd == b'l';
+                let x = sc.next_f32()?;
+                let y = sc.next_f32()?;
+                let (nx, ny) = if is_rel { (cx + x, cy + y) } else { (x, y) };
+                pb.line_to(nx, ny);
+                cx = nx;
+                cy = ny;
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+            },
+            b'H' | b'h' => {
+                let is_rel = cmd == b'h';
+                let x = sc.next_f32()?;
+                let nx = if is_rel { cx + x } else { x };
+                pb.line_to(nx, cy);
+                cx = nx;
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+            },
+            b'V' | b'v' => {
+                let is_rel = cmd == b'v';
+                let y = sc.next_f32()?;
+                let ny = if is_rel { cy + y } else { y };
+                pb.line_to(cx, ny);
+                cy = ny;
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+            },
+            b'C' | b'c' => {
+                let is_rel = cmd == b'c';
+                let x1 = sc.next_f32()?;
+                let y1 = sc.next_f32()?;
+                let x2 = sc.next_f32()?;
+                let y2 = sc.next_f32()?;
+                let x = sc.next_f32()?;
+                let y = sc.next_f32()?;
+                let (ax1, ay1, ax2, ay2, ax, ay) = if is_rel {
+                    (cx + x1, cy + y1, cx + x2, cy + y2, cx + x, cy + y)
+                } else {
+                    (x1, y1, x2, y2, x, y)
+                };
+                pb.cubic_to(ax1, ay1, ax2, ay2, ax, ay);
+                last_cubic_ctrl = Some((ax2, ay2));
+                last_quad_ctrl = None;
+                cx = ax;
+                cy = ay;
+            },
+            b'S' | b's' => {
+                let is_rel = cmd == b's';
+                let (ax1, ay1) = match last_cubic_ctrl {
+                    Some((px, py)) => (2.0 * cx - px, 2.0 * cy - py),
+                    None => (cx, cy),
+                };
+                let x2 = sc.next_f32()?;
+                let y2 = sc.next_f32()?;
+                let x = sc.next_f32()?;
+                let y = sc.next_f32()?;
+                let (ax2, ay2, ax, ay) = if is_rel {
+                    (cx + x2, cy + y2, cx + x, cy + y)
+                } else {
+                    (x2, y2, x, y)
+                };
+                pb.cubic_to(ax1, ay1, ax2, ay2, ax, ay);
+                last_cubic_ctrl = Some((ax2, ay2));
+                last_quad_ctrl = None;
+                cx = ax;
+                cy = ay;
+            },
+            b'Q' | b'q' => {
+                let is_rel = cmd == b'q';
+                let x1 = sc.next_f32()?;
+                let y1 = sc.next_f32()?;
+                let x = sc.next_f32()?;
+                let y = sc.next_f32()?;
+                let (ax1, ay1, ax, ay) = if is_rel {
+                    (cx + x1, cy + y1, cx + x, cy + y)
+                } else {
+                    (x1, y1, x, y)
+                };
+                pb.quad_to(ax1, ay1, ax, ay);
+                last_quad_ctrl = Some((ax1, ay1));
+                last_cubic_ctrl = None;
+                cx = ax;
+                cy = ay;
+            },
+            b'T' | b't' => {
+                let is_rel = cmd == b't';
+                let (ax1, ay1) = match last_quad_ctrl {
+                    Some((px, py)) => (2.0 * cx - px, 2.0 * cy - py),
+                    None => (cx, cy),
+                };
+                let x = sc.next_f32()?;
+                let y = sc.next_f32()?;
+                let (ax, ay) = if is_rel { (cx + x, cy + y) } else { (x, y) };
+                pb.quad_to(ax1, ay1, ax, ay);
+                last_quad_ctrl = Some((ax1, ay1));
+                last_cubic_ctrl = None;
+                cx = ax;
+                cy = ay;
+            },
+            b'Z' | b'z' => {
+                pb.close();
+                cx = sx;
+                cy = sy;
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+                cmd = 0;
+            },
+            // Elliptical arcs (`A`/`a`) and unknown commands fall back to `usvg`.
+            _ => return None,
+        }
+    }
+
+    pb.finish()
+}
+
+fn cached_path_shape(d: &str) -> Option<Arc<InlineSvgShape>> {
+    SVG_FAST_PATH_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(entry) = map.get(d) {
+            return entry.clone();
+        }
+        let parsed = parse_svg_path_d(d).and_then(|path| {
+            let bounds = path.bounds();
+            if !bounds.left().is_finite() ||
+                !bounds.top().is_finite() ||
+                !bounds.right().is_finite() ||
+                !bounds.bottom().is_finite()
+            {
+                return None;
+            }
+            Some(Arc::new(InlineSvgShape {
+                id: hash_shape_bytes(b'P', d.as_bytes()),
+                path,
+                bounds,
+            }))
+        });
+        if map.len() >= MAX_FAST_PATH_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(d.to_owned(), parsed.clone());
+        parsed
+    })
+}
+
+fn parse_svg_points_shape(points_str: &str, closed: bool) -> Option<Arc<InlineSvgShape>> {
+    let mut sc = SvgNumberScanner::new(points_str);
+    let mut pb = TinyPathBuilder::new();
+    let mut count = 0usize;
+    while sc.has_next_number() {
+        let x = sc.next_f32()?;
+        let y = sc.next_f32()?;
+        if count == 0 {
+            pb.move_to(x, y);
+        } else {
+            pb.line_to(x, y);
+        }
+        count += 1;
+    }
+    if !sc.is_at_end() || count < 2 {
+        return None;
+    }
+    if closed {
+        pb.close();
+    }
+    let path = pb.finish()?;
+    let bounds = path.bounds();
+    Some(Arc::new(InlineSvgShape {
+        id: hash_shape_bytes(if closed { b'G' } else { b'L' }, points_str.as_bytes()),
+        path,
+        bounds,
+    }))
+}
+
+fn parse_svg_transform_attr(raw: &str) -> Option<TinyTransform> {
+    let mut acc = TinyTransform::identity();
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let name_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+            pos += 1;
+        }
+        let fn_name = std::str::from_utf8(&bytes[name_start..pos]).ok()?;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b'(' {
+            return None;
+        }
+        pos += 1;
+        let args_start = pos;
+        while pos < bytes.len() && bytes[pos] != b')' {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        let args_str = std::str::from_utf8(&bytes[args_start..pos]).ok()?;
+        pos += 1;
+
+        let mut sc = SvgNumberScanner::new(args_str);
+        let mut args = [0.0f32; 6];
+        let mut argc = 0usize;
+        while sc.has_next_number() {
+            if argc >= 6 {
+                return None;
+            }
+            args[argc] = sc.next_f32()?;
+            argc += 1;
+        }
+        if !sc.is_at_end() {
+            return None;
+        }
+
+        let ts = match fn_name {
+            "matrix" if argc == 6 => {
+                TinyTransform::from_row(args[0], args[1], args[2], args[3], args[4], args[5])
+            },
+            "translate" if argc == 1 => TinyTransform::from_translate(args[0], 0.0),
+            "translate" if argc == 2 => TinyTransform::from_translate(args[0], args[1]),
+            "scale" if argc == 1 => TinyTransform::from_scale(args[0], args[0]),
+            "scale" if argc == 2 => TinyTransform::from_scale(args[0], args[1]),
+            "rotate" if argc == 1 => TinyTransform::from_rotate(args[0]),
+            "rotate" if argc == 3 => TinyTransform::from_rotate_at(args[0], args[1], args[2]),
+            "skewX" if argc == 1 => {
+                let tan = (args[0] as f64).to_radians().tan() as f32;
+                if !tan.is_finite() {
+                    return None;
+                }
+                TinyTransform::from_skew(tan, 0.0)
+            },
+            "skewY" if argc == 1 => {
+                let tan = (args[0] as f64).to_radians().tan() as f32;
+                if !tan.is_finite() {
+                    return None;
+                }
+                TinyTransform::from_skew(0.0, tan)
+            },
+            _ => return None,
+        };
+        acc = acc.pre_concat(ts);
+    }
+
+    acc.is_finite().then_some(acc)
+}
+
+fn parse_svg_length_px_or_pct(raw: &str, ref_len: f32) -> Option<f32> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(num) = s.strip_suffix('%') {
+        let v = num.trim_end().parse::<f64>().ok()?;
+        let out = (v / 100.0) as f32 * ref_len;
+        return out.is_finite().then_some(out);
+    }
+    let num = if s.len() >= 2 && s[s.len() - 2..].eq_ignore_ascii_case("px") {
+        s[..s.len() - 2].trim_end()
+    } else {
+        s
+    };
+    let v = num.parse::<f64>().ok()?;
+    let out = v as f32;
+    out.is_finite().then_some(out)
+}
+
+fn parse_svg_abs_length_px(raw: &str) -> Option<f32> {
+    let s = raw.trim();
+    if s.is_empty() || s.ends_with('%') {
+        return None;
+    }
+    parse_svg_length_px_or_pct(s, 1.0)
+}
+
+fn parse_svg_stop_offset(raw: &str) -> Option<f32> {
+    let s = raw.trim();
+    if let Some(num) = s.strip_suffix('%') {
+        let v = num.trim_end().parse::<f64>().ok()?;
+        return v.is_finite().then_some((v as f32 / 100.0).clamp(0.0, 1.0));
+    }
+    let v = s.parse::<f64>().ok()?;
+    v.is_finite().then_some((v as f32).clamp(0.0, 1.0))
+}
+
+fn parse_url_fragment(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    let inner = s
+        .strip_prefix("url(")
+        .and_then(|rest| rest.strip_suffix(')'))?
+        .trim();
+    let unquoted = inner
+        .strip_prefix('"')
+        .and_then(|r| r.strip_suffix('"'))
+        .or_else(|| inner.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
+        .unwrap_or(inner)
+        .trim();
+    let frag = unquoted.strip_prefix('#')?;
+    (!frag.is_empty()).then_some(frag)
+}
+
+fn parse_viewbox_and_aspect(
+    viewbox_raw: &str,
+    aspect_raw: Option<&str>,
+    vp_w: f32,
+    vp_h: f32,
+) -> Option<([f32; 4], TinyTransform)> {
+    let mut sc = SvgNumberScanner::new(viewbox_raw);
+    let vb_x = sc.next_f32()?;
+    let vb_y = sc.next_f32()?;
+    let vb_w = sc.next_f32()?;
+    let vb_h = sc.next_f32()?;
+    if !sc.is_at_end() || vb_w <= 0.0 || vb_h <= 0.0 {
+        return None;
+    }
+
+    let sx = vp_w / vb_w;
+    let sy = vp_h / vb_h;
+    if !sx.is_finite() || !sy.is_finite() {
+        return None;
+    }
+
+    let mut tokens = aspect_raw.unwrap_or("xMidYMid meet").split_whitespace();
+    let mut align = tokens.next().unwrap_or("xMidYMid");
+    if align == "defer" {
+        align = tokens.next().unwrap_or("xMidYMid");
+    }
+    let meet_or_slice = tokens.next().unwrap_or("meet");
+    if tokens.next().is_some() {
+        return None;
+    }
+
+    if align == "none" {
+        let ts = TinyTransform::from_scale(sx, sy).pre_translate(-vb_x, -vb_y);
+        return Some(([vb_x, vb_y, vb_w, vb_h], ts));
+    }
+
+    let scale = match meet_or_slice {
+        "meet" => sx.min(sy),
+        "slice" => sx.max(sy),
+        _ => return None,
+    };
+
+    let (ax, ay) = match align {
+        "xMinYMin" => (0.0, 0.0),
+        "xMidYMin" => (0.5, 0.0),
+        "xMaxYMin" => (1.0, 0.0),
+        "xMinYMid" => (0.0, 0.5),
+        "xMidYMid" => (0.5, 0.5),
+        "xMaxYMid" => (1.0, 0.5),
+        "xMinYMax" => (0.0, 1.0),
+        "xMidYMax" => (0.5, 1.0),
+        "xMaxYMax" => (1.0, 1.0),
+        _ => return None,
+    };
+
+    let tx = (vp_w - vb_w * scale) * ax;
+    let ty = (vp_h - vb_h * scale) * ay;
+    let ts = TinyTransform::from_translate(tx, ty)
+        .pre_scale(scale, scale)
+        .pre_translate(-vb_x, -vb_y);
+    Some(([vb_x, vb_y, vb_w, vb_h], ts))
+}
+
+#[inline]
+fn abs_color_to_rgba_f32(color: &AbsoluteColor, opacity_mul: f32) -> [f32; 4] {
+    let srgb = color.to_color_space(ColorSpace::Srgb);
+    [
+        srgb.components.0.clamp(0.0, 1.0),
+        srgb.components.1.clamp(0.0, 1.0),
+        srgb.components.2.clamp(0.0, 1.0),
+        (srgb.alpha.clamp(0.0, 1.0) * opacity_mul.clamp(0.0, 1.0)).clamp(0.0, 1.0),
+    ]
+}
+
+#[inline]
+fn style_fill_rule_to_tiny(rule: StyleFillRule) -> TinyFillRule {
+    match rule {
+        StyleFillRule::Nonzero => TinyFillRule::Winding,
+        StyleFillRule::Evenodd => TinyFillRule::EvenOdd,
+    }
+}
+
+fn build_rounded_rect_shape(x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32) -> Option<Arc<InlineSvgShape>> {
+    let rx = rx.min(w * 0.5);
+    let ry = ry.min(h * 0.5);
+    const KAPPA: f32 = 0.552_284_8;
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    let x0 = x;
+    let y0 = y;
+    let x1 = x + w;
+    let y1 = y + h;
+
+    let mut pb = TinyPathBuilder::new();
+    pb.move_to(x0 + rx, y0);
+    pb.line_to(x1 - rx, y0);
+    pb.cubic_to(x1 - rx + kx, y0, x1, y0 + ry - ky, x1, y0 + ry);
+    pb.line_to(x1, y1 - ry);
+    pb.cubic_to(x1, y1 - ry + ky, x1 - rx + kx, y1, x1 - rx, y1);
+    pb.line_to(x0 + rx, y1);
+    pb.cubic_to(x0 + rx - kx, y1, x0, y1 - ry + ky, x0, y1 - ry);
+    pb.line_to(x0, y0 + ry);
+    pb.cubic_to(x0, y0 + ry - ky, x0 + rx - kx, y0, x0 + rx, y0);
+    pb.close();
+
+    let path = pb.finish()?;
+    let bounds = path.bounds();
+    let mut key_bytes = [0u8; 24];
+    key_bytes[0..4].copy_from_slice(&x.to_bits().to_le_bytes());
+    key_bytes[4..8].copy_from_slice(&y.to_bits().to_le_bytes());
+    key_bytes[8..12].copy_from_slice(&w.to_bits().to_le_bytes());
+    key_bytes[12..16].copy_from_slice(&h.to_bits().to_le_bytes());
+    key_bytes[16..20].copy_from_slice(&rx.to_bits().to_le_bytes());
+    key_bytes[20..24].copy_from_slice(&ry.to_bits().to_le_bytes());
+    Some(Arc::new(InlineSvgShape {
+        id: hash_shape_bytes(b'U', &key_bytes),
+        path,
+        bounds,
+    }))
+}
+
+/// Resolved geometry for an SVG leaf shape element in element-local coordinates.
+enum ExtractedShape {
+    /// Element produces no visible filled area (e.g. zero-sized rect/circle or unstroked `<line>`).
+    Empty,
+    Geometry {
+        shape: Arc<InlineSvgShape>,
+        /// Transform from `shape`'s coordinate space into the element's local coordinate space.
+        shape_to_elem: TinyTransform,
+        /// Element's `objectBoundingBox` in element-local coordinates.
+        elem_bbox: TinyRect,
+        /// True for an unrounded `<rect>` (`rx == 0 && ry == 0`), enabling exact geometric
+        /// `<clipPath clipPathUnits="objectBoundingBox">` collapse.
+        is_unrounded_rect: bool,
+    },
+}
+
+fn extract_element_shape(
+    el: &Element,
+    tag: &str,
+    vb_w: f32,
+    vb_h: f32,
+) -> Option<ExtractedShape> {
+    let attrs = el.attrs().borrow();
+    let get_attr = |name: &str| -> Option<String> {
+        attrs
+            .iter()
+            .find(|a| a.namespace() == &ns!() && &**a.local_name() == name)
+            .map(|a| (**a.value()).to_owned())
+    };
+    let diag = ((vb_w * vb_w + vb_h * vb_h) * 0.5).sqrt();
+
+    match tag {
+        "rect" => {
+            let x = match get_attr("x") {
+                Some(v) => parse_svg_length_px_or_pct(&v, vb_w)?,
+                None => 0.0,
+            };
+            let y = match get_attr("y") {
+                Some(v) => parse_svg_length_px_or_pct(&v, vb_h)?,
+                None => 0.0,
+            };
+            let w = match get_attr("width") {
+                Some(v) => parse_svg_length_px_or_pct(&v, vb_w)?,
+                None => 0.0,
+            };
+            let h = match get_attr("height") {
+                Some(v) => parse_svg_length_px_or_pct(&v, vb_h)?,
+                None => 0.0,
+            };
+            if w <= 0.0 || h <= 0.0 {
+                return Some(ExtractedShape::Empty);
+            }
+            let rx_attr = match get_attr("rx") {
+                Some(v) => Some(parse_svg_length_px_or_pct(&v, vb_w)?),
+                None => None,
+            };
+            let ry_attr = match get_attr("ry") {
+                Some(v) => Some(parse_svg_length_px_or_pct(&v, vb_h)?),
+                None => None,
+            };
+            let (rx, ry) = match (rx_attr, ry_attr) {
+                (Some(rx), Some(ry)) => (rx.max(0.0), ry.max(0.0)),
+                (Some(rx), None) => (rx.max(0.0), rx.max(0.0)),
+                (None, Some(ry)) => (ry.max(0.0), ry.max(0.0)),
+                (None, None) => (0.0, 0.0),
+            };
+            let elem_bbox = TinyRect::from_xywh(x, y, w, h)?;
+            if rx == 0.0 || ry == 0.0 {
+                let shape_to_elem = TinyTransform::from_translate(x, y).pre_scale(w, h);
+                Some(ExtractedShape::Geometry {
+                    shape: UNIT_RECT_SHAPE.clone(),
+                    shape_to_elem,
+                    elem_bbox,
+                    is_unrounded_rect: true,
+                })
+            } else {
+                let shape = build_rounded_rect_shape(x, y, w, h, rx, ry)?;
+                Some(ExtractedShape::Geometry {
+                    shape,
+                    shape_to_elem: TinyTransform::identity(),
+                    elem_bbox,
+                    is_unrounded_rect: false,
+                })
+            }
+        },
+        "circle" => {
+            let cx = match get_attr("cx") {
+                Some(v) => parse_svg_length_px_or_pct(&v, vb_w)?,
+                None => 0.0,
+            };
+            let cy = match get_attr("cy") {
+                Some(v) => parse_svg_length_px_or_pct(&v, vb_h)?,
+                None => 0.0,
+            };
+            let r = match get_attr("r") {
+                Some(v) => parse_svg_length_px_or_pct(&v, diag)?,
+                None => 0.0,
+            };
+            if r <= 0.0 {
+                return Some(ExtractedShape::Empty);
+            }
+            let elem_bbox = TinyRect::from_xywh(cx - r, cy - r, r * 2.0, r * 2.0)?;
+            let shape_to_elem = TinyTransform::from_translate(cx, cy).pre_scale(r, r);
+            Some(ExtractedShape::Geometry {
+                shape: UNIT_CIRCLE_SHAPE.clone(),
+                shape_to_elem,
+                elem_bbox,
+                is_unrounded_rect: false,
+            })
+        },
+        "ellipse" => {
+            let cx = match get_attr("cx") {
+                Some(v) => parse_svg_length_px_or_pct(&v, vb_w)?,
+                None => 0.0,
+            };
+            let cy = match get_attr("cy") {
+                Some(v) => parse_svg_length_px_or_pct(&v, vb_h)?,
+                None => 0.0,
+            };
+            let rx = match get_attr("rx") {
+                Some(v) => parse_svg_length_px_or_pct(&v, vb_w)?,
+                None => 0.0,
+            };
+            let ry = match get_attr("ry") {
+                Some(v) => parse_svg_length_px_or_pct(&v, vb_h)?,
+                None => 0.0,
+            };
+            if rx <= 0.0 || ry <= 0.0 {
+                return Some(ExtractedShape::Empty);
+            }
+            let elem_bbox = TinyRect::from_xywh(cx - rx, cy - ry, rx * 2.0, ry * 2.0)?;
+            let shape_to_elem = TinyTransform::from_translate(cx, cy).pre_scale(rx, ry);
+            Some(ExtractedShape::Geometry {
+                shape: UNIT_CIRCLE_SHAPE.clone(),
+                shape_to_elem,
+                elem_bbox,
+                is_unrounded_rect: false,
+            })
+        },
+        "path" => {
+            let Some(d) = get_attr("d") else {
+                return Some(ExtractedShape::Empty);
+            };
+            if d.trim().is_empty() {
+                return Some(ExtractedShape::Empty);
+            }
+            let shape = cached_path_shape(&d)?;
+            let elem_bbox = shape.bounds;
+            Some(ExtractedShape::Geometry {
+                shape,
+                shape_to_elem: TinyTransform::identity(),
+                elem_bbox,
+                is_unrounded_rect: false,
+            })
+        },
+        "polygon" | "polyline" => {
+            let Some(pts) = get_attr("points") else {
+                return Some(ExtractedShape::Empty);
+            };
+            if pts.trim().is_empty() {
+                return Some(ExtractedShape::Empty);
+            }
+            let shape = parse_svg_points_shape(&pts, tag == "polygon")?;
+            let elem_bbox = shape.bounds;
+            Some(ExtractedShape::Geometry {
+                shape,
+                shape_to_elem: TinyTransform::identity(),
+                elem_bbox,
+                is_unrounded_rect: false,
+            })
+        },
+        "line" => Some(ExtractedShape::Empty),
+        _ => None,
+    }
+}
+
+fn element_has_unsupported_svg_attrs(el: &Element) -> bool {
+    let attrs = el.attrs().borrow();
+    for attr in attrs.iter() {
+        if attr.namespace() != &ns!() {
+            continue;
+        }
+        match attr.local_name().as_ref() {
+            "filter" | "mask" | "marker" | "marker-start" | "marker-mid" | "marker-end" => {
+                let val = attr.value();
+                if !val.trim().eq_ignore_ascii_case("none") && !val.trim().is_empty() {
+                    return true;
+                }
+            },
+            "color-interpolation" => {
+                if attr.value().trim().eq_ignore_ascii_case("linearRGB") {
+                    return true;
+                }
+            },
+            "shape-rendering" => {
+                let val = attr.value();
+                let t = val.trim();
+                if !t.is_empty() && !t.eq_ignore_ascii_case("auto") && !t.eq_ignore_ascii_case("geometricPrecision") {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+struct FastSvgExtractContext {
+    vb_w: f32,
+    vb_h: f32,
+    gradients: FxHashMap<String, ParsedGradientDef>,
+    clip_paths: FxHashMap<String, ParsedClipPathDef>,
+    gradient_stops: Vec<InlineSvgGradientStop>,
+    shapes: Vec<Arc<InlineSvgShape>>,
+    shape_index_map: FxHashMap<net_traits::svg_scene::SvgShapeId, u32>,
+    items: Vec<InlineSvgDrawItem>,
+    content_bbox: Option<TinyRect>,
+}
+
+impl FastSvgExtractContext {
+    fn intern_shape(&mut self, shape: Arc<InlineSvgShape>) -> u32 {
+        if let Some(&idx) = self.shape_index_map.get(&shape.id) {
+            return idx;
+        }
+        let idx = self.shapes.len() as u32;
+        self.shape_index_map.insert(shape.id, idx);
+        self.shapes.push(shape);
+        idx
+    }
+
+    fn index_definitions(&mut self, no_gc: &NoGC, node: &Node) -> Option<()> {
+        for child in node.children_unrooted(no_gc) {
+            let Some(el) = child.downcast::<Element>() else {
+                continue;
+            };
+            if el.namespace() != &ns!(svg) {
+                return None;
+            }
+            let tag = el.local_name().as_ref();
+            match tag {
+                "title" | "desc" | "metadata" => continue,
+                "defs" | "g" => {
+                    self.index_definitions(no_gc, &child)?;
+                },
+                "linearGradient" => {
+                    self.index_linear_gradient(no_gc, el)?;
+                },
+                "radialGradient" => {
+                    self.index_radial_gradient(no_gc, el)?;
+                },
+                "clipPath" => {
+                    self.index_clip_path(no_gc, el)?;
+                },
+                "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "path" => {
+                    // Leaf shapes cannot contain supported definitions; bail if they hold children
+                    // other than non-rendering metadata (`<title>`/`<desc>`/`<metadata>`).
+                    for sub in child.children_unrooted(no_gc) {
+                        if let Some(sub_el) = sub.downcast::<Element>() &&
+                            (sub_el.namespace() != &ns!(svg) ||
+                                !matches!(
+                                    sub_el.local_name().as_ref(),
+                                    "title" | "desc" | "metadata"
+                                ))
+                        {
+                            return None;
+                        }
+                    }
+                },
+                // Any unsupported SVG element (`text`, `use`, `image`, `filter`, `mask`,
+                // `pattern`, `style`, nested `svg`, `foreignObject`, `switch`, `symbol`,
+                // `marker`, SMIL `animate*`, etc.) triggers seamless fallback to `resvg`.
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    fn parse_gradient_common(
+        &mut self,
+        no_gc: &NoGC,
+        el: &Element,
+    ) -> Option<(String, SvgUnits, TinyTransform, SpreadMode, u32, u32)> {
+        let mut id: Option<String> = None;
+        let mut units = SvgUnits::ObjectBoundingBox;
+        let mut transform = TinyTransform::identity();
+        let mut spread_method = SpreadMode::Pad;
+
+        {
+            let attrs = el.attrs().borrow();
+            for attr in attrs.iter() {
+                let name = attr.local_name().as_ref();
+                if name == "href" {
+                    // Gradient `href`/`xlink:href` inheritance chains fall back to `usvg`.
+                    return None;
+                }
+                if attr.namespace() != &ns!() {
+                    continue;
+                }
+                match name {
+                    "id" => {
+                        let v = attr.value();
+                        if !v.is_empty() {
+                            id = Some((**v).to_owned());
+                        }
+                    },
+                    "gradientUnits" => match attr.value().trim() {
+                        "objectBoundingBox" => units = SvgUnits::ObjectBoundingBox,
+                        "userSpaceOnUse" => units = SvgUnits::UserSpaceOnUse,
+                        _ => return None,
+                    },
+                    "gradientTransform" => {
+                        transform = parse_svg_transform_attr(&attr.value())?;
+                    },
+                    "spreadMethod" => match attr.value().trim() {
+                        "pad" => spread_method = SpreadMode::Pad,
+                        "reflect" => spread_method = SpreadMode::Reflect,
+                        "repeat" => spread_method = SpreadMode::Repeat,
+                        _ => return None,
+                    },
+                    "color-interpolation" => {
+                        if attr.value().trim().eq_ignore_ascii_case("linearRGB") {
+                            return None;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        let id = id.unwrap_or_default();
+        let stops_start = self.gradient_stops.len() as u32;
+        let mut prev_offset = 0.0f32;
+        for child in el.upcast::<Node>().children_unrooted(no_gc) {
+            let Some(stop_el) = child.downcast::<Element>() else {
+                continue;
+            };
+            if stop_el.namespace() != &ns!(svg) {
+                return None;
+            }
+            match stop_el.local_name().as_ref() {
+                "title" | "desc" | "metadata" => continue,
+                "stop" => {},
+                _ => return None,
+            }
+
+            let offset = {
+                let attrs = stop_el.attrs().borrow();
+                attrs
+                    .iter()
+                    .find(|a| a.namespace() == &ns!() && a.local_name() == &local_name!("offset"))
+                    .and_then(|a| parse_svg_stop_offset(&a.value()))
+                    .unwrap_or(0.0)
+            };
+            let clamped_offset = offset.clamp(prev_offset, 1.0);
+            prev_offset = clamped_offset;
+
+            // Read Stylo-computed `stop-color` and `stop-opacity` (handles hsl(), rgb(),
+            // hex, named colors, currentColor, CSS variables, and stylesheets).
+            let style = stop_el.style_without_reflow()?;
+            let current_color = style.slow_clone_color();
+            let svg_style = style.get_svg();
+            let abs_color = svg_style.stop_color.resolve_to_absolute(&current_color);
+            let rgba = abs_color_to_rgba_f32(&abs_color, svg_style.stop_opacity);
+            self.gradient_stops.push(InlineSvgGradientStop {
+                offset: clamped_offset,
+                color: rgba,
+            });
+        }
+        let stops_len = (self.gradient_stops.len() as u32).saturating_sub(stops_start);
+        Some((id, units, transform, spread_method, stops_start, stops_len))
+    }
+
+    fn index_linear_gradient(&mut self, no_gc: &NoGC, el: &Element) -> Option<()> {
+        let (id, units, transform, spread_method, stops_start, stops_len) =
+            self.parse_gradient_common(no_gc, el)?;
+        if id.is_empty() {
+            return Some(());
+        }
+
+        let (rx, ry) = match units {
+            SvgUnits::ObjectBoundingBox => (1.0, 1.0),
+            SvgUnits::UserSpaceOnUse => (self.vb_w, self.vb_h),
+        };
+        let mut x1 = 0.0f32;
+        let mut y1 = 0.0f32;
+        let mut x2 = rx;
+        let mut y2 = 0.0f32;
+
+        {
+            let attrs = el.attrs().borrow();
+            for attr in attrs.iter() {
+                if attr.namespace() != &ns!() {
+                    continue;
+                }
+                match attr.local_name().as_ref() {
+                    "x1" => x1 = parse_svg_length_px_or_pct(&attr.value(), rx)?,
+                    "y1" => y1 = parse_svg_length_px_or_pct(&attr.value(), ry)?,
+                    "x2" => x2 = parse_svg_length_px_or_pct(&attr.value(), rx)?,
+                    "y2" => y2 = parse_svg_length_px_or_pct(&attr.value(), ry)?,
+                    _ => {},
+                }
+            }
+        }
+
+        self.gradients.entry(id).or_insert(ParsedGradientDef {
+            kind: ParsedGradientKind::Linear { x1, y1, x2, y2 },
+            units,
+            transform,
+            spread_method,
+            stops_start,
+            stops_len,
+        });
+        Some(())
+    }
+
+    fn index_radial_gradient(&mut self, no_gc: &NoGC, el: &Element) -> Option<()> {
+        let (id, units, transform, spread_method, stops_start, stops_len) =
+            self.parse_gradient_common(no_gc, el)?;
+        if id.is_empty() {
+            return Some(());
+        }
+
+        let (rx, ry, rr) = match units {
+            SvgUnits::ObjectBoundingBox => (1.0, 1.0, 1.0),
+            SvgUnits::UserSpaceOnUse => (
+                self.vb_w,
+                self.vb_h,
+                ((self.vb_w * self.vb_w + self.vb_h * self.vb_h) * 0.5).sqrt(),
+            ),
+        };
+        let mut cx = 0.5 * rx;
+        let mut cy = 0.5 * ry;
+        let mut r = 0.5 * rr;
+        let mut fx: Option<f32> = None;
+        let mut fy: Option<f32> = None;
+        let mut fr = 0.0f32;
+
+        {
+            let attrs = el.attrs().borrow();
+            for attr in attrs.iter() {
+                if attr.namespace() != &ns!() {
+                    continue;
+                }
+                match attr.local_name().as_ref() {
+                    "cx" => cx = parse_svg_length_px_or_pct(&attr.value(), rx)?,
+                    "cy" => cy = parse_svg_length_px_or_pct(&attr.value(), ry)?,
+                    "r" => r = parse_svg_length_px_or_pct(&attr.value(), rr)?,
+                    "fx" => fx = Some(parse_svg_length_px_or_pct(&attr.value(), rx)?),
+                    "fy" => fy = Some(parse_svg_length_px_or_pct(&attr.value(), ry)?),
+                    "fr" => fr = parse_svg_length_px_or_pct(&attr.value(), rr)?,
+                    _ => {},
+                }
+            }
+        }
+        let fx = fx.unwrap_or(cx);
+        let fy = fy.unwrap_or(cy);
+        if r < 0.0 || fr < 0.0 {
+            return None;
+        }
+        // Focal point outside the outer circle requires SVG 2 focal clamping -> fall back to `usvg`.
+        let fdx = fx - cx;
+        let fdy = fy - cy;
+        if r > 0.0 && (fdx * fdx + fdy * fdy) >= r * r * 0.999 {
+            return None;
+        }
+
+        self.gradients.entry(id).or_insert(ParsedGradientDef {
+            kind: ParsedGradientKind::Radial {
+                cx,
+                cy,
+                r,
+                fx,
+                fy,
+                fr,
+            },
+            units,
+            transform,
+            spread_method,
+            stops_start,
+            stops_len,
+        });
+        Some(())
+    }
+
+    fn index_clip_path(&mut self, no_gc: &NoGC, el: &Element) -> Option<()> {
+        if let Some(style) = el.style_without_reflow() &&
+            (style.get_box().display.is_none() ||
+                style.get_svg().clip_path != ComputedClipPath::None)
+        {
+            return None;
+        }
+        let mut id: Option<String> = None;
+        let mut units = SvgUnits::UserSpaceOnUse;
+        let mut transform = TinyTransform::identity();
+
+        {
+            let attrs = el.attrs().borrow();
+            for attr in attrs.iter() {
+                if attr.namespace() != &ns!() {
+                    continue;
+                }
+                match attr.local_name().as_ref() {
+                    "id" => {
+                        let v = attr.value();
+                        if !v.is_empty() {
+                            id = Some((**v).to_owned());
+                        }
+                    },
+                    "clipPathUnits" => match attr.value().trim() {
+                        "objectBoundingBox" => units = SvgUnits::ObjectBoundingBox,
+                        "userSpaceOnUse" => units = SvgUnits::UserSpaceOnUse,
+                        _ => return None,
+                    },
+                    "transform" => {
+                        transform = parse_svg_transform_attr(&attr.value())?;
+                    },
+                    "clip-path" => {
+                        let v = attr.value();
+                        if !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("none") {
+                            // Nested clipPath falls back to `usvg`.
+                            return None;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        let id = id.unwrap_or_default();
+        if id.is_empty() {
+            return Some(());
+        }
+
+        let mut single_child: Option<(Arc<InlineSvgShape>, TinyTransform, TinyFillRule)> = None;
+        for child in el.upcast::<Node>().children_unrooted(no_gc) {
+            let Some(child_el) = child.downcast::<Element>() else {
+                continue;
+            };
+            if child_el.namespace() != &ns!(svg) {
+                return None;
+            }
+            let child_tag = child_el.local_name().as_ref();
+            if matches!(child_tag, "title" | "desc" | "metadata") {
+                continue;
+            }
+            if single_child.is_some() {
+                // Multi-shape union `<clipPath>` falls back to `resvg`.
+                return None;
+            }
+            let child_style = child_el.style_without_reflow()?;
+            if child_style.get_box().display.is_none() ||
+                child_style.get_inherited_box().visibility != Visibility::Visible ||
+                child_style.get_svg().clip_path != ComputedClipPath::None ||
+                !child_style.get_box().transform.0.is_empty()
+            {
+                return None;
+            }
+            let child_ts = {
+                let attrs = child_el.attrs().borrow();
+                let mut ts = TinyTransform::identity();
+                for attr in attrs.iter() {
+                    if attr.namespace() != &ns!() {
+                        continue;
+                    }
+                    if attr.local_name() == &local_name!("transform") {
+                        ts = parse_svg_transform_attr(&attr.value())?;
+                    } else if attr.local_name() == &local_name!("clip-path") &&
+                        !attr.value().trim().eq_ignore_ascii_case("none") &&
+                        !attr.value().trim().is_empty()
+                    {
+                        return None;
+                    }
+                }
+                ts
+            };
+            let (ref_w, ref_h) = match units {
+                SvgUnits::ObjectBoundingBox => (1.0, 1.0),
+                SvgUnits::UserSpaceOnUse => (self.vb_w, self.vb_h),
+            };
+            let ExtractedShape::Geometry {
+                shape,
+                shape_to_elem,
+                ..
+            } = extract_element_shape(child_el, child_tag, ref_w, ref_h)?
+            else {
+                return None;
+            };
+            let clip_rule = style_fill_rule_to_tiny(child_style.get_inherited_svg().clip_rule);
+            single_child = Some((shape, child_ts.pre_concat(shape_to_elem), clip_rule));
+        }
+
+        let (child_shape, child_transform, clip_rule) = single_child?;
+        self.clip_paths.entry(id).or_insert(ParsedClipPathDef {
+            units,
+            transform,
+            child_shape,
+            child_transform,
+            clip_rule,
+        });
+        Some(())
+    }
+
+    fn collect_draw_items(
+        &mut self,
+        no_gc: &NoGC,
+        parent: &Node,
+        parent_ts: TinyTransform,
+        parent_opacity: f32,
+    ) -> Option<()> {
+        for child in parent.children_unrooted(no_gc) {
+            let Some(el) = child.downcast::<Element>() else {
+                continue;
+            };
+            let tag = el.local_name().as_ref();
+            if matches!(
+                tag,
+                "defs" | "linearGradient" | "radialGradient" | "stop" | "clipPath" | "title" |
+                    "desc" | "metadata"
+            ) {
+                continue;
+            }
+
+            let style = el.style_without_reflow()?;
+            if style.get_box().display.is_none() {
+                continue;
+            }
+            if !style.get_box().transform.0.is_empty() {
+                return None;
+            }
+            let effects = style.get_effects();
+            if !effects.filter.0.is_empty() ||
+                effects.mix_blend_mode != ComputedMixBlendMode::Normal
+            {
+                return None;
+            }
+            if style.get_svg().clip_path != ComputedClipPath::None {
+                return None;
+            }
+            if element_has_unsupported_svg_attrs(el) {
+                return None;
+            }
+
+            let (elem_ts, clip_path_attr) = {
+                let attrs = el.attrs().borrow();
+                let mut ts = TinyTransform::identity();
+                let mut cp: Option<String> = None;
+                for attr in attrs.iter() {
+                    if attr.namespace() != &ns!() {
+                        continue;
+                    }
+                    match attr.local_name().as_ref() {
+                        "transform" => {
+                            ts = parse_svg_transform_attr(&attr.value())?;
+                        },
+                        "clip-path" => {
+                            let val = attr.value();
+                            let trimmed = val.trim();
+                            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+                                cp = Some(trimmed.to_owned());
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                (ts, cp)
+            };
+            if !elem_ts.is_valid() {
+                continue;
+            }
+
+            let elem_opacity = effects.opacity.clamp(0.0, 1.0);
+            if elem_opacity == 0.0 {
+                continue;
+            }
+
+            if tag == "g" {
+                if clip_path_attr.is_some() {
+                    return None;
+                }
+                let items_before = self.items.len();
+                let next_ts = parent_ts.pre_concat(elem_ts);
+                self.collect_draw_items(no_gc, &child, next_ts, parent_opacity * elem_opacity)?;
+                // Group opacity < 1.0 with multiple rendered descendants requires isolated
+                // group compositing per SVG 2 spec -> fall back to `resvg`.
+                if elem_opacity < 1.0 && self.items.len().saturating_sub(items_before) > 1 {
+                    return None;
+                }
+                continue;
+            }
+
+            if style.get_inherited_box().visibility != Visibility::Visible {
+                continue;
+            }
+            let inherited_svg = style.get_inherited_svg();
+            if inherited_svg.stroke.kind != SVGPaintKind::None {
+                return None;
+            }
+            if matches!(inherited_svg.fill.kind, SVGPaintKind::None) {
+                continue;
+            }
+
+            let fill_opacity = match inherited_svg.fill_opacity {
+                SVGOpacity::Opacity(v) => v.clamp(0.0, 1.0),
+                SVGOpacity::ContextFillOpacity | SVGOpacity::ContextStrokeOpacity => return None,
+            };
+            if fill_opacity == 0.0 {
+                continue;
+            }
+
+            let ExtractedShape::Geometry {
+                mut shape,
+                mut shape_to_elem,
+                elem_bbox,
+                is_unrounded_rect,
+            } = extract_element_shape(el, tag, self.vb_w, self.vb_h)?
+            else {
+                continue;
+            };
+
+            let mut fill_rule = style_fill_rule_to_tiny(inherited_svg.fill_rule);
+            let mut item_clip: Option<InlineSvgClip> = None;
+
+            if let Some(cp_raw) = clip_path_attr {
+                let cp_id = parse_url_fragment(&cp_raw)?;
+                let cp = self.clip_paths.get(cp_id)?.clone();
+                let cp_local = cp.transform.pre_concat(cp.child_transform);
+                let mut collapsed = false;
+
+                if is_unrounded_rect &&
+                    cp.units == SvgUnits::ObjectBoundingBox &&
+                    let Some(cp_obb_bbox) = transform_rect_bbox(cp.child_shape.bounds, cp_local) &&
+                    cp_obb_bbox.left() >= -1e-5 &&
+                    cp_obb_bbox.top() >= -1e-5 &&
+                    cp_obb_bbox.right() <= 1.0 + 1e-5 &&
+                    cp_obb_bbox.bottom() <= 1.0 + 1e-5 &&
+                    let Some(nz_rect) = elem_bbox.to_non_zero_rect()
+                {
+                    let clip_to_rect = TinyTransform::from_bbox(nz_rect).pre_concat(cp_local);
+                    if clip_to_rect.invert().is_some() {
+                        shape = cp.child_shape.clone();
+                        shape_to_elem = clip_to_rect;
+                        fill_rule = cp.clip_rule;
+                        collapsed = true;
+                    }
+                }
+
+                if !collapsed {
+                    let clip_to_elem = match cp.units {
+                        SvgUnits::ObjectBoundingBox => {
+                            let nz_bbox = elem_bbox.to_non_zero_rect()?;
+                            TinyTransform::from_bbox(nz_bbox).pre_concat(cp_local)
+                        },
+                        SvgUnits::UserSpaceOnUse => cp_local,
+                    };
+                    let clip_to_shape = shape_to_elem.invert()?.pre_concat(clip_to_elem);
+                    let clip_shape_idx = self.intern_shape(cp.child_shape);
+                    item_clip = Some(InlineSvgClip::Path {
+                        shape_index: clip_shape_idx,
+                        clip_to_local: clip_to_shape,
+                        fill_rule: cp.clip_rule,
+                    });
+                }
+            }
+
+            let fill = self.resolve_fill_paint(
+                &inherited_svg.fill,
+                &style.slow_clone_color(),
+                fill_opacity,
+                elem_bbox,
+                shape_to_elem,
+            )?;
+            let Some(fill) = fill else {
+                continue;
+            };
+
+            let item_ts = parent_ts.pre_concat(elem_ts).pre_concat(shape_to_elem);
+            if !item_ts.is_valid() {
+                continue;
+            }
+            let viewport_bbox = transform_rect_bbox(shape.bounds, item_ts)?;
+            let shape_index = self.intern_shape(shape);
+            self.content_bbox = union_rect(self.content_bbox, viewport_bbox);
+            self.items.push(InlineSvgDrawItem {
+                shape_index,
+                transform: item_ts,
+                fill,
+                fill_rule,
+                opacity: (parent_opacity * elem_opacity).clamp(0.0, 1.0),
+                viewport_bbox,
+                clip: item_clip,
+            });
+        }
+
+        Some(())
+    }
+
+    /// Returns `Some(Some(fill))` on success, `Some(None)` if the paint produces no output,
+    /// or `None` if an unsupported paint server requires falling back to `resvg`.
+    fn resolve_fill_paint(
+        &self,
+        paint: &ComputedSVGPaint,
+        current_color: &AbsoluteColor,
+        fill_opacity: f32,
+        elem_bbox: TinyRect,
+        shape_to_elem: TinyTransform,
+    ) -> Option<Option<InlineSvgFill>> {
+        match &paint.kind {
+            SVGPaintKind::None => Some(None),
+            SVGPaintKind::Color(c) => {
+                let abs = c.resolve_to_absolute(current_color);
+                Some(Some(InlineSvgFill::Solid(abs_color_to_rgba_f32(
+                    &abs,
+                    fill_opacity,
+                ))))
+            },
+            SVGPaintKind::PaintServer(url) => {
+                let frag = url.url().and_then(|u| u.fragment())?;
+                let Some(grad) = self.gradients.get(frag) else {
+                    return match &paint.fallback {
+                        SVGPaintFallback::Color(c) => {
+                            let abs = c.resolve_to_absolute(current_color);
+                            Some(Some(InlineSvgFill::Solid(abs_color_to_rgba_f32(
+                                &abs,
+                                fill_opacity,
+                            ))))
+                        },
+                        SVGPaintFallback::None => Some(None),
+                        SVGPaintFallback::Unset => None,
+                    };
+                };
+
+                if grad.stops_len == 0 {
+                    return Some(None);
+                }
+                if grad.stops_len == 1 {
+                    let stop = self.gradient_stops[grad.stops_start as usize];
+                    let mut rgba = stop.color;
+                    rgba[3] = (rgba[3] * fill_opacity).clamp(0.0, 1.0);
+                    return Some(Some(InlineSvgFill::Solid(rgba)));
+                }
+
+                let grad_to_elem = match grad.units {
+                    SvgUnits::ObjectBoundingBox => {
+                        let Some(nz) = elem_bbox.to_non_zero_rect() else {
+                            return Some(None);
+                        };
+                        TinyTransform::from_bbox(nz).pre_concat(grad.transform)
+                    },
+                    SvgUnits::UserSpaceOnUse => grad.transform,
+                };
+                let grad_to_shape = shape_to_elem.invert()?.pre_concat(grad_to_elem);
+                if grad_to_shape.invert().is_none() {
+                    return Some(None);
+                }
+
+                match grad.kind {
+                    ParsedGradientKind::Linear { x1, y1, x2, y2 } => {
+                        let p0 = [x1, y1];
+                        let p1 = [x2, y2];
+                        let Some((g_local, g_off)) =
+                            compute_linear_gradient_affine(p0, p1, grad_to_shape)
+                        else {
+                            // Degenerate zero-length linear gradient renders as last stop (Pad)
+                            // or falls back for Repeat/Reflect.
+                            if grad.spread_method == SpreadMode::Pad {
+                                let last = self.gradient_stops
+                                    [(grad.stops_start + grad.stops_len - 1) as usize];
+                                let mut rgba = last.color;
+                                rgba[3] = (rgba[3] * fill_opacity).clamp(0.0, 1.0);
+                                return Some(Some(InlineSvgFill::Solid(rgba)));
+                            }
+                            return None;
+                        };
+                        Some(Some(InlineSvgFill::LinearGradient {
+                            p0,
+                            p1,
+                            gradient_to_local: grad_to_shape,
+                            g_local,
+                            g_off,
+                            stops_start: grad.stops_start,
+                            stops_len: grad.stops_len,
+                            spread_method: grad.spread_method,
+                            opacity: fill_opacity,
+                        }))
+                    },
+                    ParsedGradientKind::Radial {
+                        cx,
+                        cy,
+                        r,
+                        fx,
+                        fy,
+                        fr,
+                    } => {
+                        if r <= 0.0 {
+                            let last = self.gradient_stops
+                                [(grad.stops_start + grad.stops_len - 1) as usize];
+                            let mut rgba = last.color;
+                            rgba[3] = (rgba[3] * fill_opacity).clamp(0.0, 1.0);
+                            return Some(Some(InlineSvgFill::Solid(rgba)));
+                        }
+                        Some(Some(InlineSvgFill::RadialGradient {
+                            fx,
+                            fy,
+                            fr,
+                            cx,
+                            cy,
+                            r,
+                            gradient_to_local: grad_to_shape,
+                            stops_start: grad.stops_start,
+                            stops_len: grad.stops_len,
+                            spread_method: grad.spread_method,
+                            opacity: fill_opacity,
+                        }))
+                    },
+                }
+            },
+            SVGPaintKind::ContextFill | SVGPaintKind::ContextStroke => None,
+        }
+    }
+}
+
+impl SVGSVGElement {
+    /// Attempt to extract a compact [`InlineSvgScene`] directly from the live SVG DOM without
+    /// XML serialization, `roxmltree`, or `usvg::Tree::from_xmltree`.
+    ///
+    /// Returns `Some((scene, synthetic_width, synthetic_height))` when the entire SVG subtree
+    /// uses strictly supported features, or `None` to fall back seamlessly to the full XML +
+    /// `resvg` pipeline.
+    fn try_extract_fast_scene(
+        &self,
+        no_gc: &NoGC,
+        root_layout_content_size: Option<(f32, f32)>,
+    ) -> Option<(InlineSvgScene, Option<f32>, Option<f32>)> {
+        let root_node = self.upcast::<Node>();
+        let root_el = self.upcast::<Element>();
+        let root_style = root_el.style_without_reflow()?;
+        if root_style.get_box().display.is_none() ||
+            !root_style.get_box().transform.0.is_empty() ||
+            !root_style.get_effects().filter.0.is_empty() ||
+            root_style.get_effects().mix_blend_mode != ComputedMixBlendMode::Normal ||
+            root_style.get_svg().clip_path != ComputedClipPath::None ||
+            element_has_unsupported_svg_attrs(root_el)
+        {
+            return None;
+        }
+
+        let mut width_attr: Option<String> = None;
+        let mut height_attr: Option<String> = None;
+        let mut viewbox_attr: Option<String> = None;
+        let mut aspect_attr: Option<String> = None;
+        let mut root_extra_ts = TinyTransform::identity();
+
+        {
+            let attrs = root_el.attrs().borrow();
+            for attr in attrs.iter() {
+                if attr.namespace() != &ns!() {
+                    continue;
+                }
+                match attr.local_name().as_ref() {
+                    "width" => width_attr = Some((**attr.value()).to_owned()),
+                    "height" => height_attr = Some((**attr.value()).to_owned()),
+                    "viewBox" => viewbox_attr = Some((**attr.value()).to_owned()),
+                    "preserveAspectRatio" => aspect_attr = Some((**attr.value()).to_owned()),
+                    "transform" => {
+                        root_extra_ts = parse_svg_transform_attr(&attr.value())?;
+                    },
+                    "clip-path" => {
+                        let v = attr.value();
+                        if !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("none") {
+                            return None;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        // Compute synthetic width/height matching `collect_computed_svg_style_decls` when
+        // root `<svg>` has no `viewBox` and lacks `width`/`height` attributes.
+        let mut synthetic_width: Option<f32> = None;
+        let mut synthetic_height: Option<f32> = None;
+        if viewbox_attr.is_none() {
+            let position = root_style.get_position();
+            if width_attr.is_none() {
+                if let GenericSize::LengthPercentage(ref lp) = position.width &&
+                    let UnpackedLengthPercentage::Length(len) = lp.0.unpack() &&
+                    len.px().is_finite() &&
+                    len.px() > 0.0
+                {
+                    synthetic_width = Some(len.px());
+                } else if let Some((w, _)) = root_layout_content_size &&
+                    w.is_finite() &&
+                    w > 0.0
+                {
+                    synthetic_width = Some(w);
+                }
+            }
+            if height_attr.is_none() {
+                if let GenericSize::LengthPercentage(ref lp) = position.height &&
+                    let UnpackedLengthPercentage::Length(len) = lp.0.unpack() &&
+                    len.px().is_finite() &&
+                    len.px() > 0.0
+                {
+                    synthetic_height = Some(len.px());
+                } else if let Some((_, h)) = root_layout_content_size &&
+                    h.is_finite() &&
+                    h > 0.0
+                {
+                    synthetic_height = Some(h);
+                }
+            }
+        }
+
+        let vp_w = match width_attr.as_deref() {
+            Some(v) => parse_svg_abs_length_px(v)?,
+            None => synthetic_width?,
+        };
+        let vp_h = match height_attr.as_deref() {
+            Some(v) => parse_svg_abs_length_px(v)?,
+            None => synthetic_height?,
+        };
+        if !vp_w.is_finite() || !vp_h.is_finite() || vp_w <= 0.0 || vp_h <= 0.0 {
+            return None;
+        }
+
+        let (vb_w, vb_h, viewbox_ts) = if let Some(ref vb_raw) = viewbox_attr {
+            let (vb, ts) = parse_viewbox_and_aspect(vb_raw, aspect_attr.as_deref(), vp_w, vp_h)?;
+            (vb[2], vb[3], ts)
+        } else {
+            (vp_w, vp_h, TinyTransform::identity())
+        };
+        let root_transform = root_extra_ts.pre_concat(viewbox_ts);
+        if !root_transform.is_valid() {
+            return None;
+        }
+
+        let mut extract = FastSvgExtractContext {
+            vb_w,
+            vb_h,
+            gradients: FxHashMap::default(),
+            clip_paths: FxHashMap::default(),
+            gradient_stops: Vec::new(),
+            shapes: Vec::new(),
+            shape_index_map: FxHashMap::default(),
+            items: Vec::new(),
+            content_bbox: None,
+        };
+
+        extract.index_definitions(no_gc, root_node)?;
+        extract.collect_draw_items(no_gc, root_node, root_transform, 1.0)?;
+
+        Some((
+            InlineSvgScene {
+                viewport_size: [vp_w, vp_h],
+                root_transform,
+                background: None,
+                shapes: extract.shapes,
+                gradient_stops: extract.gradient_stops,
+                items: extract.items,
+                content_bbox: extract.content_bbox,
+            },
+            synthetic_width,
+            synthetic_height,
+        ))
+    }
+
+    /// Release any active GPU `CanvasPaintThread` swap-chain target, retiring VRAM cleanly.
+    fn release_gpu_svg_target(&self) {
+        let mut state = self.gpu_svg_state.borrow_mut();
+        if matches!(*state, SvgGpuState::Active { .. }) {
+            // Replacing `Active` runs `Drop for SvgGpuState`, sending `CanvasCommand::Destroy`.
+            *state = SvgGpuState::Unprobed;
+        }
+    }
+
+    /// Attempt to render `scene` on the hardware GPU instanced `SvgGlRenderer` via
+    /// `CanvasPaintThread`, publishing zero-copy `ExternalImage` updates onto `ImageCache`'s
+    /// persistent `ImageKey` synchronized with `rendering_epoch`.
+    fn try_render_scene_gpu(
+        &self,
+        owner_window: &crate::dom::window::Window,
+        scene: &InlineSvgScene,
+        rendering_epoch: Option<Epoch>,
+    ) -> Option<ImageKey> {
+        const GPU_SVG_MAX_UNIQUE_SHAPES: usize = 64;
+        const GPU_SVG_MAX_DEVICE_DIM: f32 = 384.0;
+
+        let min_items = if force_gpu_svg_env() { 1 } else { 16 };
+        if scene.items.len() < min_items || owner_window.is_svg_gpu_unavailable() {
+            if scene.items.len() < min_items {
+                self.release_gpu_svg_target();
+            }
+            return None;
+        }
+        if matches!(*self.gpu_svg_state.borrow(), SvgGpuState::Unavailable) {
+            return None;
+        }
+
+        // Claim the established persistent `ImageKey` and DPR-scaled `DeviceIntSize` from
+        // `ImageCache` (returns `None` if layout hasn't supplied a size yet or a CPU raster
+        // job is still in flight).
+        let (image_key, device_size) = owner_window
+            .image_cache()
+            .claim_inline_svg_for_gpu(self.uuid.get())?;
+        let target_w = u32::try_from(device_size.width).ok()?;
+        let target_h = u32::try_from(device_size.height).ok()?;
+        if target_w == 0 || target_h == 0 {
+            return None;
+        }
+        let target_size = Size2D::new(target_w, target_h);
+
+        // Quick eligibility pre-check before probing/allocating a GL swap-chain target.
+        let vw = scene.viewport_size[0];
+        let vh = scene.viewport_size[1];
+        if !vw.is_finite() || !vh.is_finite() || vw <= 0.0 || vh <= 0.0 {
+            self.release_gpu_svg_target();
+            return None;
+        }
+        let scale_x = target_w as f32 / vw;
+        let scale_y = target_h as f32 / vh;
+
+        let mut unique_shapes: FxHashSet<(u64, u8)> = FxHashSet::default();
+        let mut gpu_items = Vec::with_capacity(scene.items.len());
+        let mut shapes_to_encode: Vec<(usize, u8)> = Vec::new();
+
+        for item in &scene.items {
+            if item.clip.is_some() {
+                self.release_gpu_svg_target();
+                return None;
+            }
+            let dev_w = item.viewport_bbox.width() * scale_x;
+            let dev_h = item.viewport_bbox.height() * scale_y;
+            if !dev_w.is_finite() ||
+                !dev_h.is_finite() ||
+                dev_w > GPU_SVG_MAX_DEVICE_DIM ||
+                dev_h > GPU_SVG_MAX_DEVICE_DIM
+            {
+                self.release_gpu_svg_target();
+                return None;
+            }
+            let shape = scene.shapes.get(item.shape_index as usize)?;
+            let fill_rule_u8 = match item.fill_rule {
+                TinyFillRule::Winding => 0u8,
+                TinyFillRule::EvenOdd => 1u8,
+            };
+            let shape_key = (shape.id.0, fill_rule_u8);
+            if unique_shapes.insert(shape_key) {
+                if unique_shapes.len() > GPU_SVG_MAX_UNIQUE_SHAPES {
+                    self.release_gpu_svg_target();
+                    return None;
+                }
+                shapes_to_encode.push((item.shape_index as usize, fill_rule_u8));
+            }
+
+            let (g_local, g_off, spread_mode, color0, color1, opacity) = match &item.fill {
+                InlineSvgFill::Solid(rgba) => {
+                    let premul = premultiply_rgba(*rgba);
+                    ([0.0, 0.0], 0.0, 0u8, premul, premul, item.opacity)
+                },
+                InlineSvgFill::LinearGradient {
+                    g_local,
+                    g_off,
+                    stops_start,
+                    stops_len,
+                    spread_method,
+                    opacity: fill_opacity,
+                    ..
+                } => {
+                    let stops = scene.stops_slice(*stops_start, *stops_len);
+                    match stops.len() {
+                        0 => continue,
+                        1 => {
+                            let premul = premultiply_rgba(stops[0].color);
+                            (
+                                [0.0, 0.0],
+                                0.0,
+                                0u8,
+                                premul,
+                                premul,
+                                (item.opacity * *fill_opacity).clamp(0.0, 1.0),
+                            )
+                        },
+                        2 => {
+                            let s0 = stops[0];
+                            let s1 = stops[1];
+                            let spread_u8 = match spread_method {
+                                SpreadMode::Pad => 0u8,
+                                SpreadMode::Reflect => 1u8,
+                                SpreadMode::Repeat => 2u8,
+                            };
+                            if spread_u8 != 0 && (s0.offset > 1e-5 || s1.offset < 1.0 - 1e-5) {
+                                // Sub-range Repeat/Reflect gradients require >2 stop intervals.
+                                self.release_gpu_svg_target();
+                                return None;
+                            }
+                            let eff_opacity = (item.opacity * *fill_opacity).clamp(0.0, 1.0);
+                            let span = s1.offset - s0.offset;
+                            if span <= 1e-6 {
+                                let premul = premultiply_rgba(s1.color);
+                                ([0.0, 0.0], 0.0, 0u8, premul, premul, eff_opacity)
+                            } else {
+                                let inv_span = 1.0 / span;
+                                let adj_g = [g_local[0] * inv_span, g_local[1] * inv_span];
+                                let adj_off = (*g_off - s0.offset) * inv_span;
+                                (
+                                    adj_g,
+                                    adj_off,
+                                    spread_u8,
+                                    premultiply_rgba(s0.color),
+                                    premultiply_rgba(s1.color),
+                                    eff_opacity,
+                                )
+                            }
+                        },
+                        _ => {
+                            // 3+ stop gradients stay on Phase 3B CPU vector rasterizer.
+                            self.release_gpu_svg_target();
+                            return None;
+                        },
+                    }
+                },
+                InlineSvgFill::RadialGradient { .. } => {
+                    self.release_gpu_svg_target();
+                    return None;
+                },
+            };
+
+            let b = shape.bounds;
+            let ts = item.transform;
+            gpu_items.push(GpuSvgDrawItem {
+                shape_id: shape.id.0,
+                fill_rule: fill_rule_u8,
+                spread_mode,
+                shape_bounds: [b.left(), b.top(), b.right(), b.bottom()],
+                transform: [ts.sx, ts.ky, ts.kx, ts.sy, ts.tx, ts.ty],
+                g_local,
+                g_off,
+                color0,
+                color1,
+                opacity,
+            });
+        }
+
+        // Lazily acquire a GPU `SvgGlTarget` on `CanvasPaintThread` via the existing
+        // `CreateCanvasPaintThread` constellation handshake.
+        let mut state = self.gpu_svg_state.borrow_mut();
+        if matches!(*state, SvgGpuState::Unprobed) {
+            let global = owner_window.as_global_scope();
+            let (create_tx, create_rx) =
+                profile_traits::generic_channel::channel(global.time_profiler_chan().clone())?;
+            if global
+                .script_to_constellation_chan()
+                .send(ScriptToConstellationMessage::CreateCanvasPaintThread(
+                    Size2D::new(1, 1),
+                    create_tx,
+                ))
+                .is_err()
+            {
+                *state = SvgGpuState::Unavailable;
+                owner_window.set_svg_gpu_unavailable();
+                return None;
+            }
+            let Some((canvas_sender, canvas_id)) = create_rx.recv().ok().flatten() else {
+                *state = SvgGpuState::Unavailable;
+                owner_window.set_svg_gpu_unavailable();
+                return None;
+            };
+            let (init_tx, init_rx) = generic_channel::channel()?;
+            if canvas_sender
+                .send((canvas_id, CanvasCommand::InitSvgGpuTarget(init_tx)))
+                .is_err() ||
+                !init_rx.recv().unwrap_or(false)
+            {
+                *state = SvgGpuState::Unavailable;
+                owner_window.set_svg_gpu_unavailable();
+                return None;
+            }
+            *state = SvgGpuState::Active {
+                sender: canvas_sender,
+                canvas_id,
+                uploaded_shapes: FxHashSet::default(),
+            };
+        }
+
+        let SvgGpuState::Active {
+            sender,
+            canvas_id,
+            uploaded_shapes,
+        } = &mut *state
+        else {
+            return None;
+        };
+
+        let mut new_shapes = Vec::new();
+        for (shape_idx, fill_rule_u8) in shapes_to_encode {
+            let shape = &scene.shapes[shape_idx];
+            let key = (shape.id.0, fill_rule_u8);
+            if uploaded_shapes.insert(key) {
+                new_shapes.push(encode_gpu_svg_shape(shape, fill_rule_u8));
+            }
+        }
+
+        let gpu_scene = GpuSvgScene {
+            viewport_size: scene.viewport_size,
+            background: scene.background,
+            new_shapes,
+            items: gpu_items,
+        };
+        if sender
+            .send((
+                *canvas_id,
+                CanvasCommand::RenderInlineSvg {
+                    image_key,
+                    target_size,
+                    scene: gpu_scene,
+                    canvas_epoch: rendering_epoch,
+                },
+            ))
+            .is_err()
+        {
+            *state = SvgGpuState::Unprobed;
+            return None;
+        }
+        Some(image_key)
+    }
+}
+
+fn force_gpu_svg_env() -> bool {
+    static FORCE: OnceLock<bool> = OnceLock::new();
+    *FORCE.get_or_init(|| {
+        std::env::var("ASTRALIS_FORCE_GPU_SVG")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+#[inline]
+fn premultiply_rgba(rgba: [f32; 4]) -> [f32; 4] {
+    let a = rgba[3].clamp(0.0, 1.0);
+    [
+        rgba[0].clamp(0.0, 1.0) * a,
+        rgba[1].clamp(0.0, 1.0) * a,
+        rgba[2].clamp(0.0, 1.0) * a,
+        a,
+    ]
+}
+
+fn encode_gpu_svg_shape(shape: &InlineSvgShape, fill_rule: u8) -> GpuSvgShape {
+    let mut verbs = Vec::new();
+    let mut coords = Vec::new();
+    for seg in shape.path.segments() {
+        match seg {
+            TinyPathSegment::MoveTo(p) => {
+                verbs.push(0);
+                coords.extend_from_slice(&[p.x, p.y]);
+            },
+            TinyPathSegment::LineTo(p) => {
+                verbs.push(1);
+                coords.extend_from_slice(&[p.x, p.y]);
+            },
+            TinyPathSegment::QuadTo(p1, p) => {
+                verbs.push(2);
+                coords.extend_from_slice(&[p1.x, p1.y, p.x, p.y]);
+            },
+            TinyPathSegment::CubicTo(p1, p2, p) => {
+                verbs.push(3);
+                coords.extend_from_slice(&[p1.x, p1.y, p2.x, p2.y, p.x, p.y]);
+            },
+            TinyPathSegment::Close => verbs.push(4),
+        }
+    }
+    let b = shape.bounds;
+    GpuSvgShape {
+        id: shape.id.0,
+        fill_rule,
+        bounds: [b.left(), b.top(), b.right(), b.bottom()],
+        verbs,
+        coords,
     }
 }

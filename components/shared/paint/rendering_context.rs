@@ -818,6 +818,8 @@ impl OffscreenRenderingContext {
         unsafe {
             gl.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(source_framebuffer_id));
             gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, target_framebuffer_id);
+            gl.disable(gl::SCISSOR_TEST);
+            gl.color_mask(true, true, true, true);
 
             gl.blit_framebuffer(
                 source_rect.origin.x,

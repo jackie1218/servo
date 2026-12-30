@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
@@ -1135,11 +1136,15 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
             }
         }
 
+        // `vello_common::flatten::stroke` computes flattening tolerance as
+        // `0.25 / max(|m11|, |m22|, 1.0)` before calling `kurbo::stroke_with`.
+        let stroke_tol = 0.25 / transform.m11.abs().max(transform.m22.abs()).max(1.0);
+        let sanitized = sanitize_collinear_degenerate_beziers(path.as_bez_path(), stroke_tol);
         self.with_composition(composition_options.composition_operation, |self_| {
             self_.ctx.set_transform(transform.cast().into());
             self_.ctx.set_paint(paint(style, composition_options.alpha));
             self_.ctx.set_stroke(line_options.convert());
-            self_.ctx.stroke_path(path.as_bez_path());
+            self_.ctx.stroke_path(sanitized.as_ref());
             self_.has_scene_draws = true;
         })
     }
@@ -1396,6 +1401,344 @@ fn push_round_semicircle_cap(
         kurbo::Point::new(mid_x - ux + kvx, mid_y - uy + kvy),
         kurbo::Point::new(mid_x - ux, mid_y - uy),
     ));
+}
+
+/// Solve `c0 + c1*t + c2*t^2 = 0` for real roots in ascending order, mirroring
+/// `kurbo::common::solve_quadratic`.
+fn solve_quadratic_roots(c0: f64, c1: f64, c2: f64) -> ([f64; 2], usize) {
+    let mut out = [0.0; 2];
+    let sc0 = c0 * c2.recip();
+    let sc1 = c1 * c2.recip();
+    if !sc0.is_finite() || !sc1.is_finite() {
+        let root = -c0 / c1;
+        if root.is_finite() {
+            out[0] = root;
+            return (out, 1);
+        }
+        return (out, 0);
+    }
+    let arg = sc1 * sc1 - 4.0 * sc0;
+    let root1 = if !arg.is_finite() {
+        -sc1
+    } else if arg < 0.0 {
+        return (out, 0);
+    } else if arg == 0.0 {
+        out[0] = -0.5 * sc1;
+        return (out, 1);
+    } else {
+        -0.5 * (sc1 + arg.sqrt().copysign(sc1))
+    };
+    let root2 = sc0 / root1;
+    if root2.is_finite() {
+        if root2 > root1 {
+            out[0] = root1;
+            out[1] = root2;
+        } else {
+            out[0] = root2;
+            out[1] = root1;
+        }
+        (out, 2)
+    } else {
+        out[0] = root1;
+        (out, 1)
+    }
+}
+
+/// Robust endpoint tangents for a cubic Bézier matching `kurbo::PathSeg::Cubic::tangents`.
+#[inline]
+fn cubic_endpoint_tangents(c: kurbo::CubicBez) -> (kurbo::Vec2, kurbo::Vec2) {
+    const EPS: f64 = 1e-12;
+    let d01 = c.p1 - c.p0;
+    let d0 = if d01.hypot2() > EPS {
+        d01
+    } else {
+        let d02 = c.p2 - c.p0;
+        if d02.hypot2() > EPS {
+            d02
+        } else {
+            c.p3 - c.p0
+        }
+    };
+    let d23 = c.p3 - c.p2;
+    let d1 = if d23.hypot2() > EPS {
+        d23
+    } else {
+        let d13 = c.p3 - c.p1;
+        if d13.hypot2() > EPS {
+            d13
+        } else {
+            c.p3 - c.p0
+        }
+    };
+    (d0, d1)
+}
+
+/// Inspect a cubic Bézier (or raised quadratic) for the `kurbo::stroke::do_linear` zero-tangent
+/// `NaN` hazard (e.g. collinear `p = [a, b, a, b]` stationary inflections where `solve_quadratic`
+/// emits two nearly-identical roots around `t = 0.5` whose evaluated points coincide in `f64`,
+/// causing `tan = p(t2) - p(t1) == (0, 0)` -> `0.5 * width / 0.0 * 0.0 = NaN` and causing
+/// `vello_common::flatten` to drop the entire multi-segment stroked path).
+///
+/// Returns `None` if the curve is safe for `kurbo::stroke_with` as-is (preserving exact Nehab
+/// round turnaround caps on safe reversing collinear curves), or `Some((pts, count))` with up to
+/// 3 deduplicated `LineTo` endpoints covering the exact linear excursion without zero-length
+/// tangents.
+fn sanitize_collinear_cubic_if_hazardous(
+    c: kurbo::CubicBez,
+    tolerance: f64,
+) -> Option<([kurbo::Point; 3], usize)> {
+    let chord = c.p3 - c.p0;
+    let mut chord_ref = chord;
+    let mut chord_ref_hypot2 = chord_ref.hypot2();
+    let d01 = c.p1 - c.p0;
+    if d01.hypot2() > chord_ref_hypot2 {
+        chord_ref = d01;
+        chord_ref_hypot2 = chord_ref.hypot2();
+    }
+    let d23 = c.p3 - c.p2;
+    if d23.hypot2() > chord_ref_hypot2 {
+        chord_ref = d23;
+        chord_ref_hypot2 = chord_ref.hypot2();
+    }
+    if !(chord_ref_hypot2 > 0.0 && chord_ref_hypot2.is_finite()) {
+        return None;
+    }
+
+    let s0 = c.p0.to_vec2().dot(chord_ref);
+    let s1 = c.p1.to_vec2().dot(chord_ref);
+    let s2 = c.p2.to_vec2().dot(chord_ref);
+    let s3 = c.p3.to_vec2().dot(chord_ref);
+    const ENDPOINT_D: f64 = 0.01;
+    let maybe_cusp = s3 <= s0 ||
+        s1 > s2 ||
+        s1 < s0 + ENDPOINT_D * (s3 - s0) ||
+        s2 > s3 - ENDPOINT_D * (s3 - s0);
+    if !maybe_cusp {
+        return None;
+    }
+
+    // Use a slight safety margin (1.05x) around `kurbo`'s collinearity threshold so boundary
+    // floating-point differences never slip through into `do_linear`.
+    let x01 = d01.cross(chord_ref);
+    let x23 = d23.cross(chord_ref);
+    let x03 = chord.cross(chord_ref);
+    let tol = tolerance.max(1e-6) * 1.05;
+    let thresh = tol * tol * chord_ref_hypot2;
+    if !(x01 * x01 < thresh && x23 * x23 < thresh && x03 * x03 < thresh) {
+        return None;
+    }
+
+    let c0 = s1 - s0;
+    let c1 = 2.0 * s2 - 4.0 * s1 + 2.0 * s0;
+    let c2 = s3 - 3.0 * s2 + 3.0 * s1 - s0;
+    let (roots, root_count) = solve_quadratic_roots(c0, c1, c2);
+
+    let ref_vec = chord_ref / chord_ref_hypot2;
+    let ref_pt = c.p0.midpoint(c.p3) - 0.5 * (s0 + s3) * ref_vec;
+    let eval_pt = |t: f64| -> kurbo::Point {
+        let mt = 1.0 - t;
+        let z = mt * (mt * mt * s0 + 3.0 * t * (mt * s1 + t * s2)) + t * t * t * s3;
+        ref_pt + z * ref_vec
+    };
+
+    const ROOT_EPS: f64 = 1e-6;
+    let mut interior_roots = [0.0; 2];
+    let mut interior_count = 0usize;
+    for &t in &roots[..root_count] {
+        if t > ROOT_EPS && t < 1.0 - ROOT_EPS {
+            interior_roots[interior_count] = t;
+            interior_count += 1;
+        }
+    }
+
+    let mut raw_pts = [kurbo::Point::ZERO; 4];
+    let mut raw_len = 0usize;
+    raw_pts[raw_len] = c.p0;
+    raw_len += 1;
+    for &t in &interior_roots[..interior_count] {
+        raw_pts[raw_len] = eval_pt(t);
+        raw_len += 1;
+    }
+    raw_pts[raw_len] = c.p3;
+    raw_len += 1;
+
+    let mut hazardous = interior_count == 2 && (interior_roots[1] - interior_roots[0]).abs() < 1e-4;
+    if !hazardous {
+        for pair in raw_pts[..raw_len].windows(2) {
+            if (pair[1] - pair[0]).hypot2() <= 1e-12 {
+                hazardous = true;
+                break;
+            }
+        }
+    }
+    if !hazardous {
+        let (tan0, tan1) = cubic_endpoint_tangents(c);
+        if tan0.hypot2() <= 1e-12 || tan1.hypot2() <= 1e-12 {
+            hazardous = true;
+        }
+    }
+    if !hazardous {
+        return None;
+    }
+
+    // Deduplicate consecutive coincident waypoints (`<= 1e-6` px) and collapse monotonic
+    // stationary inflection points (`p = [a, b, a, b]`) into a single exact `LineTo(p3)`.
+    let mut dedup = [kurbo::Point::ZERO; 4];
+    dedup[0] = c.p0;
+    let mut dedup_len = 1usize;
+    for &pt in &raw_pts[1..raw_len] {
+        if (pt - dedup[dedup_len - 1]).hypot2() > 1e-12 {
+            dedup[dedup_len] = pt;
+            dedup_len += 1;
+        }
+    }
+    let mut out = [kurbo::Point::ZERO; 3];
+    let mut out_len = 0usize;
+    let mut prev = dedup[0];
+    let mut idx = 1usize;
+    while idx < dedup_len {
+        let pt = dedup[idx];
+        if idx + 1 < dedup_len {
+            let next = dedup[idx + 1];
+            if (pt - prev).dot(next - pt) > 0.0 {
+                idx += 1;
+                continue;
+            }
+        }
+        if (pt - prev).hypot2() > 1e-12 {
+            out[out_len] = pt;
+            out_len += 1;
+            prev = pt;
+        }
+        idx += 1;
+    }
+    Some((out, out_len))
+}
+
+/// Zero-allocation-on-clean-paths sanitizer for stroked paths that prevents
+/// `kurbo::stroke::do_linear` from emitting `NaN` on collinear degenerate cubics/quadratics.
+fn sanitize_collinear_degenerate_beziers(
+    path: &kurbo::BezPath,
+    tolerance: f64,
+) -> Cow<'_, kurbo::BezPath> {
+    let elements = path.elements();
+    let mut cur: Option<kurbo::Point> = None;
+    let mut subpath_start: Option<kurbo::Point> = None;
+    let mut needs_sanitize = false;
+    for &el in elements {
+        match el {
+            kurbo::PathEl::MoveTo(p) => {
+                subpath_start = Some(p);
+                cur = Some(p);
+            },
+            kurbo::PathEl::LineTo(p) => {
+                if subpath_start.is_none() {
+                    subpath_start = Some(p);
+                }
+                cur = Some(p);
+            },
+            kurbo::PathEl::QuadTo(p1, p2) => {
+                if let Some(p0) = cur &&
+                    (p1 != p0 || p2 != p0) &&
+                    sanitize_collinear_cubic_if_hazardous(
+                        kurbo::QuadBez::new(p0, p1, p2).raise(),
+                        tolerance,
+                    )
+                    .is_some()
+                {
+                    needs_sanitize = true;
+                    break;
+                }
+                cur = Some(p2);
+            },
+            kurbo::PathEl::CurveTo(p1, p2, p3) => {
+                if let Some(p0) = cur &&
+                    (p1 != p0 || p2 != p0 || p3 != p0) &&
+                    sanitize_collinear_cubic_if_hazardous(
+                        kurbo::CubicBez::new(p0, p1, p2, p3),
+                        tolerance,
+                    )
+                    .is_some()
+                {
+                    needs_sanitize = true;
+                    break;
+                }
+                cur = Some(p3);
+            },
+            kurbo::PathEl::ClosePath => {
+                cur = subpath_start;
+            },
+        }
+    }
+
+    if !needs_sanitize {
+        return Cow::Borrowed(path);
+    }
+
+    let mut out = kurbo::BezPath::with_capacity(elements.len() + 4);
+    let mut cur: Option<kurbo::Point> = None;
+    let mut subpath_start: Option<kurbo::Point> = None;
+    for &el in elements {
+        match el {
+            kurbo::PathEl::MoveTo(p) => {
+                subpath_start = Some(p);
+                cur = Some(p);
+                out.push(el);
+            },
+            kurbo::PathEl::LineTo(p) => {
+                if subpath_start.is_none() {
+                    subpath_start = Some(p);
+                }
+                cur = Some(p);
+                out.push(el);
+            },
+            kurbo::PathEl::QuadTo(p1, p2) => {
+                if let Some(p0) = cur &&
+                    (p1 != p0 || p2 != p0) &&
+                    let Some((pts, len)) = sanitize_collinear_cubic_if_hazardous(
+                        kurbo::QuadBez::new(p0, p1, p2).raise(),
+                        tolerance,
+                    )
+                {
+                    if len == 0 {
+                        out.push(kurbo::PathEl::LineTo(p2));
+                    } else {
+                        for &pt in &pts[..len] {
+                            out.push(kurbo::PathEl::LineTo(pt));
+                        }
+                    }
+                } else {
+                    out.push(el);
+                }
+                cur = Some(p2);
+            },
+            kurbo::PathEl::CurveTo(p1, p2, p3) => {
+                if let Some(p0) = cur &&
+                    (p1 != p0 || p2 != p0 || p3 != p0) &&
+                    let Some((pts, len)) = sanitize_collinear_cubic_if_hazardous(
+                        kurbo::CubicBez::new(p0, p1, p2, p3),
+                        tolerance,
+                    )
+                {
+                    if len == 0 {
+                        out.push(kurbo::PathEl::LineTo(p3));
+                    } else {
+                        for &pt in &pts[..len] {
+                            out.push(kurbo::PathEl::LineTo(pt));
+                        }
+                    }
+                } else {
+                    out.push(el);
+                }
+                cur = Some(p3);
+            },
+            kurbo::PathEl::ClosePath => {
+                cur = subpath_start;
+                out.push(el);
+            },
+        }
+    }
+    Cow::Owned(out)
 }
 
 fn build_stroked_circular_arc_path(
@@ -2004,5 +2347,127 @@ mod tests {
         assert_eq!(&ccw_px[(21 * 64 + 43) * 4..(21 * 64 + 43) * 4 + 4], &[255, 255, 255, 255]);
         // Opposite bottom-left quadrant: (21, 43) is empty.
         assert_eq!(&ccw_px[(43 * 64 + 21) * 4..(43 * 64 + 21) * 4 + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn stroke_collinear_degenerate_beziers_never_drop_on_nan() {
+        use std::borrow::Cow;
+
+        use super::sanitize_collinear_degenerate_beziers;
+
+        let white = AbsoluteColor::srgb_legacy(255, 255, 255, 1.0);
+        let comp = CompositionOptions {
+            alpha: 1.0,
+            composition_operation: CompositionOrBlending::Composition(
+                CompositionStyle::SourceOver,
+            ),
+        };
+        let make_opts = |width: f64| LineOptions {
+            width,
+            cap_style: LineCapStyle::Butt,
+            join_style: LineJoinStyle::Bevel,
+            miter_limit: 10.0,
+            dash: Vec::new(),
+            dash_offset: 0.0,
+        };
+
+        // 1. Clean non-collinear curve must stay zero-allocation (`Cow::Borrowed`).
+        let mut clean = Path::new();
+        clean.move_to(10.0, 10.0);
+        clean.bezier_curve_to(40.0, 80.0, 90.0, 10.0, 120.0, 60.0);
+        assert!(matches!(
+            sanitize_collinear_degenerate_beziers(clean.as_bez_path(), 0.25),
+            Cow::Borrowed(_)
+        ));
+
+        // 2. Multi-segment path containing MotionMark `Paths` stroke #6498's exact
+        //    `[a, b, a, b]` collinear double-root cubic followed by additional segments.
+        let mut inflect = Path::new();
+        inflect.move_to(83.33333333333333, 270.7317073170732);
+        inflect.bezier_curve_to(
+            38.888888888888886,
+            270.7317073170732,
+            83.33333333333333,
+            270.7317073170732,
+            38.888888888888886,
+            270.7317073170732,
+        );
+        inflect.line_to(83.33333333333333, 270.7317073170732);
+        inflect.quadratic_curve_to(38.888888888888886, 270.7317073170732, 50.0, 300.0);
+        inflect.line_to(72.22222222222223, 300.0);
+        assert!(matches!(
+            sanitize_collinear_degenerate_beziers(inflect.as_bez_path(), 0.25),
+            Cow::Owned(_)
+        ));
+
+        let mut target = VelloCPUDrawTarget::new(Size2D::new(300, 320));
+        target.stroke(
+            &inflect,
+            FillOrStrokeStyle::Color(white),
+            make_opts(6.0),
+            comp,
+            Transform2D::identity(),
+        );
+        let px = target.pixmap();
+        // Both the `[a, b, a, b]` cubic segment (`(60, 271)`) and trailing horizontal segment
+        // (`(62, 300)`) must render solid white rather than being wiped by `NaN`.
+        assert_eq!(&px[(271 * 300 + 60) * 4..(271 * 300 + 60) * 4 + 4], &[255, 255, 255, 255]);
+        assert_eq!(&px[(300 * 300 + 62) * 4..(300 * 300 + 62) * 4 + 4], &[255, 255, 255, 255]);
+
+        // Also verify with MotionMark's exact thin stroke width (~1.0087px).
+        let mut thin_target = VelloCPUDrawTarget::new(Size2D::new(300, 320));
+        thin_target.stroke(
+            &inflect,
+            FillOrStrokeStyle::Color(white),
+            make_opts(1.0087242676395778),
+            comp,
+            Transform2D::identity(),
+        );
+        let thin_ink = thin_target
+            .pixmap()
+            .chunks_exact(4)
+            .filter(|p| p[3] > 0)
+            .count();
+        assert!(
+            thin_ink > 50,
+            "thin [a,b,a,b] multi-segment stroke must not be dropped by NaN (ink={thin_ink})"
+        );
+
+        // 3. Collinear reversing cubic (`p0 == p3`) and collinear reversing quadratic must both
+        //    render their full turnaround excursion without dropping or truncating.
+        let mut rev_target = VelloCPUDrawTarget::new(Size2D::new(300, 200));
+        let mut rev_cubic = Path::new();
+        rev_cubic.move_to(260.0, 60.0);
+        rev_cubic.bezier_curve_to(110.0, 60.0, 185.0, 60.0, 260.0, 60.0);
+        rev_target.stroke(
+            &rev_cubic,
+            FillOrStrokeStyle::Color(white),
+            make_opts(6.0),
+            comp,
+            Transform2D::identity(),
+        );
+
+        let mut rev_quad = Path::new();
+        rev_quad.move_to(260.0, 140.0);
+        rev_quad.quadratic_curve_to(110.0, 140.0, 185.0, 140.0);
+        rev_target.stroke(
+            &rev_quad,
+            FillOrStrokeStyle::Color(white),
+            make_opts(6.0),
+            comp,
+            Transform2D::identity(),
+        );
+
+        let rev_px = rev_target.pixmap();
+        // Excursion midpoint of reversing cubic (`(210, 60)`) and excursion past `p2 = 185` on
+        // reversing quadratic (`(170, 140)`) must both be solid white.
+        assert_eq!(
+            &rev_px[(60 * 300 + 210) * 4..(60 * 300 + 210) * 4 + 4],
+            &[255, 255, 255, 255]
+        );
+        assert_eq!(
+            &rev_px[(140 * 300 + 170) * 4..(140 * 300 + 170) * 4 + 4],
+            &[255, 255, 255, 255]
+        );
     }
 }

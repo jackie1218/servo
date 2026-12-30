@@ -459,7 +459,9 @@ fn command_mutates_bitmap(cmd: &CanvasCommand, self_id: CanvasId) -> bool {
         CanvasCommand::GetImageData(..) |
         CanvasCommand::ClipPath(..) |
         CanvasCommand::PopClips(_) |
-        CanvasCommand::PutImageData(..) => false,
+        CanvasCommand::PutImageData(..) |
+        CanvasCommand::InitSvgGpuTarget(_) |
+        CanvasCommand::RenderInlineSvg { .. } => false,
         CanvasCommand::DrawImageInOther(target_id, ..) => *target_id == self_id,
         CanvasCommand::Recreate(_) |
         CanvasCommand::Destroy |

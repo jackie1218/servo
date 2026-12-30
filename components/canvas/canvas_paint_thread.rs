@@ -28,6 +28,7 @@ use crate::gl_backend::{
     Canvas2DSwapChains, GLBackendManager, GPU_DEMOTE_READBACK_THRESHOLD, SurfmanGLDrawTarget,
     should_use_gpu_for_canvas,
 };
+use crate::svg_gl_renderer::SvgGlTarget;
 use crate::vello_cpu_backend::{VelloCPUDrawTarget, is_multiprocess};
 
 struct CanvasEntry {
@@ -39,6 +40,7 @@ struct CanvasEntry {
 
 pub struct CanvasPaintThread {
     canvases: HashMap<CanvasId, CanvasEntry>,
+    svg_targets: HashMap<CanvasId, SvgGlTarget>,
     next_canvas_id: CanvasId,
     paint_api: CrossProcessPaintApi,
     gl_manager: GLBackendManager,
@@ -66,6 +68,7 @@ impl CanvasPaintThread {
         };
         CanvasPaintThread {
             canvases: HashMap::new(),
+            svg_targets: HashMap::new(),
             next_canvas_id: CanvasId(0),
             paint_api,
             gl_manager: GLBackendManager::new(
@@ -138,6 +141,7 @@ impl CanvasPaintThread {
                                 },
                                 Ok(ConstellationCanvasMsg::Exit(exit_sender)) => {
                                     canvas_paint_thread.canvases.clear();
+                                    canvas_paint_thread.svg_targets.clear();
                                     canvas_paint_thread.gl_manager.drain_pending_destroys();
                                     let _ = exit_sender.send(());
                                     break;
@@ -360,6 +364,7 @@ impl CanvasPaintThread {
             },
             CanvasCommand::Destroy => {
                 self.canvases.remove(&canvas_id);
+                self.svg_targets.remove(&canvas_id);
                 self.gl_manager.drain_pending_destroys();
             },
             CanvasCommand::SetImageKey(image_key) => {
@@ -594,6 +599,38 @@ impl CanvasPaintThread {
                 for command in commands {
                     self.process_command(canvas_id, command);
                 }
+            },
+            CanvasCommand::InitSvgGpuTarget(reply_sender) => {
+                let painter_id = self
+                    .canvases
+                    .remove(&canvas_id)
+                    .and_then(|entry| entry.painter_id);
+                let created = !self.force_cpu &&
+                    painter_id
+                        .and_then(|pid| {
+                            self.gl_manager
+                                .try_create_svg_target(pid, Size2D::new(1, 1))
+                        })
+                        .map(|target| {
+                            self.svg_targets.insert(canvas_id, target);
+                        })
+                        .is_some();
+                self.gl_manager.drain_pending_destroys();
+                let _ = reply_sender.send(created);
+            },
+            CanvasCommand::RenderInlineSvg {
+                image_key,
+                target_size,
+                scene,
+                canvas_epoch,
+            } => {
+                if let Some(target) = self.svg_targets.get_mut(&canvas_id) &&
+                    let Some((descriptor, data)) = target.render_and_present(target_size, &scene)
+                {
+                    self.paint_api
+                        .update_image(image_key, descriptor, data, canvas_epoch);
+                }
+                self.gl_manager.drain_pending_destroys();
             },
         }
     }

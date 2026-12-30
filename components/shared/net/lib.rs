@@ -66,6 +66,7 @@ pub mod quality;
 pub mod request;
 pub(crate) mod resource_fetch_timing;
 pub mod response;
+pub mod svg_scene;
 pub use resource_fetch_timing::{
     ConnectionTimingInfo, RedirectEndValue, RedirectStartValue, ResourceAttribute,
     ResourceFetchTiming, ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType,

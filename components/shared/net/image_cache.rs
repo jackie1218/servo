@@ -285,6 +285,28 @@ pub trait ImageCache: Sync + Send {
         false
     }
 
+    /// Asynchronously rasterize an already-extracted [`crate::svg_scene::InlineSvgScene`] on
+    /// the image cache worker pool and upload it in place to the existing persistent
+    /// `WebRenderImageKey` for `svg_id`, bypassing XML serialization, `roxmltree`, and
+    /// `usvg::Tree::from_xmltree`.
+    /// Returns `true` if `svg_id` already has an established persistent key and the update was
+    /// accepted; returns `false` if the caller should fall back to `insert_inline_svg`.
+    fn update_inline_svg_scene_in_place(
+        &self,
+        _svg_id: Uuid,
+        _scene: crate::svg_scene::InlineSvgScene,
+    ) -> bool {
+        false
+    }
+
+    /// If `svg_id` already has an established persistent `WebRenderImageKey` with an up-to-date
+    /// layout-authoritative `DeviceIntSize` and no CPU rasterization currently in flight,
+    /// clears any queued CPU updates and returns `Some((image_key, target_size))` so a GPU
+    /// SVG target can publish `ExternalImage` frames onto `image_key` without racing CPU workers.
+    fn claim_inline_svg_for_gpu(&self, _svg_id: Uuid) -> Option<(ImageKey, DeviceIntSize)> {
+        None
+    }
+
     /// Synchronously get the broken image icon for this [`ImageCache`]. This will
     /// allocate space for this icon and upload it to WebRender.
     fn get_broken_image_icon(&self) -> Option<Arc<RasterImage>>;

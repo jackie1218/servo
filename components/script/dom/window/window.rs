@@ -82,6 +82,7 @@ use selectors::Parser;
 use selectors::attr::CaseSensitivity;
 use selectors::parser::is_css2_pseudo_element;
 use servo_arc::Arc as ServoArc;
+use servo_base::Epoch;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::{self, GenericCallback, GenericSender};
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
@@ -109,7 +110,7 @@ use style::stylesheets::{Origin as StyleOrigin, UrlExtraData};
 use style_traits::CSSPixel;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
-use webrender_api::ExternalScrollId;
+use webrender_api::{ExternalScrollId, ImageKey};
 use webrender_api::units::{
     DeviceIntSize, DevicePixel, LayoutPixel, LayoutPoint, LayoutRect, LayoutSize,
 };
@@ -453,6 +454,10 @@ pub(crate) struct Window {
     /// reflows whose serialization is deferred until the next `ReflowGoal::UpdateTheRendering`.
     pending_svg_elements_for_serialization: DomRefCell<Vec<Dom<SVGSVGElement>>>,
 
+    /// Cached per-window flag set once probing `CanvasPaintThread` confirms hardware GL SVG
+    /// rendering is unavailable (so additional inline `<svg>` elements skip IPC probing).
+    svg_gpu_unavailable: Cell<bool>,
+
     /// Focused single-line `<input>` elements with a deferred horizontal caret scroll,
     /// flushed once right after `ReflowGoal::UpdateTheRendering` completes.
     pending_caret_scroll_inputs: DomRefCell<Vec<Dom<HTMLInputElement>>>,
@@ -660,6 +665,43 @@ impl Window {
     #[inline]
     pub(crate) fn has_pending_svg_serializations(&self) -> bool {
         !self.pending_svg_elements_for_serialization.borrow().is_empty()
+    }
+
+    /// Queue an already-serialized inline `<svg>` for in-place re-serialization/rasterization
+    /// on the next rendering update without marking its DOM node dirty for layout reflow.
+    pub(crate) fn queue_dirty_inline_svg(&self, svg: &SVGSVGElement) {
+        let mut pending = self.pending_svg_elements_for_serialization.borrow_mut();
+        if !pending.iter().any(|existing| &**existing == svg) {
+            pending.push(Dom::from_ref(svg));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_svg_gpu_unavailable(&self) -> bool {
+        self.svg_gpu_unavailable.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_svg_gpu_unavailable(&self) {
+        self.svg_gpu_unavailable.set(true);
+    }
+
+    /// Flush any dirty inline `<svg>` elements queued for in-place update during rendering.
+    /// Returns the `ImageKey`s rendered synchronously onto GPU `CanvasPaintThread` targets for
+    /// `rendering_epoch` so the caller can register them with `delay_new_frame_for_canvas`.
+    pub(crate) fn flush_dirty_inline_svgs(
+        &self,
+        cx: &mut JSContext,
+        rendering_epoch: Option<Epoch>,
+    ) -> Vec<ImageKey> {
+        if self.has_pending_svg_serializations() &&
+            !self.layout_blocked() &&
+            self.Document().is_fully_active()
+        {
+            self.flush_pending_svg_serializations(cx, Vec::new(), rendering_epoch)
+        } else {
+            Vec::new()
+        }
     }
 
     pub(crate) fn schedule_caret_scroll(&self, input: &HTMLInputElement) {
@@ -3110,9 +3152,6 @@ impl Window {
         };
 
         let Some(reflow_result) = self.layout.borrow_mut().reflow(reflow) else {
-            if is_update_the_rendering {
-                self.flush_pending_svg_serializations(cx, Vec::new());
-            }
             return Default::default();
         };
 
@@ -3127,11 +3166,9 @@ impl Window {
         self.handle_new_or_removed_web_fonts_post_reflow(cx, reflow_result.changed_web_fonts);
 
         self.handle_pending_images_post_reflow(
-            cx,
             reflow_result.pending_images,
             reflow_result.pending_rasterization_images,
             reflow_result.pending_svg_elements_for_serialization,
-            is_update_the_rendering,
         );
 
         if let Some(candidate) = reflow_result.lcp_candidate {
@@ -4270,11 +4307,9 @@ impl Window {
     #[expect(unsafe_code)]
     fn handle_pending_images_post_reflow(
         &self,
-        cx: &mut JSContext,
         pending_images: Vec<PendingImage>,
         pending_rasterization_images: Vec<PendingRasterizationImage>,
         pending_svg_element_for_serialization: Vec<UntrustedNodeAddress>,
-        is_update_the_rendering: bool,
     ) {
         let pipeline_id = self.pipeline_id();
         let image_cache = self.image_cache();
@@ -4334,9 +4369,7 @@ impl Window {
             }
         }
 
-        if is_update_the_rendering {
-            self.flush_pending_svg_serializations(cx, pending_svg_element_for_serialization);
-        } else if !pending_svg_element_for_serialization.is_empty() {
+        if !pending_svg_element_for_serialization.is_empty() {
             let mut deferred = self.pending_svg_elements_for_serialization.borrow_mut();
             for addr in pending_svg_element_for_serialization {
                 let node = unsafe { from_untrusted_node_address(addr) };
@@ -4353,11 +4386,12 @@ impl Window {
         &self,
         cx: &mut JSContext,
         newly_queued: Vec<UntrustedNodeAddress>,
-    ) {
+        rendering_epoch: Option<Epoch>,
+    ) -> Vec<ImageKey> {
         if newly_queued.is_empty() &&
             self.pending_svg_elements_for_serialization.borrow().is_empty()
         {
-            return;
+            return Vec::new();
         }
         let mut svgs: Vec<DomRoot<SVGSVGElement>> = self
             .pending_svg_elements_for_serialization
@@ -4372,15 +4406,23 @@ impl Window {
                 svgs.push(DomRoot::from_ref(svg));
             }
         }
+        let mut gpu_image_keys = Vec::new();
         for svg in svgs {
             let node = svg.upcast::<Node>();
             if !node.is_connected() {
                 continue;
             }
-            if svg.serialize_and_cache_subtree(cx) {
-                node.dirty(cx.no_gc(), NodeDamage::Other);
+            match svg.serialize_and_cache_subtree(cx, rendering_epoch) {
+                crate::dom::svg::svgsvgelement::SvgFlushOutcome::UpdatedAsync => {},
+                crate::dom::svg::svgsvgelement::SvgFlushOutcome::NeedsLayoutReflow => {
+                    node.dirty(cx.no_gc(), NodeDamage::Other);
+                },
+                crate::dom::svg::svgsvgelement::SvgFlushOutcome::GpuRendered(image_key) => {
+                    gpu_image_keys.push(image_key);
+                },
             }
         }
+        gpu_image_keys
     }
 
     #[expect(unsafe_code)]
@@ -4662,6 +4704,7 @@ impl Window {
             pending_layout_images: Default::default(),
             pending_images_for_rasterization: Default::default(),
             pending_svg_elements_for_serialization: Default::default(),
+            svg_gpu_unavailable: Cell::new(false),
             pending_caret_scroll_inputs: Default::default(),
             cached_client_window: Cell::new(None),
             unminify_css,

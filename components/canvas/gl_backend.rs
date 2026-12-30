@@ -33,8 +33,8 @@ use rustc_hash::FxHashMap;
 use servo_base::id::PainterId;
 use servo_canvas_traits::canvas::{
     Canvas2DBusyMap, CanvasId, CompositionOptions, CompositionOrBlending, CompositionStyle,
-    FillOrStrokeStyle, FillRule, LineCapStyle, LineJoinStyle, LineOptions, Path, ShadowOptions,
-    SimplePathHint, TextRun,
+    FillOrStrokeStyle, FillRule, GpuSvgScene, LineCapStyle, LineJoinStyle, LineOptions, Path,
+    ShadowOptions, SimplePathHint, TextRun,
 };
 use style::color::AbsoluteColor;
 use surfman::chains::{PreserveBuffer, SwapChain, SwapChainAPI, SwapChains, SwapChainsAPI};
@@ -48,6 +48,7 @@ use webrender_api::{
 };
 
 use crate::backend::{CanvasStoreSizesPerType, GenericDrawTarget};
+use crate::svg_gl_renderer::{SvgGlPipeline, SvgGlTarget, force_gpu_svg};
 use crate::canvas_data::Filter;
 use crate::vello_cpu_backend::{VelloCPUDrawTarget, snapshot_as_pixmap_cached};
 
@@ -435,7 +436,7 @@ struct BlitPipeline {
     upload_tex_cursor: usize,
 }
 
-unsafe fn compile_program(
+pub(crate) unsafe fn compile_program(
     gl: &glow::Context,
     header: &str,
     vs_body: &str,
@@ -504,14 +505,17 @@ pub(crate) struct PainterGLContext {
     pending_destroy: Vec<CanvasId>,
     image_buffer_kind: ImageBufferKind,
     max_texture_size: u32,
+    is_software_renderer: bool,
+    is_embedded: bool,
     quad_vbo: glow::NativeBuffer,
     line_pipeline: LinePipeline,
     arc_pipeline: ArcPipeline,
     blit_pipeline: BlitPipeline,
+    svg_pipeline: Option<SvgGlPipeline>,
 }
 
 impl PainterGLContext {
-    fn try_new(
+    pub(crate) fn try_new(
         details: PainterSurfmanDetails,
         webrender_swap_chains: Canvas2DSwapChains,
         busy_map: Canvas2DBusyMap,
@@ -587,7 +591,8 @@ impl PainterGLContext {
         };
 
         let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
-        if is_software_gl_renderer(&renderer) && !allow_software {
+        let is_software_renderer = is_software_gl_renderer(&renderer);
+        if is_software_renderer && !allow_software {
             info!(
                 "Canvas 2D GPU backend disabled for software GL renderer ({renderer}); using vello_cpu"
             );
@@ -650,10 +655,13 @@ impl PainterGLContext {
             pending_destroy: Vec::new(),
             image_buffer_kind,
             max_texture_size,
+            is_software_renderer,
+            is_embedded,
             quad_vbo,
             line_pipeline,
             arc_pipeline,
             blit_pipeline,
+            svg_pipeline: None,
         }))
     }
 
@@ -888,7 +896,7 @@ impl PainterGLContext {
         }
     }
 
-    fn create_swap_chain(
+    pub(crate) fn create_swap_chain(
         &mut self,
         size: Size2D<i32>,
     ) -> Result<(CanvasId, ExternalImageId), String> {
@@ -916,7 +924,7 @@ impl PainterGLContext {
         Ok((swap_chain_id, external_image_id))
     }
 
-    fn ensure_attached(
+    pub(crate) fn ensure_attached(
         &mut self,
         swap_chain_id: CanvasId,
     ) -> Option<Option<glow::NativeFramebuffer>> {
@@ -967,7 +975,7 @@ impl PainterGLContext {
         self.attached_swap_chain = None;
     }
 
-    fn retire_swap_chain(&mut self, swap_chain_id: CanvasId) {
+    pub(crate) fn retire_swap_chain(&mut self, swap_chain_id: CanvasId) {
         self.detach_to_anchor(swap_chain_id);
         if self.busy_map.retire(swap_chain_id) {
             if self.make_current() {
@@ -986,7 +994,7 @@ impl PainterGLContext {
         }
     }
 
-    fn drain_pending_destroys(&mut self) {
+    pub(crate) fn drain_pending_destroys(&mut self) {
         if self.pending_destroy.is_empty() {
             return;
         }
@@ -1008,7 +1016,7 @@ impl PainterGLContext {
         self.pending_destroy = remaining;
     }
 
-    fn resize_swap_chain(&mut self, swap_chain_id: CanvasId, new_size: Size2D<i32>) -> bool {
+    pub(crate) fn resize_swap_chain(&mut self, swap_chain_id: CanvasId, new_size: Size2D<i32>) -> bool {
         if self.ensure_attached(swap_chain_id).is_none() {
             return false;
         }
@@ -1034,7 +1042,7 @@ impl PainterGLContext {
         true
     }
 
-    fn swap_buffers(&mut self, swap_chain_id: CanvasId) -> bool {
+    pub(crate) fn swap_buffers(&mut self, swap_chain_id: CanvasId) -> bool {
         if self.ensure_attached(swap_chain_id).is_none() {
             return false;
         }
@@ -1154,6 +1162,7 @@ impl PainterGLContext {
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, fbo);
             self.gl.viewport(0, 0, size.width as i32, size.height as i32);
             self.gl.disable(glow::SCISSOR_TEST);
+            self.gl.color_mask(true, true, true, true);
             self.gl.clear_color(rgba[0], rgba[1], rgba[2], rgba[3]);
             self.gl.clear(glow::COLOR_BUFFER_BIT);
         }
@@ -1175,6 +1184,7 @@ impl PainterGLContext {
                 rect.size.width as i32,
                 rect.size.height as i32,
             );
+            self.gl.color_mask(true, true, true, true);
             self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
             self.gl.clear(glow::COLOR_BUFFER_BIT);
             self.gl.disable(glow::SCISSOR_TEST);
@@ -1457,7 +1467,7 @@ impl PainterGLContext {
         );
     }
 
-    fn read_fbo_rect(
+    pub(crate) fn read_fbo_rect(
         &mut self,
         fbo: Option<glow::NativeFramebuffer>,
         rect: Rect<u32>,
@@ -1480,11 +1490,53 @@ impl PainterGLContext {
         }
         buf
     }
+
+    pub(crate) fn max_texture_size(&self) -> u32 {
+        self.max_texture_size
+    }
+
+    pub(crate) fn image_buffer_kind(&self) -> ImageBufferKind {
+        self.image_buffer_kind
+    }
+
+    pub(crate) fn render_inline_svg_scene(
+        &mut self,
+        swap_chain_id: CanvasId,
+        target_size: Size2D<u32>,
+        scene: &GpuSvgScene,
+    ) -> bool {
+        let Some(fbo) = self.ensure_attached(swap_chain_id) else {
+            return false;
+        };
+        if self.svg_pipeline.is_none() {
+            match SvgGlPipeline::try_new(&self.gl, self.quad_vbo, self.is_embedded) {
+                Ok(pipeline) => self.svg_pipeline = Some(pipeline),
+                Err(err) => {
+                    warn!("Inline SVG GPU pipeline init failed: {err}");
+                    return false;
+                },
+            }
+        }
+        if let Some(ref mut pipeline) = self.svg_pipeline {
+            pipeline.render_scene(&self.gl, fbo, target_size, scene);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_gl_error(&self) -> u32 {
+        unsafe { self.gl.get_error() }
+    }
 }
 
 impl Drop for PainterGLContext {
     fn drop(&mut self) {
         if self.make_current() {
+            if let Some(mut svg_pipeline) = self.svg_pipeline.take() {
+                svg_pipeline.destroy(&self.gl);
+            }
             unsafe {
                 self.gl.delete_buffer(self.quad_vbo);
                 self.gl.delete_program(self.line_pipeline.program);
@@ -1557,12 +1609,13 @@ impl GLBackendManager {
         }
         // Do not cache Unavailable if the painter hasn't registered Surfman details yet.
         let details = self.painter_surfman_details_map.get(painter_id)?;
+        let allow_software = force_gpu_canvas2d() || force_gpu_svg();
         match PainterGLContext::try_new(
             details,
             self.webrender_swap_chains.clone(),
             self.busy_map.clone(),
             self.external_image_id_manager.clone(),
-            force_gpu_canvas2d(),
+            allow_software,
         ) {
             Ok(Some(ctx)) => {
                 let rc = Rc::new(RefCell::new(ctx));
@@ -1595,11 +1648,28 @@ impl GLBackendManager {
             return None;
         }
         let gl_ctx = self.get_or_init_context(painter_id)?;
-        let max_tex = gl_ctx.borrow().max_texture_size;
-        if !should_use_gpu_for_canvas(size, will_read_frequently, readback_count, max_tex) {
-            return None;
+        {
+            let ctx = gl_ctx.borrow();
+            if ctx.is_software_renderer && !force_gpu_canvas2d() {
+                return None;
+            }
+            if !should_use_gpu_for_canvas(size, will_read_frequently, readback_count, ctx.max_texture_size) {
+                return None;
+            }
         }
         SurfmanGLDrawTarget::try_new(size.cast(), gl_ctx)
+    }
+
+    pub(crate) fn try_create_svg_target(
+        &mut self,
+        painter_id: PainterId,
+        size: Size2D<u32>,
+    ) -> Option<SvgGlTarget> {
+        let gl_ctx = self.get_or_init_context(painter_id)?;
+        if gl_ctx.borrow().is_software_renderer && !force_gpu_svg() {
+            return None;
+        }
+        SvgGlTarget::try_new(size, gl_ctx)
     }
 
     pub(crate) fn drain_pending_destroys(&mut self) {
@@ -1961,8 +2031,13 @@ impl SurfmanGLDrawTarget {
         {
             return false;
         }
-        let viewport: Rect<f64> = Rect::from_size(self.size.cast());
-        transformed_rect.contains_rect(&viewport)
+        const EPS: f64 = 1e-6;
+        let max_x = transformed_rect.origin.x + transformed_rect.size.width;
+        let max_y = transformed_rect.origin.y + transformed_rect.size.height;
+        transformed_rect.origin.x <= EPS &&
+            transformed_rect.origin.y <= EPS &&
+            max_x >= self.size.width as f64 - EPS &&
+            max_y >= self.size.height as f64 - EPS
     }
 
     #[inline]
@@ -2011,13 +2086,124 @@ impl SurfmanGLDrawTarget {
         let allow_sharp_corners = line_options.join_style == LineJoinStyle::Round;
         let flat_tol = (0.25 / scale).clamp(1e-3, 0.25);
 
+        // Pre-scan path elements before flattening: `kurbo::flatten` only tests perpendicular
+        // distance from the chord `p0 -> p_end`, so collinear/near-collinear reversing curves
+        // (common in MotionMark `Paths`) either emit zero segments (100% dropped) or chop off
+        // turnaround excursions beyond `p0`/`p_end`. Also track whether the input path has any
+        // non-zero span so `flatten_scratch.is_empty()` never silently drops non-degenerate paths.
+        let mut scan_cur: Option<kurbo::Point> = None;
+        let mut scan_subpath_start: Option<kurbo::Point> = None;
+        let mut has_nonzero_span = false;
+        let control_reverses_chord =
+            |p0: kurbo::Point, p_end: kurbo::Point, ctrls: &[kurbo::Point]| -> bool {
+                let dx = p_end.x - p0.x;
+                let dy = p_end.y - p0.y;
+                let len_sq = dx * dx + dy * dy;
+                if len_sq <= 1e-10 {
+                    // Zero-chord loopback / reversal with non-zero control arm span.
+                    return ctrls.iter().any(|c| {
+                        let cx = c.x - p0.x;
+                        let cy = c.y - p0.y;
+                        cx * cx + cy * cy > 1e-10
+                    });
+                }
+                let lo = -1e-4 * len_sq;
+                let hi = (1.0 + 1e-4) * len_sq;
+                ctrls.iter().any(|c| {
+                    let dot = (c.x - p0.x) * dx + (c.y - p0.y) * dy;
+                    dot < lo || dot > hi
+                })
+            };
+
+        for &el in path.as_bez_path().elements() {
+            match el {
+                kurbo::PathEl::MoveTo(pt) => {
+                    scan_subpath_start = Some(pt);
+                    scan_cur = Some(pt);
+                },
+                kurbo::PathEl::LineTo(pt) => {
+                    if let Some(p0) = scan_cur {
+                        let dx = pt.x - p0.x;
+                        let dy = pt.y - p0.y;
+                        if dx * dx + dy * dy > 1e-10 {
+                            has_nonzero_span = true;
+                        }
+                    } else {
+                        scan_subpath_start = Some(pt);
+                    }
+                    scan_cur = Some(pt);
+                },
+                kurbo::PathEl::QuadTo(p1, p2) => {
+                    if let Some(p0) = scan_cur {
+                        if control_reverses_chord(p0, p2, &[p1]) {
+                            return false;
+                        }
+                        if (p1.x - p0.x).hypot(p1.y - p0.y) > 1e-5 ||
+                            (p2.x - p0.x).hypot(p2.y - p0.y) > 1e-5
+                        {
+                            has_nonzero_span = true;
+                        }
+                    } else {
+                        scan_subpath_start = Some(p2);
+                    }
+                    scan_cur = Some(p2);
+                },
+                kurbo::PathEl::CurveTo(p1, p2, p3) => {
+                    if let Some(p0) = scan_cur {
+                        if control_reverses_chord(p0, p3, &[p1, p2]) {
+                            return false;
+                        }
+                        if (p1.x - p0.x).hypot(p1.y - p0.y) > 1e-5 ||
+                            (p2.x - p0.x).hypot(p2.y - p0.y) > 1e-5 ||
+                            (p3.x - p0.x).hypot(p3.y - p0.y) > 1e-5
+                        {
+                            has_nonzero_span = true;
+                        }
+                    } else {
+                        scan_subpath_start = Some(p3);
+                    }
+                    scan_cur = Some(p3);
+                },
+                kurbo::PathEl::ClosePath => {
+                    if let (Some(p0), Some(start)) = (scan_cur, scan_subpath_start) {
+                        let dx = start.x - p0.x;
+                        let dy = start.y - p0.y;
+                        if dx * dx + dy * dy > 1e-10 {
+                            has_nonzero_span = true;
+                        }
+                    }
+                    scan_cur = scan_subpath_start;
+                },
+            }
+        }
+
         self.flatten_scratch.clear();
         let mut subpath_start: Option<Point2D<f32>> = None;
         let mut cur: Option<Point2D<f32>> = None;
         let mut subpath_first_idx: usize = 0;
+        let mut subpath_closed = false;
         let mut prev_dir: Option<(f32, f32)> = None;
         let mut first_dir: Option<(f32, f32)> = None;
         let mut rejected = false;
+
+        let check_open_subpath_ends =
+            |scratch: &[LineInstance], first_idx: usize, closed: bool, rejected: &mut bool| {
+                if *rejected || allow_sharp_corners || closed || hw <= 1.5 {
+                    return;
+                }
+                let count = scratch.len().saturating_sub(first_idx);
+                if count < 2 {
+                    return;
+                }
+                let hw_sq = hw * hw;
+                let first = &scratch[first_idx];
+                let first_len_sq = (first.x1 - first.x0).powi(2) + (first.y1 - first.y0).powi(2);
+                let last = &scratch[scratch.len() - 1];
+                let last_len_sq = (last.x1 - last.x0).powi(2) + (last.y1 - last.y0).powi(2);
+                if first_len_sq < hw_sq || last_len_sq < hw_sq {
+                    *rejected = true;
+                }
+            };
 
         let push_seg = |scratch: &mut Vec<LineInstance>,
                         p0: Point2D<f32>,
@@ -2083,11 +2269,21 @@ impl SurfmanGLDrawTarget {
             }
             match el {
                 kurbo::PathEl::MoveTo(pt) => {
+                    check_open_subpath_ends(
+                        &self.flatten_scratch,
+                        subpath_first_idx,
+                        subpath_closed,
+                        &mut rejected,
+                    );
+                    if rejected {
+                        return;
+                    }
                     let tp = transform.transform_point(Point2D::new(pt.x, pt.y));
                     let p = Point2D::new(tp.x as f32, tp.y as f32);
                     subpath_start = Some(p);
                     cur = Some(p);
                     subpath_first_idx = self.flatten_scratch.len();
+                    subpath_closed = false;
                     prev_dir = None;
                     first_dir = None;
                 },
@@ -2106,6 +2302,7 @@ impl SurfmanGLDrawTarget {
                     } else {
                         subpath_start = Some(p);
                         subpath_first_idx = self.flatten_scratch.len();
+                        subpath_closed = false;
                     }
                     cur = Some(p);
                 },
@@ -2131,6 +2328,7 @@ impl SurfmanGLDrawTarget {
                             }
                         }
                     }
+                    subpath_closed = true;
                     cur = subpath_start;
                     prev_dir = None;
                     first_dir = None;
@@ -2139,12 +2337,19 @@ impl SurfmanGLDrawTarget {
             }
         });
 
+        check_open_subpath_ends(
+            &self.flatten_scratch,
+            subpath_first_idx,
+            subpath_closed,
+            &mut rejected,
+        );
+
         if rejected {
             self.flatten_scratch.clear();
             return false;
         }
         if self.flatten_scratch.is_empty() {
-            return true;
+            return !has_nonzero_span && line_options.cap_style == LineCapStyle::Butt;
         }
         self.begin_line_batch();
         self.line_instances
@@ -3641,6 +3846,191 @@ mod tests {
         let cleared_px = read_premul_rgba(gl.snapshot());
         assert_pixel_close("Frame 3 red cleared", px_at(&cleared_px, size.width, 40, 40), [0, 0, 0, 0], 0);
         assert_pixel_close("Frame 3 blue drawn", px_at(&cleared_px, size.width, 220, 40), [20, 80, 240, 255], 2);
+
+        // 5. MotionMark `Paths` parity: collinear reversing cubic `p0 == p3`, collinear reversing
+        //    quadratic, and multi-segment stationary-inflection `[a, b, a, b]` cubic (formerly
+        //    dropped by GPU `kurbo::flatten` or wiped by `kurbo::stroke::do_linear` NaN).
+        gl.clear_rect(&full_rect, identity);
+        cpu.clear_rect(&full_rect, identity);
+        let make_paths_opts = || LineOptions {
+            width: 12.0,
+            cap_style: LineCapStyle::Butt,
+            join_style: LineJoinStyle::Bevel,
+            miter_limit: 10.0,
+            dash: Vec::new(),
+            dash_offset: 0.0,
+        };
+        let black = AbsoluteColor::srgb_legacy(16, 16, 16, 1.0);
+
+        // 5a. Collinear reversing cubic (`p0 == p3`): goes left from 260 to ~180 and back to 260.
+        let mut rev_cubic = Path::new();
+        rev_cubic.move_to(260.0, 70.0);
+        rev_cubic.bezier_curve_to(110.0, 70.0, 185.0, 70.0, 260.0, 70.0);
+        gl.stroke(&rev_cubic, FillOrStrokeStyle::Color(black), make_paths_opts(), src_over, identity);
+        cpu.stroke(&rev_cubic, FillOrStrokeStyle::Color(black), make_paths_opts(), src_over, identity);
+
+        // 5b. Collinear reversing quadratic: goes left past `p2 = 185` to ~160 before returning.
+        let mut rev_quad = Path::new();
+        rev_quad.move_to(260.0, 140.0);
+        rev_quad.quadratic_curve_to(110.0, 140.0, 185.0, 140.0);
+        gl.stroke(&rev_quad, FillOrStrokeStyle::Color(blue), make_paths_opts(), src_over, identity);
+        cpu.stroke(&rev_quad, FillOrStrokeStyle::Color(blue), make_paths_opts(), src_over, identity);
+
+        // 5c. Multi-segment path containing the exact MotionMark `[a, b, a, b]` double-root cubic
+        //     (`stroke #6498`: non-integer grid coords) followed by additional segments.
+        let mut inflect_path = Path::new();
+        inflect_path.move_to(83.33333333333333, 220.7317073170732);
+        inflect_path.bezier_curve_to(
+            38.888888888888886,
+            220.7317073170732,
+            83.33333333333333,
+            220.7317073170732,
+            38.888888888888886,
+            220.7317073170732,
+        );
+        inflect_path.line_to(180.0, 220.7317073170732);
+        inflect_path.line_to(180.0, 270.0);
+        gl.stroke(&inflect_path, FillOrStrokeStyle::Color(red), make_paths_opts(), src_over, identity);
+        cpu.stroke(&inflect_path, FillOrStrokeStyle::Color(red), make_paths_opts(), src_over, identity);
+
+        let gl_paths_px = read_premul_rgba(gl.snapshot());
+        let cpu_paths_px = read_premul_rgba(cpu.snapshot());
+        // Midpoint of reversing cubic (`x=210, y=70`) must be solid black on BOTH GPU and CPU.
+        assert_pixel_close(
+            "Paths reversing cubic p0==p3",
+            px_at(&gl_paths_px, size.width, 210, 70),
+            [16, 16, 16, 255],
+            2,
+        );
+        assert_pixel_close(
+            "Paths reversing cubic GL == CPU",
+            px_at(&gl_paths_px, size.width, 210, 70),
+            px_at(&cpu_paths_px, size.width, 210, 70),
+            2,
+        );
+        // Turnaround excursion beyond `p2 = 185` on reversing quad (`x=170, y=140`) must be blue.
+        assert_pixel_close(
+            "Paths reversing quad excursion",
+            px_at(&gl_paths_px, size.width, 170, 140),
+            [20, 80, 240, 255],
+            2,
+        );
+        assert_pixel_close(
+            "Paths reversing quad GL == CPU",
+            px_at(&gl_paths_px, size.width, 170, 140),
+            px_at(&cpu_paths_px, size.width, 170, 140),
+            2,
+        );
+        // Both the `[a, b, a, b]` cubic segment (`x=60, y=221`) and trailing vertical segment
+        // (`x=180, y=250`) must render red on BOTH GPU and CPU (zero NaN path wipe).
+        assert_pixel_close(
+            "Paths [a,b,a,b] cubic segment",
+            px_at(&gl_paths_px, size.width, 60, 221),
+            [224, 16, 64, 255],
+            2,
+        );
+        assert_pixel_close(
+            "Paths [a,b,a,b] trailing segment",
+            px_at(&gl_paths_px, size.width, 180, 250),
+            [224, 16, 64, 255],
+            2,
+        );
+        let mut paths_diff_pixels = 0usize;
+        for (a, b) in gl_paths_px.chunks_exact(4).zip(cpu_paths_px.chunks_exact(4)) {
+            let max_d = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+            if max_d > 16 {
+                paths_diff_pixels += 1;
+            }
+        }
+        assert_eq!(
+            paths_diff_pixels, 0,
+            "Paths degenerate Bezier GL vs CPU diverged on {paths_diff_pixels} pixels"
+        );
+
+        // 6. MotionMark `Canvas Arcs` load -> unload -> reload -> unload cycle:
+        //    `C=50 -> 5 -> 0 -> 20 -> 0` across real SwapChain presents must leave 0 residual
+        //    ink pixels whenever unloaded to 0.
+        let draw_arcs_frame = |target: &mut SurfmanGLDrawTarget, count: usize| {
+            target.clear_rect(&full_rect, identity);
+            for i in 0..count {
+                let cx = 40.0 + ((i * 53) % 320) as f64;
+                let cy = 40.0 + ((i * 37) % 220) as f64;
+                let r = 20.0 + (i % 5) as f64 * 8.0;
+                let start = (i as f64) * 0.31;
+                let end = start + 1.2 + (i % 3) as f64 * 0.7;
+                let color = match i % 3 {
+                    0 => red,
+                    1 => green,
+                    _ => blue,
+                };
+                let mut p = Path::new();
+                if i % 4 == 0 {
+                    p.line_to(cx, cy);
+                    p.arc(cx, cy, r, start, end, i % 2 == 0).unwrap();
+                    p.line_to(cx, cy);
+                    target.fill(&p, FillRule::Nonzero, FillOrStrokeStyle::Color(color), src_over, identity);
+                } else {
+                    p.arc(cx, cy, r, start, end, i % 2 == 1).unwrap();
+                    target.stroke(
+                        &p,
+                        FillOrStrokeStyle::Color(color),
+                        LineOptions {
+                            width: 4.0 + (i % 6) as f64 * 2.0,
+                            cap_style: LineCapStyle::Butt,
+                            join_style: LineJoinStyle::Miter,
+                            miter_limit: 10.0,
+                            dash: Vec::new(),
+                            dash_offset: 0.0,
+                        },
+                        src_over,
+                        identity,
+                    );
+                }
+            }
+            let _ = target.image_descriptor_and_serializable_data();
+        };
+        let count_nonzero_alpha = |buf: &[u8]| -> usize {
+            buf.chunks_exact(4).filter(|px| px[3] > 0).count()
+        };
+
+        draw_arcs_frame(&mut gl, 50);
+        let ink_50 = count_nonzero_alpha(&read_premul_rgba(gl.snapshot()));
+        assert!(ink_50 > 5_000, "expected substantial ink at C=50, got {ink_50}");
+
+        draw_arcs_frame(&mut gl, 5);
+        let ink_5 = count_nonzero_alpha(&read_premul_rgba(gl.snapshot()));
+        assert!(
+            ink_5 > 0 && ink_5 < ink_50 / 2,
+            "expected unload from C=50 ({ink_50}) to C=5 ({ink_5}) to drop ink sharply"
+        );
+
+        draw_arcs_frame(&mut gl, 0);
+        let ink_0a = count_nonzero_alpha(&read_premul_rgba(gl.snapshot()));
+        assert_eq!(ink_0a, 0, "expected 0 residual pixels after unloading Canvas Arcs to C=0");
+
+        draw_arcs_frame(&mut gl, 20);
+        let ink_20 = count_nonzero_alpha(&read_premul_rgba(gl.snapshot()));
+        assert!(ink_20 > 2_000, "expected reloaded ink at C=20, got {ink_20}");
+
+        draw_arcs_frame(&mut gl, 0);
+        let ink_0b = count_nonzero_alpha(&read_premul_rgba(gl.snapshot()));
+        assert_eq!(ink_0b, 0, "expected 0 residual pixels after second unload to C=0");
+
+        // Also force a real GPU FBO clear + glReadPixels after C=20 -> C=0 by painting a single
+        // 1x1 corner marker after clear_rect (bypassing `snapshot()`'s `is_cleared()` shortcut).
+        draw_arcs_frame(&mut gl, 20);
+        gl.clear_rect(&full_rect, identity);
+        gl.fill_rect(
+            &Rect::new(Point2D::new(0.0, 0.0), Size2D::new(1.0, 1.0)),
+            FillOrStrokeStyle::Color(red),
+            src_over,
+            identity,
+        );
+        let fbo_after_clear_ink = count_nonzero_alpha(&read_premul_rgba(gl.snapshot()));
+        assert_eq!(
+            fbo_after_clear_ink, 1,
+            "expected only the 1x1 marker pixel after clearing C=20 arcs on recycled FBO, got {fbo_after_clear_ink}"
+        );
 
         let gl_err = unsafe { gl_ctx.borrow().gl.get_error() };
         assert_eq!(gl_err, glow::NO_ERROR, "unexpected GL error: {gl_err:#x}");

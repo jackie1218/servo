@@ -190,6 +190,15 @@ fn cached_node_subtree_size(node: ServoLayoutNode<'_>) -> usize {
 }
 
 fn dirty_subtree_warrants_parallel_layout(node: ServoLayoutNode<'_>) -> bool {
+    // `<svg>` is a replaced leaf element in Servo's box tree: its DOM descendants
+    // never generate layout boxes, so counting its direct SVG children would falsely
+    // wake the Rayon pool on every inline SVG mutation.
+    if node
+        .as_element()
+        .is_some_and(|e| unsafe { e.dangerous_style_element().is_svg_element() })
+    {
+        return false;
+    }
     cached_node_subtree_size(node) >= PARALLEL_LAYOUT_SUBTREE_SIZE_MINIMUM ||
         node.flat_tree_children()
             .filter(|child| child.as_element().is_some())

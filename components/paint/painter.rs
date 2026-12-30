@@ -52,10 +52,10 @@ use webrender_api::units::{
 use webrender_api::{
     self, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
     DocumentId, DynamicProperties, Epoch as WebRenderEpoch, ExternalScrollId, FontInstanceKey,
-    FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation, ImageData, ImageKey,
-    NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding, PropertyBindingKey,
-    PropertyValue, ReferenceFrameKind, RenderReasons, SampledScrollOffset, SpaceAndClipInfo,
-    SpatialId, TransformStyle,
+    FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation, ImageData,
+    ImageDescriptor, ImageKey, NativeFontHandle, PipelineId as WebRenderPipelineId,
+    PropertyBinding, PropertyBindingKey, PropertyValue, ReferenceFrameKind, RenderReasons,
+    SampledScrollOffset, SpaceAndClipInfo, SpatialId, TransformStyle,
 };
 use wr_malloc_size_of::MallocSizeOfOps;
 
@@ -142,6 +142,10 @@ pub(crate) struct Painter {
     /// Whether any pipeline has pending dynamic property overrides that have not yet been
     /// flushed into a WebRender transaction.
     dynamic_properties_dirty: Cell<bool>,
+
+    /// Shared handle to the GPU Canvas 2D external image handler so retired consumer-owned
+    /// front buffers can be recycled promptly on `DeleteImage`, `perform_updates`, and shutdown.
+    canvas2d_external_images: Canvas2DExternalImages,
 }
 
 impl Drop for Painter {
@@ -156,6 +160,7 @@ impl Drop for Painter {
         if let Some(renderer) = self.webrender_renderer.take() {
             renderer.deinit();
         }
+        self.canvas2d_external_images.release_all_buffers();
     }
 }
 
@@ -185,12 +190,13 @@ impl Painter {
         }
 
         // Set WebRender external image handler for GPU-accelerated Canvas 2D textures.
+        let canvas2d_external_images = Canvas2DExternalImages::new(
+            rendering_context.clone(),
+            paint.canvas2d_swap_chains(),
+            paint.canvas2d_busy_map(),
+        );
         external_image_handlers.set_handler(
-            Box::new(Canvas2DExternalImages::new(
-                rendering_context.clone(),
-                paint.canvas2d_swap_chains(),
-                paint.canvas2d_busy_map(),
-            )),
+            Box::new(canvas2d_external_images.clone()),
             WebRenderImageHandlerType::Canvas2D,
         );
 
@@ -319,6 +325,7 @@ impl Painter {
             ),
             property_binding_key_counter: Default::default(),
             dynamic_properties_dirty: Cell::new(false),
+            canvas2d_external_images,
         };
         painter.assert_gl_framebuffer_complete();
         painter.clear_background();
@@ -333,6 +340,8 @@ impl Painter {
     }
 
     pub(crate) fn perform_updates(&mut self) {
+        self.canvas2d_external_images.release_retired_buffers();
+
         let mut need_zoom = false;
         let mut any_scrollbar_dirty = false;
         let mut scroll_offset_updates = Vec::new();
@@ -352,11 +361,34 @@ impl Painter {
                 need_zoom ||
                 !scroll_offset_updates.is_empty() ||
                 any_scrollbar_dirty ||
-                (self.dynamic_properties_dirty.get() && !self.frame_delayer.has_pending_frames());
-        self.maybe_send_scroll_and_dynamic_property_updates_transaction(
-            dynamic_properties_updated,
-            scroll_offset_updates,
-        );
+                self.dynamic_properties_dirty.get();
+        if self.frame_delayer.has_pending_frames() {
+            if dynamic_properties_updated {
+                // Defer emitting an independent `generate_frame` while canvas updates for an
+                // in-flight frame are still arriving so animator/scroll/zoom ticks cannot
+                // composite a mismatched scene; mark dirty so properties flush atomically when
+                // `FrameDelayer::take_ready_frames()` releases the delayed frame.
+                self.dynamic_properties_dirty.set(true);
+            }
+            if !scroll_offset_updates.is_empty() {
+                let mut transaction = Transaction::new();
+                for update in scroll_offset_updates {
+                    transaction.set_scroll_offsets(
+                        update.external_scroll_id,
+                        vec![SampledScrollOffset {
+                            offset: update.offset,
+                            generation: 0,
+                        }],
+                    );
+                }
+                self.send_transaction(transaction);
+            }
+        } else {
+            self.maybe_send_scroll_and_dynamic_property_updates_transaction(
+                dynamic_properties_updated,
+                scroll_offset_updates,
+            );
+        }
 
         // When a canvas frame is actively delayed waiting on GPU rendering / readback
         // and no WebRender frame is waiting to paint yet, allow the RefreshDriver to
@@ -1226,21 +1258,24 @@ impl Painter {
         // return and let `update_images` generate the frame when ready.
         self.frame_delayer.enqueue_frame();
 
-        let Some(waiting_pipelines) = self.frame_delayer.take_ready_frames() else {
+        let Some(ready) = self.frame_delayer.take_ready_frames() else {
             return;
         };
 
         let mut transaction = Transaction::new();
+        for (key, desc, data) in ready.image_updates {
+            transaction.update_image(key, desc, data, &DirtyRect::All);
+        }
         if self.dynamic_properties_dirty.get() {
             self.add_dynamic_properties_to_transaction(&mut transaction);
         }
         self.generate_frame(&mut transaction, RenderReasons::SCENE);
         self.send_transaction(transaction);
 
-        if !waiting_pipelines.is_empty() {
+        if !ready.waiting_pipelines.is_empty() {
             self.send_to_constellation(
                 EmbedderToConstellationMessage::NoLongerWaitingOnAsynchronousImageUpdates(
-                    waiting_pipelines,
+                    ready.waiting_pipelines,
                 ),
             );
         }
@@ -1269,6 +1304,7 @@ impl Painter {
 
     pub(crate) fn update_images(&mut self, updates: SmallVec<[ImageUpdate; 1]>) {
         let mut txn = Transaction::new();
+        let mut saw_delete = false;
         for update in updates {
             match update {
                 ImageUpdate::AddImage(key, description, data, is_animated_image) => {
@@ -1287,12 +1323,15 @@ impl Painter {
                     txn.delete_image(key);
                     self.frame_delayer.delete_image(key);
                     self.animation_image_cache.remove(&key);
+                    saw_delete = true;
                 },
-                ImageUpdate::UpdateImage(key, desc, data, epoch) => {
-                    if let Some(epoch) = epoch {
-                        self.frame_delayer.update_image(key, epoch);
-                    }
-                    txn.update_image(key, desc, data.into(), &DirtyRect::All)
+                ImageUpdate::UpdateImage(key, desc, data, Some(epoch)) => {
+                    self.frame_delayer
+                        .update_image(key, epoch, desc, data.into());
+                },
+                ImageUpdate::UpdateImage(key, desc, data, None) => {
+                    self.frame_delayer.clear_staged_image(key);
+                    txn.update_image(key, desc, data.into(), &DirtyRect::All);
                 },
                 ImageUpdate::UpdateImageForAnimation(image_key, desc) => {
                     let Some(image) = self.animation_image_cache.get(&image_key) else {
@@ -1309,16 +1348,23 @@ impl Painter {
             }
         }
 
-        if let Some(waiting_pipelines) = self.frame_delayer.take_ready_frames() {
+        if saw_delete {
+            self.canvas2d_external_images.release_retired_buffers();
+        }
+
+        if let Some(ready) = self.frame_delayer.take_ready_frames() {
+            for (key, desc, data) in ready.image_updates {
+                txn.update_image(key, desc, data, &DirtyRect::All);
+            }
             if self.dynamic_properties_dirty.get() {
                 self.add_dynamic_properties_to_transaction(&mut txn);
             }
             self.generate_frame(&mut txn, RenderReasons::SCENE);
 
-            if !waiting_pipelines.is_empty() {
+            if !ready.waiting_pipelines.is_empty() {
                 self.send_to_constellation(
                     EmbedderToConstellationMessage::NoLongerWaitingOnAsynchronousImageUpdates(
-                        waiting_pipelines,
+                        ready.waiting_pipelines,
                     ),
                 );
             }
@@ -1327,7 +1373,9 @@ impl Painter {
                 .prepare_screenshot_requests_for_render(&*self);
         }
 
-        self.send_transaction(txn);
+        if !txn.is_empty() {
+            self.send_transaction(txn);
+        }
     }
 
     pub(crate) fn delay_new_frames_for_canvas(
@@ -1725,10 +1773,25 @@ impl Painter {
     }
 }
 
+struct StagedCanvasImageUpdate {
+    epoch: Epoch,
+    descriptor: ImageDescriptor,
+    data: ImageData,
+}
+
+pub(crate) struct ReadyFrames {
+    pub(crate) waiting_pipelines: Vec<PipelineId>,
+    pub(crate) image_updates: Vec<(ImageKey, ImageDescriptor, ImageData)>,
+}
+
 #[derive(Default)]
 struct DelayedFrame {
     /// Pending canvas images and the minimum epoch required before this frame can be generated.
     pending_canvas_images: FxHashMap<ImageKey, Epoch>,
+    /// All `(ImageKey, Epoch)` canvas updates paired with this frame (recorded even when the
+    /// image update arrived before `add_delay`) so staged payloads commit atomically with this
+    /// frame's display list and `generate_frame`.
+    canvas_image_epochs: Vec<(ImageKey, Epoch)>,
     /// Maximum canvas epoch delayed for each pipeline in this frame.
     pipeline_epochs: FxHashMap<PipelineId, Epoch>,
     /// Pipelines waiting on this frame's asynchronous canvas updates.
@@ -1740,17 +1803,21 @@ struct DelayedFrame {
 /// for a particular "update the rendering" call in the `ScriptThread` have been
 /// sent to WebRender.
 ///
-/// These images may be updated in WebRender asynchronously in the canvas task. A frame
-/// is then requested if:
+/// These images may be updated in WebRender asynchronously in the canvas task. Epoch-tagged
+/// updates are staged here and flushed atomically in a single WebRender `Transaction` alongside
+/// `generate_frame` once:
 ///
 ///  - The renderer has received a GenerateFrame message from a `ScriptThread`.
 ///  - All pending image updates for the oldest queued frame have finished and been noted in [`FrameDelayer`].
 #[derive(Default)]
 pub(crate) struct FrameDelayer {
-    /// The latest [`Epoch`] of canvas images that have been sent to WebRender. Note
+    /// The latest [`Epoch`] of canvas images that have been sent to WebRender or staged. Note
     /// that this only records the `Epoch`s for canvases and only ones that are involved
     /// in "update the rendering".
     image_epochs: FxHashMap<ImageKey, Epoch>,
+    /// Epoch-tagged canvas `UpdateImage` payloads staged per `ImageKey` in ascending `Epoch`
+    /// order until their paired `DelayedFrame` is ready to commit atomically.
+    staged_image_updates: FxHashMap<ImageKey, Vec<StagedCanvasImageUpdate>>,
     /// Delays recorded via `DelayNewFrameForCanvas` for the next `GenerateFrame` message.
     staging_delay: DelayedFrame,
     /// FIFO queue of frames for which `GenerateFrame` has been received, supporting
@@ -1762,13 +1829,26 @@ pub(crate) struct FrameDelayer {
 impl FrameDelayer {
     pub(crate) fn delete_image(&mut self, image_key: ImageKey) {
         self.image_epochs.remove(&image_key);
+        self.staged_image_updates.remove(&image_key);
         self.staging_delay.pending_canvas_images.remove(&image_key);
         for frame in &mut self.queued_frames {
             frame.pending_canvas_images.remove(&image_key);
         }
     }
 
-    pub(crate) fn update_image(&mut self, image_key: ImageKey, epoch: Epoch) {
+    /// Drop any staged epoched updates for `image_key` when an un-epoched immediate update
+    /// supersedes them (e.g. canvas resize/recreate).
+    pub(crate) fn clear_staged_image(&mut self, image_key: ImageKey) {
+        self.staged_image_updates.remove(&image_key);
+    }
+
+    pub(crate) fn update_image(
+        &mut self,
+        image_key: ImageKey,
+        epoch: Epoch,
+        descriptor: ImageDescriptor,
+        data: ImageData,
+    ) {
         self.image_epochs
             .entry(image_key)
             .and_modify(|existing| {
@@ -1777,6 +1857,18 @@ impl FrameDelayer {
                 }
             })
             .or_insert(epoch);
+
+        let queue = self.staged_image_updates.entry(image_key).or_default();
+        let staged = StagedCanvasImageUpdate {
+            epoch,
+            descriptor,
+            data,
+        };
+        match queue.binary_search_by_key(&epoch, |entry| entry.epoch) {
+            Ok(idx) => queue[idx] = staged,
+            Err(idx) => queue.insert(idx, staged),
+        }
+
         if let Entry::Occupied(entry) = self.staging_delay.pending_canvas_images.entry(image_key) &&
             *entry.get() <= epoch
         {
@@ -1797,7 +1889,15 @@ impl FrameDelayer {
         canvas_epoch: Epoch,
         image_keys: Vec<ImageKey>,
     ) {
+        self.staging_delay
+            .canvas_image_epochs
+            .reserve(image_keys.len());
         for image_key in image_keys.into_iter() {
+            // Always record `(image_key, canvas_epoch)` before checking `image_epochs` so
+            // early-arriving staged updates still flush atomically when this frame commits.
+            self.staging_delay
+                .canvas_image_epochs
+                .push((image_key, canvas_epoch));
             // If we've already seen the necessary epoch for this image, do not
             // start waiting for it.
             if self
@@ -1836,11 +1936,13 @@ impl FrameDelayer {
         self.queued_frames.push_back(frame);
     }
 
-    /// Pop all ready frames from the front of the queue. Returns `Some(waiting_pipelines)`
-    /// if at least one queued frame is ready to be generated in WebRender.
-    pub(crate) fn take_ready_frames(&mut self) -> Option<Vec<PipelineId>> {
+    /// Pop all ready frames from the front of the queue. Returns `Some(ReadyFrames)` with
+    /// the completion pipelines and deduplicated staged canvas image updates ready to be
+    /// committed atomically in the WebRender `generate_frame` transaction.
+    pub(crate) fn take_ready_frames(&mut self) -> Option<ReadyFrames> {
         let mut any_ready = false;
         let mut waiting_pipelines = Vec::new();
+        let mut ready_targets: FxHashMap<ImageKey, Epoch> = FxHashMap::default();
         while self
             .queued_frames
             .front()
@@ -1848,14 +1950,51 @@ impl FrameDelayer {
         {
             let frame = self.queued_frames.pop_front().unwrap();
             waiting_pipelines.extend(frame.waiting_pipelines);
+            for (image_key, epoch) in frame.canvas_image_epochs {
+                ready_targets
+                    .entry(image_key)
+                    .and_modify(|existing| {
+                        if epoch > *existing {
+                            *existing = epoch;
+                        }
+                    })
+                    .or_insert(epoch);
+            }
             any_ready = true;
         }
-        any_ready.then_some(waiting_pipelines)
+        if !any_ready {
+            return None;
+        }
+
+        let mut image_updates = Vec::with_capacity(ready_targets.len());
+        for (image_key, target_epoch) in ready_targets {
+            let Entry::Occupied(mut entry) = self.staged_image_updates.entry(image_key) else {
+                continue;
+            };
+            let queue = entry.get_mut();
+            let split_idx = queue.partition_point(|staged| staged.epoch <= target_epoch);
+            if split_idx > 0 &&
+                let Some(staged) = queue.drain(..split_idx).last()
+            {
+                image_updates.push((image_key, staged.descriptor, staged.data));
+            }
+            if queue.is_empty() {
+                entry.remove();
+            }
+        }
+
+        Some(ReadyFrames {
+            waiting_pipelines,
+            image_updates,
+        })
     }
 
-    /// Whether there are any delayed frames or staged canvas delays still awaiting image updates.
+    /// Whether there are any delayed frames or staged canvas delays still awaiting image updates
+    /// or their paired `GenerateFrame`.
     pub(crate) fn has_pending_frames(&self) -> bool {
-        !self.queued_frames.is_empty() || !self.staging_delay.pending_canvas_images.is_empty()
+        !self.queued_frames.is_empty() ||
+            !self.staging_delay.pending_canvas_images.is_empty() ||
+            !self.staging_delay.waiting_pipelines.is_empty()
     }
 
     /// Whether any delayed frame at or before `expected_epochs` is still waiting on canvas
@@ -1932,4 +2071,196 @@ impl SceneBuilderHooks for BoostWebRenderThread {
     fn poke(&self) {}
 
     fn deregister(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use webrender_api::units::DeviceIntSize;
+    use webrender_api::{IdNamespace, ImageDescriptorFlags, ImageFormat};
+
+    use super::*;
+
+    fn test_descriptor() -> ImageDescriptor {
+        ImageDescriptor {
+            format: ImageFormat::RGBA8,
+            size: DeviceIntSize::new(1, 1),
+            stride: None,
+            offset: 0,
+            flags: ImageDescriptorFlags::empty(),
+        }
+    }
+
+    fn test_data(tag: u8) -> ImageData {
+        ImageData::Raw(Arc::new(vec![tag, 0, 0, 255]))
+    }
+
+    fn raw_tag(data: &ImageData) -> u8 {
+        match data {
+            ImageData::Raw(bytes) => bytes[0],
+            ImageData::External(_) => panic!("expected raw image data"),
+        }
+    }
+
+    fn test_key(id: u32) -> ImageKey {
+        ImageKey::new(IdNamespace(1), id)
+    }
+
+    fn test_pipeline(index: u32) -> PipelineId {
+        PipelineId::from(WebRenderPipelineId(1, index))
+    }
+
+    #[test]
+    fn frame_delayer_early_update_commits_atomically_on_enqueue() {
+        let mut delayer = FrameDelayer::default();
+        let p = test_pipeline(1);
+        let k1 = test_key(1);
+        let k2 = test_key(2);
+
+        // Both canvas updates arrive BEFORE `add_delay` / `enqueue_frame`.
+        delayer.update_image(k1, Epoch(1), test_descriptor(), test_data(11));
+        delayer.update_image(k2, Epoch(1), test_descriptor(), test_data(22));
+        assert!(delayer.take_ready_frames().is_none());
+
+        delayer.add_delay(p, Epoch(1), vec![k1, k2]);
+        assert!(delayer.has_pending_frames());
+        assert!(delayer.take_ready_frames().is_none());
+
+        delayer.enqueue_frame();
+        let ready = delayer.take_ready_frames().expect("frame should be ready");
+        assert_eq!(ready.waiting_pipelines, vec![p]);
+        assert_eq!(ready.image_updates.len(), 2);
+        let tags: FxHashMap<ImageKey, u8> = ready
+            .image_updates
+            .into_iter()
+            .map(|(k, _, d)| (k, raw_tag(&d)))
+            .collect();
+        assert_eq!(tags.get(&k1), Some(&11));
+        assert_eq!(tags.get(&k2), Some(&22));
+        assert!(!delayer.has_pending_frames());
+        assert!(delayer.staged_image_updates.is_empty());
+    }
+
+    #[test]
+    fn frame_delayer_late_update_waits_for_all_keys_then_flushes_atomically() {
+        let mut delayer = FrameDelayer::default();
+        let p = test_pipeline(1);
+        let k1 = test_key(1);
+        let k2 = test_key(2);
+
+        delayer.add_delay(p, Epoch(3), vec![k1, k2]);
+        delayer.enqueue_frame();
+        assert!(delayer.take_ready_frames().is_none());
+
+        delayer.update_image(k1, Epoch(3), test_descriptor(), test_data(31));
+        assert!(delayer.take_ready_frames().is_none());
+
+        delayer.update_image(k2, Epoch(3), test_descriptor(), test_data(32));
+        let ready = delayer
+            .take_ready_frames()
+            .expect("frame should unlock once last key arrives");
+        assert_eq!(ready.waiting_pipelines, vec![p]);
+        let tags: FxHashMap<ImageKey, u8> = ready
+            .image_updates
+            .into_iter()
+            .map(|(k, _, d)| (k, raw_tag(&d)))
+            .collect();
+        assert_eq!(tags.get(&k1), Some(&31));
+        assert_eq!(tags.get(&k2), Some(&32));
+        assert!(delayer.staged_image_updates.is_empty());
+    }
+
+    #[test]
+    fn frame_delayer_preserves_independent_pipeline_and_pipelined_epochs() {
+        let mut delayer = FrameDelayer::default();
+        let p_a = test_pipeline(1);
+        let p_b = test_pipeline(2);
+        let k_a = test_key(10);
+        let k_b = test_key(20);
+
+        // Frame 1 spans Pipeline A at Epoch(10) and Pipeline B at Epoch(1).
+        delayer.add_delay(p_a, Epoch(10), vec![k_a]);
+        delayer.add_delay(p_b, Epoch(1), vec![k_b]);
+        delayer.enqueue_frame();
+
+        // Frame 2 pipelines Pipeline B at Epoch(2), whose image arrives early before Frame 1 finishes.
+        delayer.add_delay(p_b, Epoch(2), vec![k_b]);
+        delayer.enqueue_frame();
+
+        delayer.update_image(k_b, Epoch(1), test_descriptor(), test_data(1));
+        delayer.update_image(k_b, Epoch(2), test_descriptor(), test_data(2));
+        assert!(delayer.take_ready_frames().is_none());
+
+        // Completing Pipeline A's Epoch(10) unlocks BOTH queued frames (k_b already has Epoch(2)),
+        // deduplicating k_b to its newest Epoch(2) payload while emitting k_a's Epoch(10) payload.
+        delayer.update_image(k_a, Epoch(10), test_descriptor(), test_data(10));
+        let ready = delayer
+            .take_ready_frames()
+            .expect("both frames should flush");
+        assert_eq!(ready.waiting_pipelines, vec![p_a, p_b, p_b]);
+        let tags: FxHashMap<ImageKey, u8> = ready
+            .image_updates
+            .into_iter()
+            .map(|(k, _, d)| (k, raw_tag(&d)))
+            .collect();
+        assert_eq!(tags.get(&k_a), Some(&10));
+        assert_eq!(tags.get(&k_b), Some(&2));
+        assert!(delayer.staged_image_updates.is_empty());
+
+        // Verify a future staged epoch is retained when only an earlier frame pops.
+        delayer.add_delay(p_a, Epoch(11), vec![k_a]);
+        delayer.enqueue_frame();
+        delayer.add_delay(p_a, Epoch(12), vec![k_a]);
+        delayer.add_delay(p_b, Epoch(3), vec![k_b]);
+        delayer.enqueue_frame();
+
+        delayer.update_image(k_a, Epoch(11), test_descriptor(), test_data(11));
+        delayer.update_image(k_a, Epoch(12), test_descriptor(), test_data(12));
+        let first = delayer
+            .take_ready_frames()
+            .expect("frame 1 should pop without frame 2");
+        assert_eq!(first.waiting_pipelines, vec![p_a]);
+        assert_eq!(first.image_updates.len(), 1);
+        assert_eq!(first.image_updates[0].0, k_a);
+        assert_eq!(raw_tag(&first.image_updates[0].2), 11);
+
+        delayer.update_image(k_b, Epoch(3), test_descriptor(), test_data(3));
+        let second = delayer
+            .take_ready_frames()
+            .expect("frame 2 should pop with retained epoch 12 payload");
+        let tags2: FxHashMap<ImageKey, u8> = second
+            .image_updates
+            .into_iter()
+            .map(|(k, _, d)| (k, raw_tag(&d)))
+            .collect();
+        assert_eq!(tags2.get(&k_a), Some(&12));
+        assert_eq!(tags2.get(&k_b), Some(&3));
+        assert!(delayer.staged_image_updates.is_empty());
+    }
+
+    #[test]
+    fn frame_delayer_delete_and_clear_staged_image_prevent_stale_commits() {
+        let mut delayer = FrameDelayer::default();
+        let p = test_pipeline(1);
+        let k_del = test_key(1);
+        let k_clear = test_key(2);
+        let k_keep = test_key(3);
+
+        delayer.update_image(k_del, Epoch(1), test_descriptor(), test_data(1));
+        delayer.update_image(k_clear, Epoch(1), test_descriptor(), test_data(2));
+        delayer.add_delay(p, Epoch(1), vec![k_del, k_clear, k_keep]);
+        delayer.enqueue_frame();
+
+        // Deleting `k_del` removes its staged payload and unblocks waiting on it.
+        delayer.delete_image(k_del);
+        // Immediate un-epoched update on `k_clear` clears stale staged payload.
+        delayer.clear_staged_image(k_clear);
+        assert!(delayer.take_ready_frames().is_none());
+
+        delayer.update_image(k_keep, Epoch(1), test_descriptor(), test_data(3));
+        let ready = delayer.take_ready_frames().expect("frame should be ready");
+        assert_eq!(ready.image_updates.len(), 1);
+        assert_eq!(ready.image_updates[0].0, k_keep);
+        assert_eq!(raw_tag(&ready.image_updates[0].2), 3);
+        assert!(delayer.staged_image_updates.is_empty());
+    }
 }

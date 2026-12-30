@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use style::context::{SharedStyleContext, StyleContext};
-use style::dom::{NodeInfo, OpaqueNode, TElement, TNode};
+use style::dom::{OpaqueNode, TElement, TNode};
 use style::properties::ComputedValues;
 use style::selector_parser::RestyleDamage;
 use style::traversal::{DomTraversal, recalc_style_at};
@@ -736,7 +736,8 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
                 .as_element()
                 .is_some_and(|e| unsafe { e.dangerous_style_element().is_svg_element() })
         {
-            dynamic_tracker.invalidate_all();
+            let dirty_root_is_svg_root = dirty_root.as_svg().is_some();
+            let mut queued_serialized_ancestor_svg = false;
             let mut maybe_parent_node = unsafe { dirty_root.dangerous_flat_tree_parent() };
             while let Some(parent_node) = maybe_parent_node {
                 if let Some(svg_data) = parent_node.as_svg() &&
@@ -745,6 +746,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
                     layout_context
                         .image_resolver
                         .queue_svg_element_for_serialization(parent_node);
+                    queued_serialized_ancestor_svg = true;
                 }
                 if !parent_node
                     .as_element()
@@ -754,6 +756,12 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
                 }
                 maybe_parent_node = unsafe { parent_node.dangerous_flat_tree_parent() };
             }
+            if !dirty_root_is_svg_root && queued_serialized_ancestor_svg {
+                // Visual changes inside an already-serialized `<svg>` update its persistent
+                // image in place without altering the outer HTML display list.
+                return LayoutDamage::empty();
+            }
+            dynamic_tracker.invalidate_all();
         }
         return layout_damage;
     }
@@ -875,7 +883,19 @@ pub(crate) struct ElementDamageSet<'a> {
 impl<'a> ElementDamageSet<'a> {
     /// Given the damage on the element and damage from parents, determine which damage
     /// should be passed to children, returning that value.
+    #[expect(unsafe_code)]
     fn isolate_incoming_damage(&mut self) -> LayoutDamage {
+        // Inline `<svg>` elements are replaced leaves in Servo's box tree: their SVG
+        // descendants never generate layout boxes, so never propagate `BoxDamage` or
+        // `Relayout` down into potentially thousands of SVG children.
+        if self
+            .node
+            .as_element()
+            .is_some_and(|e| unsafe { e.dangerous_style_element().is_svg_element() })
+        {
+            return LayoutDamage::empty();
+        }
+
         // Children only receive layout mode damage from their parents, except when an ancestor
         // needs to be completely rebuilt. In that case, descendants are rebuilt down to the
         // first independent formatting context, which should isolate that tree from further
@@ -904,6 +924,7 @@ impl<'a> ElementDamageSet<'a> {
     /// Given the damage the damage to children and whether or not this element had any
     /// dirty descendants, conditionally propagated damage to children and set the resulting
     /// damage from children on this [`ElementDamageSet`].
+    #[expect(unsafe_code)]
     fn propagate_damage_to_children(
         &mut self,
         layout_context: &LayoutContext<'_>,
@@ -923,10 +944,27 @@ impl<'a> ElementDamageSet<'a> {
             damage_for_children.contains(LayoutDamage::BoxDamage) ||
             damage_for_children.contains(LayoutDamage::Relayout)
         {
+            let is_svg_parent = self
+                .node
+                .as_element()
+                .is_some_and(|e| unsafe { e.dangerous_style_element().is_svg_element() });
             let mut saw_layout_damaged_child = false;
             let mut all_out_of_flow_abspos = true;
             for child in self.node.flat_tree_children() {
-                if child.is_element() {
+                if let Some(child_element) = child.as_element() {
+                    if is_svg_parent && damage_for_children.is_empty() {
+                        let child_has_dirty_descendants = unsafe {
+                            child_element
+                                .dangerous_style_element()
+                                .has_dirty_descendants()
+                        };
+                        let child_has_damage = child_element
+                            .style_data()
+                            .is_some_and(|data| !data.element_data.borrow().damage.is_empty());
+                        if !child_has_dirty_descendants && !child_has_damage {
+                            continue;
+                        }
+                    }
                     let child_is_purely_out_of_flow_abspos =
                         child.has_no_box_or_is_out_of_flow_abspos_box() &&
                             child.is_display_none_or_abspos_generating_box();
@@ -1174,10 +1212,18 @@ impl<'a> ElementDamageSet<'a> {
             svg_data.source.is_some() &&
             !(self.on_element | self.from_children).is_empty()
         {
-            dynamic_tracker.invalidate_all();
             layout_context
                 .image_resolver
                 .queue_svg_element_for_serialization(self.node);
+            if self.on_element.is_empty() &&
+                !self.from_children.contains(LayoutDamage::Relayout) &&
+                !self.from_children.contains(LayoutDamage::DescendantHasBoxDamage) &&
+                !self.from_children.contains(LayoutDamage::BoxDamage) &&
+                !self.from_children.contains(LayoutDamage::RecalculateOverflow)
+            {
+                return LayoutDamage::empty();
+            }
+            dynamic_tracker.invalidate_all();
         }
 
         damage_for_parent

@@ -29,6 +29,7 @@ paint_api = { workspace = true }
 peniko = { workspace = true }
 pixels = { workspace = true }
 profile_traits = { workspace = true }
+resvg = { workspace = true }
 rustc-hash = { workspace = true }
 servo-base = { workspace = true }
 servo-canvas-traits = { workspace = true }

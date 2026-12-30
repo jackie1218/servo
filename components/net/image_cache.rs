@@ -21,6 +21,7 @@ use net_traits::image_cache::{
     ImageResponse, PendingImageId, RasterizationCompleteResponse, RasterizationResult, VectorImage,
 };
 use net_traits::request::CorsSettings;
+use net_traits::svg_scene::InlineSvgScene;
 use net_traits::{FetchResponseMsg, Metadata, NetworkError};
 use paint_api::{CrossProcessPaintApi, ImageUpdate, SerializableImageData};
 use parking_lot::Mutex;
@@ -40,6 +41,10 @@ use servo_url::{ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
 use webrender_api::ImageKey as WebRenderImageKey;
 use webrender_api::units::DeviceIntSize;
+
+use crate::svg_fast_raster::{
+    SvgPixelBufferPool, compute_scene_raster_size, render_inline_svg_scene_cpu,
+};
 
 const MAX_SVG_DEPTH: u32 = 500;
 const KEY_CACHE_LOW_WATER_MARK: usize = 4;
@@ -387,6 +392,7 @@ fn render_svg_to_raster_image(
 struct PendingSvgRasterJob {
     image_id: PendingImageId,
     vector_image: VectorImageData,
+    inline_scene: Option<InlineSvgScene>,
     requested_size: DeviceIntSize,
     tinyskia_requested_size: tiny_skia::IntSize,
     svg_id: Option<Uuid>,
@@ -398,15 +404,44 @@ struct PendingAsyncSvgXml {
     font_resolver: Arc<dyn FontResolver>,
 }
 
+enum PendingAsyncSvgUpdate {
+    Xml(PendingAsyncSvgXml),
+    Scene(InlineSvgScene),
+}
+
+fn render_inline_svg_scene_catching_panics(
+    scene: &InlineSvgScene,
+    ts_size: tiny_skia::IntSize,
+    pool: Option<&mut SvgPixelBufferPool>,
+) -> Result<RasterImage, ()> {
+    SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        render_inline_svg_scene_cpu(scene, ts_size, pool)
+    }));
+    SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
+    match result {
+        Ok(inner) => inner,
+        Err(_) => Err(()),
+    }
+}
+
 fn spawn_async_inline_svg_update(
     store: Arc<Mutex<ImageCacheStore>>,
     thread_pool: Arc<ThreadPool>,
     svg_id: Uuid,
-    initial_xml: PendingAsyncSvgXml,
+    initial_update: PendingAsyncSvgUpdate,
 ) {
     let pool_for_next = thread_pool.clone();
     thread_pool.spawn(move || {
-        let mut current = initial_xml;
+        let mut current = initial_update;
+        let mut pixel_pool = {
+            let mut store_guard = store.lock();
+            store_guard
+                .svg_raster_flight
+                .get_mut(&svg_id)
+                .and_then(|flight| flight.pixel_pool.take())
+                .unwrap_or_default()
+        };
         loop {
             let (persistent_key, target_size) = {
                 let mut store_guard = store.lock();
@@ -418,6 +453,9 @@ fn spawn_async_inline_svg_update(
                         (persistent.image_key, persistent.target_size)
                     },
                     _ => {
+                        if let Some(flight) = store_guard.svg_raster_flight.get_mut(&svg_id) {
+                            flight.pixel_pool = Some(pixel_pool);
+                        }
                         if let Some(next_job) = store_guard.take_next_svg_flight_job(svg_id) {
                             drop(store_guard);
                             spawn_svg_rasterization(store.clone(), pool_for_next.clone(), next_job);
@@ -427,82 +465,149 @@ fn spawn_async_inline_svg_update(
                 }
             };
 
-            // Parse (`usvg`) and rasterize (`resvg`) entirely off `ScriptThread` and outside
-            // `store.lock()`, then allocate the WebRender `IpcSharedMemory` payload before
-            // reacquiring the lock for the lightweight IPC send.
+            // Parse (`usvg`) + rasterize (`resvg`) OR fast-rasterize an already-extracted
+            // `InlineSvgScene` entirely off `ScriptThread` and outside `store.lock()`, then
+            // prepare the WebRender payload before reacquiring the lock for the lightweight IPC send.
             let mut retry_at_new_size = false;
-            if let Ok(parsed) = parse_svg_document_in_memory(
-                &current.xml_bytes,
-                current.usvg_options.clone(),
-                current.font_resolver.clone(),
-            ) {
-                let vector_image_data = VectorImageData {
-                    svg_tree: Arc::new(parsed.svg_tree),
-                    natural_width: parsed.natural_width,
-                    natural_height: parsed.natural_height,
-                    natural_ratio: parsed.natural_ratio,
-                    cors_status: CorsStatus::Safe,
-                };
-                if let Some(ts_size) = compute_svg_raster_size(&vector_image_data, target_size) &&
-                    let Ok(rasterized_image) =
-                        render_svg_to_raster_image(&vector_image_data, ts_size)
-                {
-                    let (descriptor, ipc_shared_memory, _should_be_cached) =
-                        rasterized_image.webrender_image_descriptor_and_data_for_frame(0);
-                    let data = SerializableImageData::Raw(ipc_shared_memory);
+            enum RenderedUpdate {
+                Xml {
+                    vector_image_data: VectorImageData,
+                    descriptor: webrender_api::ImageDescriptor,
+                    data: SerializableImageData,
+                },
+                Scene {
+                    descriptor: webrender_api::ImageDescriptor,
+                    data: SerializableImageData,
+                },
+            }
 
-                    let mut store_guard = store.lock();
-                    if store_guard.svg_raster_flight.contains_key(&svg_id) {
-                        let persistent_state =
-                            store_guard.svg_persistent_images.get(&svg_id).map(|p| {
-                                (
-                                    p.image_key,
-                                    p.target_size,
-                                    p.needs_layout_size,
-                                    p.last_uploaded_id,
-                                )
-                            });
-                        if let Some((
-                            current_key,
-                            latest_target_size,
-                            needs_layout_size,
-                            current_image_id,
-                        )) = persistent_state &&
-                            current_key == persistent_key &&
-                            !needs_layout_size
-                        {
-                            // Keep `vector_images` up to date with the latest parsed SVG tree so
-                            // any subsequent window/CSS resize or DPR change re-rasterizes the
-                            // current frame rather than reverting to Frame 1.
-                            if let Some(entry) = store_guard.vector_images.get_mut(&current_image_id)
-                            {
-                                *entry = vector_image_data;
-                            }
-                            if latest_target_size != target_size {
-                                // Layout resized this SVG while we were rasterizing at the old
-                                // `target_size`; skip uploading the stale size and immediately
-                                // re-rasterize at the latest DPR-scaled size.
-                                retry_at_new_size = true;
-                            } else {
-                                let webview_id = store_guard.webview_id;
-                                store_guard.paint_api.update_images(
-                                    webview_id.into(),
-                                    vec![ImageUpdate::UpdateImage(
-                                        persistent_key,
-                                        descriptor,
-                                        data,
-                                        None,
-                                    )]
-                                    .into(),
-                                );
-                                store_guard
-                                    .paint_api
-                                    .generate_frame(vec![webview_id.into()]);
+            let rendered = match &current {
+                PendingAsyncSvgUpdate::Xml(xml) => {
+                    parse_svg_document_in_memory(
+                        &xml.xml_bytes,
+                        xml.usvg_options.clone(),
+                        xml.font_resolver.clone(),
+                    )
+                    .ok()
+                    .and_then(|parsed| {
+                        let vector_image_data = VectorImageData {
+                            svg_tree: Arc::new(parsed.svg_tree),
+                            natural_width: parsed.natural_width,
+                            natural_height: parsed.natural_height,
+                            natural_ratio: parsed.natural_ratio,
+                            cors_status: CorsStatus::Safe,
+                        };
+                        let ts_size = compute_svg_raster_size(&vector_image_data, target_size)?;
+                        let rasterized_image =
+                            render_svg_to_raster_image(&vector_image_data, ts_size).ok()?;
+                        let (descriptor, ipc_shared_memory, _should_be_cached) =
+                            rasterized_image.webrender_image_descriptor_and_data_for_frame(0);
+                        Some(RenderedUpdate::Xml {
+                            vector_image_data,
+                            descriptor,
+                            data: SerializableImageData::Raw(ipc_shared_memory),
+                        })
+                    })
+                },
+                PendingAsyncSvgUpdate::Scene(scene) => {
+                    compute_scene_raster_size(
+                        scene.viewport_size,
+                        target_size,
+                        MAX_SVG_PIXMAP_DIMENSION,
+                    )
+                    .and_then(|ts_size| {
+                        let rasterized_image = render_inline_svg_scene_catching_panics(
+                            scene,
+                            ts_size,
+                            Some(&mut pixel_pool),
+                        )
+                        .ok()?;
+                        let (descriptor, ipc_shared_memory, _should_be_cached) =
+                            rasterized_image.webrender_image_descriptor_and_data_for_frame(0);
+                        Some(RenderedUpdate::Scene {
+                            descriptor,
+                            data: SerializableImageData::Raw(ipc_shared_memory),
+                        })
+                    })
+                },
+            };
+
+            if let Some(rendered) = rendered {
+                let mut store_guard = store.lock();
+                if store_guard.svg_raster_flight.contains_key(&svg_id) {
+                    let persistent_state =
+                        store_guard.svg_persistent_images.get(&svg_id).map(|p| {
+                            (
+                                p.image_key,
+                                p.target_size,
+                                p.needs_layout_size,
+                                p.last_uploaded_id,
+                            )
+                        });
+                    if let Some((
+                        current_key,
+                        latest_target_size,
+                        needs_layout_size,
+                        current_image_id,
+                    )) = persistent_state &&
+                        current_key == persistent_key &&
+                        !needs_layout_size
+                    {
+                        let (descriptor, data) = match rendered {
+                            RenderedUpdate::Xml {
+                                vector_image_data,
+                                descriptor,
+                                data,
+                            } => {
+                                // Keep `vector_images` up to date with the latest parsed SVG tree so
+                                // any subsequent window/CSS resize or DPR change re-rasterizes the
+                                // current frame rather than reverting to Frame 1.
+                                if let Some(entry) =
+                                    store_guard.vector_images.get_mut(&current_image_id)
+                                {
+                                    *entry = vector_image_data;
+                                }
                                 if let Some(persistent_mut) =
                                     store_guard.svg_persistent_images.get_mut(&svg_id)
                                 {
-                                    persistent_mut.uploaded_size = target_size;
+                                    persistent_mut.latest_inline_scene = None;
                                 }
+                                (descriptor, data)
+                            },
+                            RenderedUpdate::Scene { descriptor, data } => {
+                                if let PendingAsyncSvgUpdate::Scene(ref scene) = current &&
+                                    let Some(persistent_mut) =
+                                        store_guard.svg_persistent_images.get_mut(&svg_id)
+                                {
+                                    persistent_mut.latest_inline_scene = Some(scene.clone());
+                                }
+                                (descriptor, data)
+                            },
+                        };
+                        if latest_target_size != target_size {
+                            // Layout resized this SVG while we were rasterizing at the old
+                            // `target_size`; skip uploading the stale size and immediately
+                            // re-rasterize at the latest DPR-scaled size.
+                            retry_at_new_size = true;
+                        } else {
+                            let webview_id = store_guard.webview_id;
+                            store_guard.paint_api.update_images(
+                                webview_id.into(),
+                                vec![ImageUpdate::UpdateImage(
+                                    persistent_key,
+                                    descriptor,
+                                    data,
+                                    None,
+                                )]
+                                .into(),
+                            );
+                            store_guard
+                                .paint_api
+                                .generate_frame(vec![webview_id.into()]);
+                            if let Some(persistent_mut) =
+                                store_guard.svg_persistent_images.get_mut(&svg_id)
+                            {
+                                persistent_mut.uploaded_size = target_size;
                             }
                         }
                     }
@@ -512,24 +617,30 @@ fn spawn_async_inline_svg_update(
             let next_job = {
                 let mut store_guard = store.lock();
                 if let Some(job) = store_guard.take_next_svg_flight_job(svg_id) {
+                    if let Some(flight) = store_guard.svg_raster_flight.get_mut(&svg_id) {
+                        flight.pixel_pool = Some(pixel_pool);
+                    }
                     Some(job)
                 } else {
-                    let can_run_async_xml = store_guard
+                    let can_run_async = store_guard
                         .svg_persistent_images
                         .get(&svg_id)
                         .is_some_and(|p| !p.needs_layout_size);
-                    if can_run_async_xml &&
+                    if can_run_async &&
                         let Some(flight) = store_guard.svg_raster_flight.get_mut(&svg_id)
                     {
-                        if let Some(next_xml) = flight.pending_latest_xml.take() {
+                        if let Some(next_update) = flight.pending_latest_update.take() {
                             flight.in_flight = true;
-                            current = next_xml;
+                            current = next_update;
                             continue;
                         }
                         if retry_at_new_size {
                             flight.in_flight = true;
                             continue;
                         }
+                    }
+                    if let Some(flight) = store_guard.svg_raster_flight.get_mut(&svg_id) {
+                        flight.pixel_pool = Some(pixel_pool);
                     }
                     None
                 }
@@ -553,13 +664,20 @@ fn spawn_svg_rasterization(
         let PendingSvgRasterJob {
             image_id,
             vector_image,
+            inline_scene,
             requested_size,
             tinyskia_requested_size,
             svg_id,
         } = job;
 
-        let mut next_async_xml: Option<(Uuid, PendingAsyncSvgXml)> = None;
-        let next_jobs = match render_svg_to_raster_image(&vector_image, tinyskia_requested_size) {
+        let mut next_async_update: Option<(Uuid, PendingAsyncSvgUpdate)> = None;
+        let render_result = if let Some(ref scene) = inline_scene {
+            render_inline_svg_scene_catching_panics(scene, tinyskia_requested_size, None)
+                .or_else(|()| render_svg_to_raster_image(&vector_image, tinyskia_requested_size))
+        } else {
+            render_svg_to_raster_image(&vector_image, tinyskia_requested_size)
+        };
+        let next_jobs = match render_result {
             Ok(mut rasterized_image) => {
                 let mut store_guard = store.lock();
                 if let Some(u) = svg_id {
@@ -601,17 +719,17 @@ fn spawn_svg_rasterization(
                             .take_next_svg_flight_job(u)
                             .into_iter()
                             .collect();
-                        let can_run_async_xml = next_raster_jobs.is_empty() &&
+                        let can_run_async = next_raster_jobs.is_empty() &&
                             store_guard
                                 .svg_persistent_images
                                 .get(&u)
                                 .is_some_and(|p| !p.needs_layout_size);
-                        if can_run_async_xml &&
+                        if can_run_async &&
                             let Some(flight) = store_guard.svg_raster_flight.get_mut(&u) &&
-                            let Some(pending_xml) = flight.pending_latest_xml.take()
+                            let Some(pending_update) = flight.pending_latest_update.take()
                         {
                             flight.in_flight = true;
-                            next_async_xml = Some((u, pending_xml));
+                            next_async_update = Some((u, pending_update));
                         }
                         next_raster_jobs
                     } else {
@@ -650,17 +768,17 @@ fn spawn_svg_rasterization(
                         .take_next_svg_flight_job(u)
                         .into_iter()
                         .collect();
-                    let can_run_async_xml = next_raster_jobs.is_empty() &&
+                    let can_run_async = next_raster_jobs.is_empty() &&
                         store_guard
                             .svg_persistent_images
                             .get(&u)
                             .is_some_and(|p| !p.needs_layout_size);
-                    if can_run_async_xml &&
+                    if can_run_async &&
                         let Some(flight) = store_guard.svg_raster_flight.get_mut(&u) &&
-                        let Some(pending_xml) = flight.pending_latest_xml.take()
+                        let Some(pending_update) = flight.pending_latest_update.take()
                     {
                         flight.in_flight = true;
-                        next_async_xml = Some((u, pending_xml));
+                        next_async_update = Some((u, pending_update));
                     }
                     next_raster_jobs
                 } else {
@@ -669,8 +787,8 @@ fn spawn_svg_rasterization(
             },
         };
 
-        if let Some((u, pending_xml)) = next_async_xml {
-            spawn_async_inline_svg_update(store.clone(), pool_for_next.clone(), u, pending_xml);
+        if let Some((u, pending_update)) = next_async_update {
+            spawn_async_inline_svg_update(store.clone(), pool_for_next.clone(), u, pending_update);
         }
         for next_job in next_jobs {
             spawn_svg_rasterization(store.clone(), pool_for_next.clone(), next_job);
@@ -975,6 +1093,10 @@ struct PersistentSvgImage {
     /// supplies the recomputed DPR-scaled `target_size` via `rasterize_vector_image`.
     needs_layout_size: bool,
     last_uploaded_id: PendingImageId,
+    /// Latest extracted fast-path scene so subsequent window/CSS resizes or DPR changes
+    /// re-rasterize the current frame rather than reverting to an older XML snapshot.
+    #[ignore_malloc_size_of = "latest fast inline SVG scene"]
+    latest_inline_scene: Option<InlineSvgScene>,
 }
 
 /// Single-flight rasterization state for an inline `<svg>` UUID so continuous animations
@@ -983,8 +1105,10 @@ struct PersistentSvgImage {
 struct SvgRasterFlight {
     in_flight: bool,
     pending_latest: Option<(PendingImageId, DeviceIntSize)>,
-    #[ignore_malloc_size_of = "transient async inline SVG XML buffer"]
-    pending_latest_xml: Option<PendingAsyncSvgXml>,
+    #[ignore_malloc_size_of = "transient async inline SVG update"]
+    pending_latest_update: Option<PendingAsyncSvgUpdate>,
+    #[ignore_malloc_size_of = "reusable inline SVG pixel buffer pool"]
+    pixel_pool: Option<SvgPixelBufferPool>,
 }
 
 /// As getting new keys takes a round trip over the constellation, we keep a small cache of them.
@@ -1130,10 +1254,14 @@ impl ImageCacheStore {
             else {
                 continue;
             };
-            if let Some(persistent) = self.svg_persistent_images.get_mut(&svg_id) {
-                persistent.target_size = next_size;
-                persistent.needs_layout_size = false;
-            }
+            let inline_scene = self
+                .svg_persistent_images
+                .get_mut(&svg_id)
+                .and_then(|persistent| {
+                    persistent.target_size = next_size;
+                    persistent.needs_layout_size = false;
+                    persistent.latest_inline_scene.clone()
+                });
             self.rasterized_vector_images
                 .entry((next_id, next_size))
                 .or_default();
@@ -1142,6 +1270,7 @@ impl ImageCacheStore {
             return Some(PendingSvgRasterJob {
                 image_id: next_id,
                 vector_image,
+                inline_scene,
                 requested_size: next_size,
                 tinyskia_requested_size,
                 svg_id: Some(svg_id),
@@ -1208,6 +1337,7 @@ impl ImageCacheStore {
                                 uploaded_size: requested_size,
                                 needs_layout_size,
                                 last_uploaded_id: pending_id,
+                                latest_inline_scene: None,
                             },
                         );
                     }
@@ -1866,9 +1996,16 @@ impl ImageCache for ImageCacheImpl {
                 flight.in_flight = true;
             }
 
+            let inline_scene = svg_id.and_then(|u| {
+                store
+                    .svg_persistent_images
+                    .get(&u)
+                    .and_then(|p| p.latest_inline_scene.clone())
+            });
             PendingSvgRasterJob {
                 image_id,
                 vector_image,
+                inline_scene,
                 requested_size,
                 tinyskia_requested_size,
                 svg_id,
@@ -2072,9 +2209,10 @@ impl ImageCache for ImageCacheImpl {
             // supplies the recomputed DPR-scaled `target_size` via `rasterize_vector_image`.
             if let Some(persistent) = store.svg_persistent_images.get_mut(&svg_id) {
                 persistent.needs_layout_size = true;
+                persistent.latest_inline_scene = None;
                 if let Some(flight) = store.svg_raster_flight.get_mut(&svg_id) {
                     flight.pending_latest = None;
-                    flight.pending_latest_xml = None;
+                    flight.pending_latest_update = None;
                 }
             }
         }
@@ -2107,14 +2245,14 @@ impl ImageCache for ImageCacheImpl {
             {
                 return false;
             }
-            let pending = PendingAsyncSvgXml {
+            let pending = PendingAsyncSvgUpdate::Xml(PendingAsyncSvgXml {
                 xml_bytes,
                 usvg_options: self.usvg_options.clone(),
                 font_resolver: self.usvg_font_resolver.clone(),
-            };
+            });
             let flight = store.svg_raster_flight.entry(svg_id).or_default();
             if flight.in_flight {
-                flight.pending_latest_xml = Some(pending);
+                flight.pending_latest_update = Some(pending);
                 None
             } else {
                 flight.in_flight = true;
@@ -2132,6 +2270,65 @@ impl ImageCache for ImageCacheImpl {
         }
 
         true
+    }
+
+    fn update_inline_svg_scene_in_place(&self, svg_id: Uuid, scene: InlineSvgScene) -> bool {
+        let should_spawn = {
+            let mut store = self.store.lock();
+            if !store
+                .svg_persistent_images
+                .get(&svg_id)
+                .is_some_and(|p| !p.needs_layout_size)
+            {
+                return false;
+            }
+            let pending = PendingAsyncSvgUpdate::Scene(scene);
+            let flight = store.svg_raster_flight.entry(svg_id).or_default();
+            if flight.in_flight {
+                flight.pending_latest_update = Some(pending);
+                None
+            } else {
+                flight.in_flight = true;
+                Some(pending)
+            }
+        };
+
+        if let Some(pending) = should_spawn {
+            spawn_async_inline_svg_update(
+                self.store.clone(),
+                self.thread_pool.clone(),
+                svg_id,
+                pending,
+            );
+        }
+
+        true
+    }
+
+    fn claim_inline_svg_for_gpu(
+        &self,
+        svg_id: Uuid,
+    ) -> Option<(WebRenderImageKey, DeviceIntSize)> {
+        let mut store = self.store.lock();
+        let (image_key, target_size) = {
+            let persistent = store.svg_persistent_images.get(&svg_id)?;
+            if persistent.needs_layout_size ||
+                persistent.target_size.width <= 0 ||
+                persistent.target_size.height <= 0
+            {
+                return None;
+            }
+            (persistent.image_key, persistent.target_size)
+        };
+        if let Some(flight) = store.svg_raster_flight.get_mut(&svg_id) {
+            if flight.in_flight {
+                // Let the active CPU rasterization complete first so it cannot overwrite
+                // a newer GPU `ExternalImage` update out of order.
+                return None;
+            }
+            flight.pending_latest_update = None;
+        }
+        Some((image_key, target_size))
     }
 
     /// Inform the image cache about a response for a pending request.

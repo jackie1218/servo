@@ -4064,6 +4064,7 @@ impl Document {
         self.current_rendering_epoch
             .set(self.current_rendering_epoch.get().next());
         let current_rendering_epoch = self.current_rendering_epoch.get();
+        let pending_canvas_updates_before = self.pending_canvas_image_updates.get();
 
         // All dirty canvases are flushed before updating the rendering.
         let no_gc = cx.no_gc();
@@ -4097,6 +4098,23 @@ impl Document {
         }
 
         let (reflow_phases, statistics) = self.window().reflow(cx, ReflowGoal::UpdateTheRendering);
+        let gpu_svg_keys = self
+            .window()
+            .flush_dirty_inline_svgs(cx, Some(current_rendering_epoch));
+        if !gpu_svg_keys.is_empty() {
+            phases.insert(ReflowPhasesRun::UpdatedImageData);
+            if self.pending_canvas_image_updates.get() == pending_canvas_updates_before {
+                self.pending_canvas_image_updates
+                    .set(pending_canvas_updates_before.saturating_add(1));
+            }
+            self.has_pending_non_webgpu_canvas_update.set(true);
+            self.window().paint_api().delay_new_frame_for_canvas(
+                self.webview_id(),
+                pipeline_id,
+                current_rendering_epoch,
+                gpu_svg_keys,
+            );
+        }
         self.window().flush_pending_caret_scrolls(cx);
         let phases = phases.union(reflow_phases);
 

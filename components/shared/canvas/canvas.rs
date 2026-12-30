@@ -1015,6 +1015,12 @@ impl Canvas2DBusyMap {
             _ => false,
         }
     }
+
+    /// Returns `true` if `id` is unregistered (already removed) or has been marked retired.
+    pub fn is_retired(&self, id: CanvasId) -> bool {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&id).is_none_or(|state| state.retired)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -1146,6 +1152,80 @@ pub enum CanvasCommand {
     ),
     UpdateImage(Option<Epoch>),
     ProcessBatchMessages(Vec<CanvasCommand>),
+    /// Promote this `CanvasId` entry into a GPU inline `<svg>` swap-chain target when hardware
+    /// GL (or `ASTRALIS_FORCE_GPU_SVG=1`) is available, replying with `true` on success.
+    /// Otherwise destroys the temporary canvas entry and replies `false`.
+    InitSvgGpuTarget(GenericSender<bool>),
+    /// Render a compact [`GpuSvgScene`] onto this GPU inline `<svg>` swap-chain target at
+    /// `target_size` device pixels and publish it zero-copy to WebRender's `image_key`
+    /// (borrowed from `ImageCache`; never deleted when this target is destroyed).
+    RenderInlineSvg {
+        image_key: ImageKey,
+        target_size: Size2D<u32>,
+        scene: GpuSvgScene,
+        canvas_epoch: Option<Epoch>,
+    },
+}
+
+/// Compact path-verb encoding for uploading a unique normalized vector shape once to the
+/// GPU SVG shape-mask `GL_TEXTURE_2D_ARRAY` cache.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct GpuSvgShape {
+    /// Content-addressed shape identifier (matches `net_traits::svg_scene::SvgShapeId`).
+    pub id: u64,
+    /// Fill rule (`0 = Winding/NonZero`, `1 = EvenOdd`).
+    pub fill_rule: u8,
+    /// Tight local path bounding box `[min_x, min_y, max_x, max_y]`.
+    #[ignore_malloc_size_of = "inline fixed array"]
+    pub bounds: [f32; 4],
+    /// Compact verbs: `0 = MoveTo(2)`, `1 = LineTo(2)`, `2 = QuadTo(4)`, `3 = CubicTo(6)`, `4 = Close(0)`.
+    pub verbs: Vec<u8>,
+    /// Flat f32 coordinates corresponding to `verbs`.
+    pub coords: Vec<f32>,
+}
+
+/// Compact per-instance draw item for single-draw-call instanced GPU SVG rendering.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct GpuSvgDrawItem {
+    /// Content-addressed shape identifier (matches [`GpuSvgShape::id`]).
+    pub shape_id: u64,
+    /// Fill rule (`0 = Winding/NonZero`, `1 = EvenOdd`).
+    pub fill_rule: u8,
+    /// Spread mode (`0 = Pad`, `1 = Reflect`, `2 = Repeat`).
+    pub spread_mode: u8,
+    /// Tight local bounding box of the referenced shape `[min_x, min_y, max_x, max_y]`.
+    pub shape_bounds: [f32; 4],
+    /// 2D affine matrix mapping shape-local `(x, y)` -> logical SVG viewport CSS px:
+    /// `[sx, ky, kx, sy, tx, ty]`, matching `tiny_skia::Transform`:
+    /// `vx = sx * x + kx * y + tx`, `vy = ky * x + sy * y + ty`.
+    pub transform: [f32; 6],
+    /// Exact affine linear gradient projection in shape-local space:
+    /// `t(x, y) = x * g_local[0] + y * g_local[1] + g_off`.
+    /// For solid fills: `g_local = [0.0, 0.0]`, `g_off = 0.0`, `color0 == color1`.
+    pub g_local: [f32; 2],
+    pub g_off: f32,
+    /// Premultiplied sRGB RGBA color at stop 0 (`0.0..=1.0`).
+    pub color0: [f32; 4],
+    /// Premultiplied sRGB RGBA color at stop 1 (`0.0..=1.0`).
+    pub color1: [f32; 4],
+    /// Combined element/fill opacity (`0.0..=1.0`).
+    pub opacity: f32,
+}
+malloc_size_of::malloc_size_of_is_0!(GpuSvgDrawItem);
+
+/// Compact GPU-eligible inline `<svg>` frame payload sent to `CanvasPaintThread`.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct GpuSvgScene {
+    /// Logical SVG viewport size `[width, height]` in CSS px.
+    #[ignore_malloc_size_of = "inline fixed array"]
+    pub viewport_size: [f32; 2],
+    /// Optional straight sRGB RGBA background fill.
+    #[ignore_malloc_size_of = "inline fixed array"]
+    pub background: Option<[f32; 4]>,
+    /// Newly encountered shapes not yet known to be uploaded to this target's GPU mask cache.
+    pub new_shapes: Vec<GpuSvgShape>,
+    /// Draw items in back-to-front painter's order.
+    pub items: Vec<GpuSvgDrawItem>,
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -1699,24 +1779,31 @@ mod tests {
         let map = Canvas2DBusyMap::default();
         let id = CanvasId(42);
 
-        // Unregistered id cannot be locked.
+        // Unregistered id cannot be locked and reports as retired.
+        assert!(map.is_retired(id));
         assert!(!map.try_lock(id));
 
         // Registered id locks and defers retirement until unlocked.
         map.register(id);
+        assert!(!map.is_retired(id));
         assert!(map.try_lock(id));
+        assert!(!map.is_retired(id));
         assert!(!map.retire(id));
-        // Once retired, no new locks can succeed.
+        // Once retired, is_retired is true and no new locks can succeed.
+        assert!(map.is_retired(id));
         assert!(!map.try_lock(id));
         assert!(!map.take_ready_to_destroy(id));
         // Unlocking makes it ready to destroy.
         map.unlock(id);
         assert!(map.take_ready_to_destroy(id));
+        assert!(map.is_retired(id));
 
         // Retiring an idle registered id succeeds immediately and blocks future locks.
         let id2 = CanvasId(43);
         map.register(id2);
+        assert!(!map.is_retired(id2));
         assert!(map.retire(id2));
+        assert!(map.is_retired(id2));
         assert!(!map.try_lock(id2));
     }
 }
