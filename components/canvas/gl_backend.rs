@@ -15,6 +15,7 @@
 
 use std::cell::RefCell;
 use std::f64::consts::{PI, TAU};
+use std::ffi::OsStr;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -36,7 +37,7 @@ use servo_canvas_traits::canvas::{
     SimplePathHint, TextRun,
 };
 use style::color::AbsoluteColor;
-use surfman::chains::{PreserveBuffer, SwapChain, SwapChains, SwapChainsAPI};
+use surfman::chains::{PreserveBuffer, SwapChain, SwapChainAPI, SwapChains, SwapChainsAPI};
 use surfman::{
     Context, ContextAttributeFlags, ContextAttributes, Device, GLApi, GLVersion, SurfaceAccess,
     SurfaceType,
@@ -64,8 +65,20 @@ pub(crate) const GPU_MIN_CANVAS_AREA: u64 = 128 * 128;
 pub(crate) const GPU_DEMOTE_READBACK_THRESHOLD: u32 = 2;
 
 /// Maximum dimension of the reusable small CPU overlay scratch target used for
-/// tight-bbox `SourceOver` fallback draws (e.g. `Canvas Lines`'s 4 radial gradient circles).
-const SMALL_OVERLAY_MAX_DIM: u32 = 256;
+/// tight-bbox `SourceOver` fallback draws (e.g. `Canvas Lines`'s 4 radial gradient circles,
+/// which reach ~356x356 at 1600x800 and ~500x500 at 2560x1440).
+const SMALL_OVERLAY_MAX_DIM: u32 = 512;
+
+/// Ring size for streaming CPU-to-GPU overlay upload textures, preventing same-frame
+/// `glTexSubImage2D` overwrites of textures still sampled by in-flight GPU draws.
+const UPLOAD_TEX_RING_LEN: usize = 4;
+
+/// Opt-in testability hook allowing the GL Canvas 2D backend to run on software GL
+/// renderers (such as Mesa `llvmpipe` in headless CI/verification) when explicitly
+/// requested via `ASTRALIS_FORCE_GPU_CANVAS2D=1`.
+fn force_gpu_canvas2d() -> bool {
+    std::env::var_os("ASTRALIS_FORCE_GPU_CANVAS2D").as_deref() == Some(OsStr::new("1"))
+}
 
 /// Returns `true` if `GL_RENDERER` identifies a software OpenGL/GLES rasterizer where
 /// GPU Canvas 2D would be slower than `VelloCPUDrawTarget`.
@@ -152,6 +165,7 @@ struct ArcInstance {
 }
 
 const LINE_VS_BODY: &str = r#"
+in vec2 a_corner;
 in vec4 a_p0_p1;
 in vec4 a_params;
 in vec4 a_color;
@@ -163,10 +177,7 @@ out vec4 v_seg_info;
 out vec4 v_color;
 
 void main() {
-    vec2 corner = vec2(
-        (gl_VertexID == 1 || gl_VertexID == 3) ? 1.0 : -1.0,
-        (gl_VertexID >= 2) ? 1.0 : -1.0
-    );
+    vec2 corner = a_corner;
     vec2 p0 = a_p0_p1.xy;
     vec2 p1 = a_p0_p1.zw;
     vec2 d = p1 - p0;
@@ -244,6 +255,7 @@ void main() {
 "#;
 
 const ARC_VS_BODY: &str = r#"
+in vec2 a_corner;
 in vec4 a_geom;
 in vec4 a_angles;
 in vec4 a_flags;
@@ -258,10 +270,7 @@ out vec4 v_flags;
 out vec4 v_color;
 
 void main() {
-    vec2 corner = vec2(
-        (gl_VertexID == 1 || gl_VertexID == 3) ? 1.0 : -1.0,
-        (gl_VertexID >= 2) ? 1.0 : -1.0
-    );
+    vec2 corner = a_corner;
     float pad = (a_flags.x > 0.5) ? 1.5 : (a_geom.w * 1.45 + 1.5);
     float extent = a_geom.z + pad;
     vec2 offset = corner * extent;
@@ -332,12 +341,15 @@ void main() {
                     dist = length(lp - R * sc) - hw;
                 }
             } else {
-                // Butt cap.
+                // Butt cap: use exact distance to the cap segment `[R - hw, R + hw] * sc`
+                // rather than raw `du`, so `half_sweep > PI/2` arcs near 2*PI never carve
+                // a slit through the opposite side of the stroke.
+                float proj_r = clamp(dot(lp, sc), R - hw, R + hw);
+                float d_cap = length(lp - proj_r * sc);
                 if (du <= 0.0) {
-                    dist = max(abs(r - R) - hw, du);
+                    dist = max(abs(r - R) - hw, -d_cap);
                 } else {
-                    float proj_r = clamp(dot(lp, sc), R - hw, R + hw);
-                    dist = length(lp - proj_r * sc);
+                    dist = d_cap;
                 }
             }
         }
@@ -354,6 +366,8 @@ void main() {
 "#;
 
 const BLIT_VS_BODY: &str = r#"
+in vec2 a_corner;
+
 uniform vec2 u_viewport;
 uniform vec4 u_dst_rect;
 uniform vec4 u_uv_rect;
@@ -363,10 +377,7 @@ uniform vec3 u_xform_y;
 out vec2 v_uv;
 
 void main() {
-    vec2 t = vec2(
-        (gl_VertexID == 1 || gl_VertexID == 3) ? 1.0 : 0.0,
-        (gl_VertexID >= 2) ? 1.0 : 0.0
-    );
+    vec2 t = a_corner * 0.5 + 0.5;
     vec2 local = u_dst_rect.xy + t * u_dst_rect.zw;
     vec2 pos = vec2(
         u_xform_x.x * local.x + u_xform_x.y * local.y + u_xform_x.z,
@@ -419,8 +430,9 @@ struct BlitPipeline {
     u_xform_y: Option<glow::NativeUniformLocation>,
     u_alpha: Option<glow::NativeUniformLocation>,
     u_tex: Option<glow::NativeUniformLocation>,
-    upload_tex: glow::NativeTexture,
-    upload_tex_size: Size2D<i32>,
+    upload_tex_ring: [glow::NativeTexture; UPLOAD_TEX_RING_LEN],
+    upload_tex_sizes: [Size2D<i32>; UPLOAD_TEX_RING_LEN],
+    upload_tex_cursor: usize,
 }
 
 unsafe fn compile_program(
@@ -429,6 +441,7 @@ unsafe fn compile_program(
     vs_body: &str,
     fs_body: &str,
     attribs: &[(u32, &str)],
+    is_embedded: bool,
 ) -> Result<glow::NativeProgram, String> {
     let vs = unsafe { gl.create_shader(glow::VERTEX_SHADER)? };
     let vs_src = format!("{header}{vs_body}");
@@ -464,6 +477,9 @@ unsafe fn compile_program(
         for &(index, name) in attribs {
             gl.bind_attrib_location(program, index, name);
         }
+        if !is_embedded {
+            gl.bind_frag_data_location(program, 0, "frag_color");
+        }
         gl.link_program(program);
         gl.delete_shader(vs);
         gl.delete_shader(fs);
@@ -488,6 +504,7 @@ pub(crate) struct PainterGLContext {
     pending_destroy: Vec<CanvasId>,
     image_buffer_kind: ImageBufferKind,
     max_texture_size: u32,
+    quad_vbo: glow::NativeBuffer,
     line_pipeline: LinePipeline,
     arc_pipeline: ArcPipeline,
     blit_pipeline: BlitPipeline,
@@ -499,6 +516,7 @@ impl PainterGLContext {
         webrender_swap_chains: Canvas2DSwapChains,
         busy_map: Canvas2DBusyMap,
         external_image_id_manager: WebRenderExternalImageIdManager,
+        allow_software: bool,
     ) -> Result<Option<Self>, String> {
         let device = details
             .connection
@@ -506,20 +524,37 @@ impl PainterGLContext {
             .map_err(|e| format!("create_device failed: {e:?}"))?;
 
         let gl_api = details.connection.gl_api();
-        let version = match gl_api {
-            GLApi::GLES => GLVersion { major: 3, minor: 0 },
-            GLApi::GL => GLVersion { major: 3, minor: 2 },
+        // Canvas 2D never uses depth or stencil buffers; requesting ALPHA only cuts
+        // per-surface VRAM in half and avoids depth/stencil attachment mismatches.
+        let flags = ContextAttributeFlags::ALPHA;
+        // Request OpenGL 3.3 Core on desktop GL (where `glVertexAttribDivisor` became core),
+        // falling back cleanly to 3.2 Core if the platform only exposes 3.2 (e.g. legacy CGL).
+        let candidate_versions: &[GLVersion] = match gl_api {
+            GLApi::GLES => &[GLVersion { major: 3, minor: 0 }],
+            GLApi::GL => &[
+                GLVersion { major: 3, minor: 3 },
+                GLVersion { major: 3, minor: 2 },
+            ],
         };
-        let flags = ContextAttributeFlags::ALPHA |
-            ContextAttributeFlags::DEPTH |
-            ContextAttributeFlags::STENCIL;
-        let descriptor = device
-            .create_context_descriptor(&ContextAttributes { version, flags })
-            .map_err(|e| format!("create_context_descriptor failed: {e:?}"))?;
-
-        let mut context = device
-            .create_context(&descriptor, None)
-            .map_err(|e| format!("create_context failed: {e:?}"))?;
+        let mut last_err = String::new();
+        let mut created_context = None;
+        for &version in candidate_versions {
+            match device.create_context_descriptor(&ContextAttributes { version, flags }) {
+                Ok(descriptor) => match device.create_context(&descriptor, None) {
+                    Ok(ctx) => {
+                        created_context = Some(ctx);
+                        break;
+                    },
+                    Err(e) => {
+                        last_err = format!("create_context({version:?}) failed: {e:?}");
+                    },
+                },
+                Err(e) => {
+                    last_err = format!("create_context_descriptor({version:?}) failed: {e:?}");
+                },
+            }
+        }
+        let mut context = created_context.ok_or(last_err)?;
 
         let anchor_surface = match device.create_surface(
             &context,
@@ -552,7 +587,7 @@ impl PainterGLContext {
         };
 
         let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
-        if is_software_gl_renderer(&renderer) {
+        if is_software_gl_renderer(&renderer) && !allow_software {
             info!(
                 "Canvas 2D GPU backend disabled for software GL renderer ({renderer}); using vello_cpu"
             );
@@ -582,14 +617,15 @@ impl PainterGLContext {
             glow::TEXTURE_RECTANGLE => ImageBufferKind::TextureRect,
             _ => ImageBufferKind::Texture2D,
         };
-        let header = if gl.version().is_embedded {
+        let is_embedded = gl.version().is_embedded;
+        let header = if is_embedded {
             "#version 300 es\nprecision highp float;\n"
         } else {
             "#version 150 core\n"
         };
 
-        let pipelines = Self::init_pipelines(&gl, header);
-        let (line_pipeline, arc_pipeline, blit_pipeline) = match pipelines {
+        let pipelines = Self::init_pipelines(&gl, header, is_embedded);
+        let (quad_vbo, line_pipeline, arc_pipeline, blit_pipeline) = match pipelines {
             Ok(p) => p,
             Err(e) => {
                 let _ = anchor_swap_chain.destroy(&device, &mut context);
@@ -614,6 +650,7 @@ impl PainterGLContext {
             pending_destroy: Vec::new(),
             image_buffer_kind,
             max_texture_size,
+            quad_vbo,
             line_pipeline,
             arc_pipeline,
             blit_pipeline,
@@ -623,30 +660,56 @@ impl PainterGLContext {
     fn init_pipelines(
         gl: &glow::Context,
         header: &str,
-    ) -> Result<(LinePipeline, ArcPipeline, BlitPipeline), String> {
+        is_embedded: bool,
+    ) -> Result<(glow::NativeBuffer, LinePipeline, ArcPipeline, BlitPipeline), String> {
         unsafe {
+            // Drain any stale GL error before validating pipeline setup.
+            while gl.get_error() != glow::NO_ERROR {}
+
+            // Shared static 4-vertex unit quad VBO bound at attribute 0 (`divisor = 0`) on
+            // every VAO. Avoids driver bugs with empty VAOs (`blit_vao`) and all-divisor-1
+            // instanced VAOs (`line_vao`, `arc_vao`) on Apple OpenGL / ANGLE / Intel / AMD.
+            let quad_corners: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+            let quad_vbo = gl.create_buffer()?;
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad_vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(&quad_corners),
+                glow::STATIC_DRAW,
+            );
+
             // 1. Line pipeline.
             let line_program = compile_program(
                 gl,
                 header,
                 LINE_VS_BODY,
                 LINE_FS_BODY,
-                &[(0, "a_p0_p1"), (1, "a_params"), (2, "a_color")],
+                &[
+                    (0, "a_corner"),
+                    (1, "a_p0_p1"),
+                    (2, "a_params"),
+                    (3, "a_color"),
+                ],
+                is_embedded,
             )?;
             let line_vao = gl.create_vertex_array()?;
             let line_vbo = gl.create_buffer()?;
             let line_stride = std::mem::size_of::<LineInstance>() as i32;
             gl.bind_vertex_array(Some(line_vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(line_vbo));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad_vbo));
             gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(0, 4, glow::FLOAT, false, line_stride, 0);
-            gl.vertex_attrib_divisor(0, 1);
+            gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
+            gl.vertex_attrib_divisor(0, 0);
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(line_vbo));
             gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, line_stride, 16);
+            gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, line_stride, 0);
             gl.vertex_attrib_divisor(1, 1);
             gl.enable_vertex_attrib_array(2);
-            gl.vertex_attrib_pointer_f32(2, 4, glow::FLOAT, false, line_stride, 32);
+            gl.vertex_attrib_pointer_f32(2, 4, glow::FLOAT, false, line_stride, 16);
             gl.vertex_attrib_divisor(2, 1);
+            gl.enable_vertex_attrib_array(3);
+            gl.vertex_attrib_pointer_f32(3, 4, glow::FLOAT, false, line_stride, 32);
+            gl.vertex_attrib_divisor(3, 1);
             let line_u_viewport = gl.get_uniform_location(line_program, "u_viewport");
             let line_pipeline = LinePipeline {
                 program: line_program,
@@ -663,29 +726,35 @@ impl PainterGLContext {
                 ARC_VS_BODY,
                 ARC_FS_BODY,
                 &[
-                    (0, "a_geom"),
-                    (1, "a_angles"),
-                    (2, "a_flags"),
-                    (3, "a_color"),
+                    (0, "a_corner"),
+                    (1, "a_geom"),
+                    (2, "a_angles"),
+                    (3, "a_flags"),
+                    (4, "a_color"),
                 ],
+                is_embedded,
             )?;
             let arc_vao = gl.create_vertex_array()?;
             let arc_vbo = gl.create_buffer()?;
             let arc_stride = std::mem::size_of::<ArcInstance>() as i32;
             gl.bind_vertex_array(Some(arc_vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(arc_vbo));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad_vbo));
             gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(0, 4, glow::FLOAT, false, arc_stride, 0);
-            gl.vertex_attrib_divisor(0, 1);
+            gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
+            gl.vertex_attrib_divisor(0, 0);
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(arc_vbo));
             gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, arc_stride, 16);
+            gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, arc_stride, 0);
             gl.vertex_attrib_divisor(1, 1);
             gl.enable_vertex_attrib_array(2);
-            gl.vertex_attrib_pointer_f32(2, 4, glow::FLOAT, false, arc_stride, 32);
+            gl.vertex_attrib_pointer_f32(2, 4, glow::FLOAT, false, arc_stride, 16);
             gl.vertex_attrib_divisor(2, 1);
             gl.enable_vertex_attrib_array(3);
-            gl.vertex_attrib_pointer_f32(3, 4, glow::FLOAT, false, arc_stride, 48);
+            gl.vertex_attrib_pointer_f32(3, 4, glow::FLOAT, false, arc_stride, 32);
             gl.vertex_attrib_divisor(3, 1);
+            gl.enable_vertex_attrib_array(4);
+            gl.vertex_attrib_pointer_f32(4, 4, glow::FLOAT, false, arc_stride, 48);
+            gl.vertex_attrib_divisor(4, 1);
             let arc_u_viewport = gl.get_uniform_location(arc_program, "u_viewport");
             let arc_pipeline = ArcPipeline {
                 program: arc_program,
@@ -695,34 +764,78 @@ impl PainterGLContext {
                 u_viewport: arc_u_viewport,
             };
 
-            // 3. Textured Blit pipeline.
-            let blit_program = compile_program(gl, header, BLIT_VS_BODY, BLIT_FS_BODY, &[])?;
+            // 3. Textured Blit pipeline (4-texture ring to avoid same-frame overwrite hazards).
+            let blit_program = compile_program(
+                gl,
+                header,
+                BLIT_VS_BODY,
+                BLIT_FS_BODY,
+                &[(0, "a_corner")],
+                is_embedded,
+            )?;
             let blit_vao = gl.create_vertex_array()?;
-            let upload_tex = gl.create_texture()?;
-            gl.bind_texture(glow::TEXTURE_2D, Some(upload_tex));
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
+            gl.bind_vertex_array(Some(blit_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad_vbo));
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
+            gl.vertex_attrib_divisor(0, 0);
+
+            let mut upload_tex_vec = Vec::with_capacity(UPLOAD_TEX_RING_LEN);
+            for _ in 0..UPLOAD_TEX_RING_LEN {
+                let tex = gl.create_texture()?;
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_WRAP_S,
+                    glow::CLAMP_TO_EDGE as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_WRAP_T,
+                    glow::CLAMP_TO_EDGE as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::LINEAR as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MAG_FILTER,
+                    glow::LINEAR as i32,
+                );
+                upload_tex_vec.push(tex);
+            }
+            let upload_tex_ring: [glow::NativeTexture; UPLOAD_TEX_RING_LEN] = upload_tex_vec
+                .try_into()
+                .expect("exact ring length");
+
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.bind_vertex_array(None);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
+
+            // Establish clean baseline GL state so draws never inherit unexpected driver defaults.
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::STENCIL_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.color_mask(true, true, true, true);
+
+            let init_err = gl.get_error();
+            if init_err != glow::NO_ERROR {
+                gl.delete_buffer(quad_vbo);
+                gl.delete_program(line_pipeline.program);
+                gl.delete_vertex_array(line_pipeline.vao);
+                gl.delete_buffer(line_pipeline.vbo);
+                gl.delete_program(arc_pipeline.program);
+                gl.delete_vertex_array(arc_pipeline.vao);
+                gl.delete_buffer(arc_pipeline.vbo);
+                gl.delete_program(blit_program);
+                gl.delete_vertex_array(blit_vao);
+                for tex in upload_tex_ring {
+                    gl.delete_texture(tex);
+                }
+                return Err(format!("init_pipelines produced GL error {init_err:#x}"));
+            }
 
             let blit_pipeline = BlitPipeline {
                 u_viewport: gl.get_uniform_location(blit_program, "u_viewport"),
@@ -735,11 +848,12 @@ impl PainterGLContext {
                 u_tex: gl.get_uniform_location(blit_program, "u_tex"),
                 program: blit_program,
                 vao: blit_vao,
-                upload_tex,
-                upload_tex_size: Size2D::zero(),
+                upload_tex_ring,
+                upload_tex_sizes: [Size2D::zero(); UPLOAD_TEX_RING_LEN],
+                upload_tex_cursor: 0,
             };
 
-            Ok((line_pipeline, arc_pipeline, blit_pipeline))
+            Ok((quad_vbo, line_pipeline, arc_pipeline, blit_pipeline))
         }
     }
 
@@ -749,6 +863,29 @@ impl PainterGLContext {
             return false;
         }
         true
+    }
+
+    /// Pre-seed 2 extra surfaces into the swap chain's recycle pool so steady-state
+    /// rendering rotates across 3 surfaces (FIFO via `surfman`'s `swap_remove(0)`):
+    /// `CanvasPaintThread` back buffer, `pending_surface`, and the buffer still being
+    /// sampled by WebRender's asynchronous GPU command queue.
+    fn seed_triple_buffer_surfaces(&mut self, swap_chain_id: CanvasId, size: Size2D<i32>) {
+        let Some(swap_chain) = self.webrender_swap_chains.get(swap_chain_id) else {
+            return;
+        };
+        for _ in 0..2 {
+            match self.device.create_surface(
+                &self.context,
+                SurfaceAccess::GPUOnly,
+                SurfaceType::Generic { size },
+            ) {
+                Ok(surface) => swap_chain.recycle_surface(surface),
+                Err(err) => {
+                    debug!("Canvas 2D triple-buffer seed surface failed: {err:?}");
+                    break;
+                },
+            }
+        }
     }
 
     fn create_swap_chain(
@@ -774,6 +911,7 @@ impl PainterGLContext {
                 self.external_image_id_manager.remove(&external_image_id);
                 format!("create_detached_swap_chain failed: {e:?}")
             })?;
+        self.seed_triple_buffer_surfaces(swap_chain_id, size);
         self.busy_map.register(swap_chain_id);
         Ok((swap_chain_id, external_image_id))
     }
@@ -877,14 +1015,26 @@ impl PainterGLContext {
         let Some(swap_chain) = self.webrender_swap_chains.get(swap_chain_id) else {
             return false;
         };
+        // `SwapChain::resize` drains `recycled_surfaces` but leaves `pending_surface` untouched,
+        // which would otherwise leak a stale wrong-size surface into `recycled_surfaces` on the
+        // next swap. Destroy any pending old-size surface before resizing.
+        while let Some(mut stale_pending) = swap_chain.take_pending_surface() {
+            if let Err(err) = self
+                .device
+                .destroy_surface(&mut self.context, &mut stale_pending)
+            {
+                debug!("Canvas 2D destroy stale pending surface failed: {err:?}");
+            }
+        }
         if let Err(err) = swap_chain.resize(&self.device, &mut self.context, new_size) {
             warn!("Canvas 2D resize_swap_chain failed: {err:?}");
             return false;
         }
+        self.seed_triple_buffer_surfaces(swap_chain_id, new_size);
         true
     }
 
-    fn swap_buffers(&mut self, swap_chain_id: CanvasId, preserve: bool) -> bool {
+    fn swap_buffers(&mut self, swap_chain_id: CanvasId) -> bool {
         if self.ensure_attached(swap_chain_id).is_none() {
             return false;
         }
@@ -893,19 +1043,22 @@ impl PainterGLContext {
         };
         unsafe {
             self.gl.disable(glow::SCISSOR_TEST);
-            self.gl.flush();
+            // Guarantee producer GPU draws complete before WebRender's non-shared GL
+            // context imports the surface (EGL/CGL/ANGLE without keyed mutex).
+            self.gl.finish();
             // Drain any pending GL error so surfman surface allocation never fails spuriously.
             let pending_error = self.gl.get_error();
             if pending_error != glow::NO_ERROR {
                 debug!("Canvas 2D GL discarding pending error {pending_error:#x} before swap");
             }
         }
-        let mode = if preserve {
-            PreserveBuffer::Yes(&self.gl)
-        } else {
-            PreserveBuffer::No
-        };
-        if let Err(err) = swap_chain.swap_buffers(&self.device, &mut self.context, mode) {
+        // Always pass `PreserveBuffer::No`: Surfman's `PreserveBuffer::Yes` performs an
+        // undefined 0->0 self-blit on ANGLE (where `framebuffer_object == None`), reads an
+        // unlocked DX-interop surface on WGL, and leaves an unflushed blit on CGL/EGL.
+        // Cross-frame preservation is handled cleanly via per-target `preserve_tex`.
+        if let Err(err) =
+            swap_chain.swap_buffers(&self.device, &mut self.context, PreserveBuffer::No)
+        {
             warn!("Canvas 2D swap_buffers failed: {err:?}");
             return false;
         }
@@ -916,6 +1069,84 @@ impl PainterGLContext {
             }
         }
         true
+    }
+
+    fn delete_texture(&mut self, tex: glow::NativeTexture) {
+        if self.make_current() {
+            unsafe {
+                self.gl.delete_texture(tex);
+            }
+        }
+    }
+
+    fn copy_fbo_to_texture(
+        &mut self,
+        fbo: Option<glow::NativeFramebuffer>,
+        size: Size2D<u32>,
+        tex: &mut Option<glow::NativeTexture>,
+        tex_size: &mut Size2D<u32>,
+    ) {
+        if size.is_empty() {
+            return;
+        }
+        let w = size.width as i32;
+        let h = size.height as i32;
+        unsafe {
+            let handle = match *tex {
+                Some(existing) => existing,
+                None => match self.gl.create_texture() {
+                    Ok(created) => {
+                        *tex = Some(created);
+                        *tex_size = Size2D::zero();
+                        created
+                    },
+                    Err(err) => {
+                        warn!("Canvas 2D preserve texture allocation failed: {err}");
+                        return;
+                    },
+                },
+            };
+            self.gl.active_texture(glow::TEXTURE0);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(handle));
+            if *tex_size != size {
+                self.gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_WRAP_S,
+                    glow::CLAMP_TO_EDGE as i32,
+                );
+                self.gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_WRAP_T,
+                    glow::CLAMP_TO_EDGE as i32,
+                );
+                self.gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::NEAREST as i32,
+                );
+                self.gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MAG_FILTER,
+                    glow::NEAREST as i32,
+                );
+                self.gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    w,
+                    h,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                *tex_size = size;
+            }
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, fbo);
+            self.gl
+                .copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+            self.gl.bind_texture(glow::TEXTURE_2D, None);
+        }
     }
 
     fn clear_fbo(&mut self, fbo: Option<glow::NativeFramebuffer>, size: Size2D<u32>, rgba: [f32; 4]) {
@@ -976,12 +1207,16 @@ impl PainterGLContext {
             self.gl.bind_vertex_array(Some(self.line_pipeline.vao));
             self.gl
                 .bind_buffer(glow::ARRAY_BUFFER, Some(self.line_pipeline.vbo));
-            if bytes.len() > self.line_pipeline.vbo_capacity_bytes {
-                let new_cap = bytes.len().next_power_of_two().max(4096);
-                self.gl
-                    .buffer_data_size(glow::ARRAY_BUFFER, new_cap as i32, glow::STREAM_DRAW);
-                self.line_pipeline.vbo_capacity_bytes = new_cap;
-            }
+            // Always orphan the streaming VBO before uploading so repeated draws within
+            // the same frame never stall on or clobber in-flight GPU vertex reads.
+            let cap = bytes
+                .len()
+                .max(self.line_pipeline.vbo_capacity_bytes)
+                .next_power_of_two()
+                .max(4096);
+            self.gl
+                .buffer_data_size(glow::ARRAY_BUFFER, cap as i32, glow::STREAM_DRAW);
+            self.line_pipeline.vbo_capacity_bytes = cap;
             self.gl
                 .buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
             self.gl
@@ -1015,12 +1250,16 @@ impl PainterGLContext {
             self.gl.bind_vertex_array(Some(self.arc_pipeline.vao));
             self.gl
                 .bind_buffer(glow::ARRAY_BUFFER, Some(self.arc_pipeline.vbo));
-            if bytes.len() > self.arc_pipeline.vbo_capacity_bytes {
-                let new_cap = bytes.len().next_power_of_two().max(4096);
-                self.gl
-                    .buffer_data_size(glow::ARRAY_BUFFER, new_cap as i32, glow::STREAM_DRAW);
-                self.arc_pipeline.vbo_capacity_bytes = new_cap;
-            }
+            // Always orphan the streaming VBO before uploading so repeated draws within
+            // the same frame never stall on or clobber in-flight GPU vertex reads.
+            let cap = bytes
+                .len()
+                .max(self.arc_pipeline.vbo_capacity_bytes)
+                .next_power_of_two()
+                .max(4096);
+            self.gl
+                .buffer_data_size(glow::ARRAY_BUFFER, cap as i32, glow::STREAM_DRAW);
+            self.arc_pipeline.vbo_capacity_bytes = cap;
             self.gl
                 .buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
             self.gl
@@ -1029,13 +1268,13 @@ impl PainterGLContext {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn upload_and_blit_rgba8(
+    fn blit_existing_texture(
         &mut self,
         fbo: Option<glow::NativeFramebuffer>,
         viewport: Size2D<u32>,
-        pixels: &[u8],
+        tex: glow::NativeTexture,
+        tex_size: Size2D<i32>,
         upload_size: Size2D<u32>,
-        unpack_row_length_px: u32,
         uv_rect: [f32; 4],
         dst_rect: [f32; 4],
         transform: Transform2D<f64>,
@@ -1043,51 +1282,40 @@ impl PainterGLContext {
         alpha: f32,
         blend_src_over: bool,
     ) {
-        if upload_size.is_empty() {
+        if upload_size.is_empty() || tex_size.width <= 0 || tex_size.height <= 0 {
             return;
         }
-        let upload_w = upload_size.width as i32;
-        let upload_h = upload_size.height as i32;
+        let upload_w = upload_size.width as f32;
+        let upload_h = upload_size.height as f32;
+        let tex_w = tex_size.width as f32;
+        let tex_h = tex_size.height as f32;
+        let scale_u = upload_w / tex_w;
+        let scale_v = upload_h / tex_h;
+
+        let u0 = uv_rect[0] * scale_u;
+        let v0 = uv_rect[1] * scale_v;
+        let u1 = uv_rect[2] * scale_u;
+        let v1 = uv_rect[3] * scale_v;
+
+        // Clamp strictly to the half-texel interior of the active `uv_rect` sub-region
+        // within `[0..upload_size]` so `GL_LINEAR` never bleeds outside sub-rect `drawImage`
+        // bounds or into stale texels when reusing a larger texture slot.
+        let half_u = 0.5 / tex_w;
+        let half_v = 0.5 / tex_h;
+        let max_valid_u = (upload_w - 0.5).max(0.5) / tex_w;
+        let max_valid_v = (upload_h - 0.5).max(0.5) / tex_h;
+        let u_lo = u0.min(u1);
+        let u_hi = u0.max(u1);
+        let v_lo = v0.min(v1);
+        let v_hi = v0.max(v1);
+        let min_u = (u_lo + half_u).clamp(half_u, max_valid_u);
+        let max_u = (u_hi - half_u).clamp(min_u, max_valid_u);
+        let min_v = (v_lo + half_v).clamp(half_v, max_valid_v);
+        let max_v = (v_hi - half_v).clamp(min_v, max_valid_v);
+
         unsafe {
             self.gl.active_texture(glow::TEXTURE0);
-            self.gl
-                .bind_texture(glow::TEXTURE_2D, Some(self.blit_pipeline.upload_tex));
-            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-            self.gl
-                .pixel_store_i32(glow::UNPACK_ROW_LENGTH, unpack_row_length_px as i32);
-
-            if self.blit_pipeline.upload_tex_size.width < upload_w ||
-                self.blit_pipeline.upload_tex_size.height < upload_h
-            {
-                let alloc_w = self.blit_pipeline.upload_tex_size.width.max(upload_w);
-                let alloc_h = self.blit_pipeline.upload_tex_size.height.max(upload_h);
-                self.gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    glow::RGBA as i32,
-                    alloc_w,
-                    alloc_h,
-                    0,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(None),
-                );
-                self.blit_pipeline.upload_tex_size = Size2D::new(alloc_w, alloc_h);
-            }
-
-            self.gl.tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                0,
-                0,
-                upload_w,
-                upload_h,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(pixels)),
-            );
-            self.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
-
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             let gl_filter = match filter {
                 Filter::Bilinear => glow::LINEAR as i32,
                 Filter::Nearest => glow::NEAREST as i32,
@@ -1096,18 +1324,6 @@ impl PainterGLContext {
                 .tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, gl_filter);
             self.gl
                 .tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, gl_filter);
-
-            // Remap normalized [0..1] uv_rect within upload_size into the allocated texture extent,
-            // and clamp to half-texel interior of [0..upload_size] so GL_LINEAR never bleeds into
-            // stale texels when reusing a larger upload_tex.
-            let tex_w = self.blit_pipeline.upload_tex_size.width as f32;
-            let tex_h = self.blit_pipeline.upload_tex_size.height as f32;
-            let scale_u = (upload_w as f32) / tex_w;
-            let scale_v = (upload_h as f32) / tex_h;
-            let min_u = 0.5 / tex_w;
-            let min_v = 0.5 / tex_h;
-            let max_u = ((upload_w as f32) - 0.5).max(0.5) / tex_w;
-            let max_v = ((upload_h as f32) - 0.5).max(0.5) / tex_h;
 
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, fbo);
             self.gl
@@ -1133,13 +1349,8 @@ impl PainterGLContext {
                 dst_rect[2],
                 dst_rect[3],
             );
-            self.gl.uniform_4_f32(
-                self.blit_pipeline.u_uv_rect.as_ref(),
-                uv_rect[0] * scale_u,
-                uv_rect[1] * scale_v,
-                uv_rect[2] * scale_u,
-                uv_rect[3] * scale_v,
-            );
+            self.gl
+                .uniform_4_f32(self.blit_pipeline.u_uv_rect.as_ref(), u0, v0, u1, v1);
             self.gl.uniform_4_f32(
                 self.blit_pipeline.u_uv_clamp.as_ref(),
                 min_u,
@@ -1165,6 +1376,85 @@ impl PainterGLContext {
             self.gl.bind_vertex_array(Some(self.blit_pipeline.vao));
             self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn upload_and_blit_rgba8(
+        &mut self,
+        fbo: Option<glow::NativeFramebuffer>,
+        viewport: Size2D<u32>,
+        pixels: &[u8],
+        upload_size: Size2D<u32>,
+        unpack_row_length_px: u32,
+        uv_rect: [f32; 4],
+        dst_rect: [f32; 4],
+        transform: Transform2D<f64>,
+        filter: Filter,
+        alpha: f32,
+        blend_src_over: bool,
+    ) {
+        if upload_size.is_empty() {
+            return;
+        }
+        let upload_w = upload_size.width as i32;
+        let upload_h = upload_size.height as i32;
+        let slot = self.blit_pipeline.upload_tex_cursor;
+        self.blit_pipeline.upload_tex_cursor = (slot + 1) % UPLOAD_TEX_RING_LEN;
+        let tex = self.blit_pipeline.upload_tex_ring[slot];
+        let mut tex_size = self.blit_pipeline.upload_tex_sizes[slot];
+
+        unsafe {
+            self.gl.active_texture(glow::TEXTURE0);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            self.gl
+                .pixel_store_i32(glow::UNPACK_ROW_LENGTH, unpack_row_length_px as i32);
+
+            if tex_size.width < upload_w || tex_size.height < upload_h {
+                let alloc_w = tex_size.width.max(upload_w);
+                let alloc_h = tex_size.height.max(upload_h);
+                self.gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    alloc_w,
+                    alloc_h,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                tex_size = Size2D::new(alloc_w, alloc_h);
+                self.blit_pipeline.upload_tex_sizes[slot] = tex_size;
+            }
+
+            self.gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                upload_w,
+                upload_h,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(pixels)),
+            );
+            self.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+        }
+
+        self.blit_existing_texture(
+            fbo,
+            viewport,
+            tex,
+            tex_size,
+            upload_size,
+            uv_rect,
+            dst_rect,
+            transform,
+            filter,
+            alpha,
+            blend_src_over,
+        );
     }
 
     fn read_fbo_rect(
@@ -1196,6 +1486,7 @@ impl Drop for PainterGLContext {
     fn drop(&mut self) {
         if self.make_current() {
             unsafe {
+                self.gl.delete_buffer(self.quad_vbo);
                 self.gl.delete_program(self.line_pipeline.program);
                 self.gl.delete_vertex_array(self.line_pipeline.vao);
                 self.gl.delete_buffer(self.line_pipeline.vbo);
@@ -1204,7 +1495,9 @@ impl Drop for PainterGLContext {
                 self.gl.delete_buffer(self.arc_pipeline.vbo);
                 self.gl.delete_program(self.blit_pipeline.program);
                 self.gl.delete_vertex_array(self.blit_pipeline.vao);
-                self.gl.delete_texture(self.blit_pipeline.upload_tex);
+                for tex in self.blit_pipeline.upload_tex_ring {
+                    self.gl.delete_texture(tex);
+                }
             }
             for id in self.pending_destroy.drain(..) {
                 let _ = self
@@ -1269,6 +1562,7 @@ impl GLBackendManager {
             self.webrender_swap_chains.clone(),
             self.busy_map.clone(),
             self.external_image_id_manager.clone(),
+            force_gpu_canvas2d(),
         ) {
             Ok(Some(ctx)) => {
                 let rc = Rc::new(RefCell::new(ctx));
@@ -1340,6 +1634,9 @@ pub(crate) struct SurfmanGLDrawTarget {
     gpu_state: GpuSurfaceState,
     cpu_fallback: Option<VelloCPUDrawTarget>,
     small_overlay_scratch: Option<VelloCPUDrawTarget>,
+    preserve_tex: Option<glow::NativeTexture>,
+    preserve_tex_size: Size2D<u32>,
+    preserve_pending: bool,
     is_opaque: bool,
     dirty_since_present: bool,
     has_swapped_once: bool,
@@ -1347,7 +1644,11 @@ pub(crate) struct SurfmanGLDrawTarget {
 
 impl Drop for SurfmanGLDrawTarget {
     fn drop(&mut self) {
-        self.gl_ctx.borrow_mut().retire_swap_chain(self.swap_chain_id);
+        let mut ctx = self.gl_ctx.borrow_mut();
+        if let Some(tex) = self.preserve_tex.take() {
+            ctx.delete_texture(tex);
+        }
+        ctx.retire_swap_chain(self.swap_chain_id);
     }
 }
 
@@ -1371,6 +1672,9 @@ impl SurfmanGLDrawTarget {
             gpu_state: GpuSurfaceState::Cleared,
             cpu_fallback: None,
             small_overlay_scratch: None,
+            preserve_tex: None,
+            preserve_tex_size: Size2D::zero(),
+            preserve_pending: false,
             is_opaque: false,
             dirty_since_present: true,
             has_swapped_once: false,
@@ -1392,24 +1696,48 @@ impl SurfmanGLDrawTarget {
     }
 
     /// Ensure the GL FBO is authoritative (uploading `cpu_fallback` if currently `CpuSynced`),
+    /// materialize any lazily-preserved previous frame if not superseded by a full clear,
     /// and flush any pending clear + instanced batches to the GL FBO.
     fn flush_gpu_batches(&mut self) {
         if self.gpu_state == GpuSurfaceState::CpuSynced {
             self.upload_cpu_fallback_to_gpu();
         }
         let has_clear = self.pending_clear.is_some();
+        if has_clear {
+            self.preserve_pending = false;
+        }
+        let has_preserve = self.preserve_pending;
         let has_lines = !self.line_instances.is_empty();
         let has_arcs = !self.arc_instances.is_empty();
-        if !has_clear && !has_lines && !has_arcs {
+        if !has_preserve && !has_clear && !has_lines && !has_arcs {
             return;
         }
         let mut ctx = self.gl_ctx.borrow_mut();
         let Some(fbo) = ctx.ensure_attached(self.swap_chain_id) else {
+            self.preserve_pending = false;
             self.pending_clear = None;
             self.line_instances.clear();
             self.arc_instances.clear();
             return;
         };
+        if has_preserve {
+            self.preserve_pending = false;
+            if let Some(tex) = self.preserve_tex {
+                ctx.blit_existing_texture(
+                    fbo,
+                    self.size,
+                    tex,
+                    self.preserve_tex_size.cast(),
+                    self.size,
+                    [0.0, 0.0, 1.0, 1.0],
+                    [0.0, 0.0, self.size.width as f32, self.size.height as f32],
+                    Transform2D::identity(),
+                    Filter::Nearest,
+                    1.0,
+                    false,
+                );
+            }
+        }
         if let Some(rgba) = self.pending_clear.take() {
             ctx.clear_fbo(fbo, self.size, rgba);
         }
@@ -1427,6 +1755,7 @@ impl SurfmanGLDrawTarget {
         if self.gpu_state != GpuSurfaceState::CpuSynced {
             return;
         }
+        self.preserve_pending = false;
         let Some(ref mut cpu) = self.cpu_fallback else {
             self.gpu_state = GpuSurfaceState::Cleared;
             return;
@@ -1466,6 +1795,7 @@ impl SurfmanGLDrawTarget {
         }
         let was_cleared = self.is_cleared();
         let snapshot = if was_cleared {
+            self.preserve_pending = false;
             Snapshot::cleared(self.size)
         } else {
             self.flush_gpu_batches();
@@ -1499,6 +1829,7 @@ impl SurfmanGLDrawTarget {
             _ => VelloCPUDrawTarget::new_with_snapshot_and_clips(self.size, snapshot, &self.clips),
         };
         self.cpu_fallback = Some(cpu);
+        self.preserve_pending = false;
         self.pending_clear = None;
         self.line_instances.clear();
         self.arc_instances.clear();
@@ -1978,10 +2309,18 @@ impl GenericDrawTarget for SurfmanGLDrawTarget {
         self.line_instances.clear();
         self.arc_instances.clear();
         self.cpu_fallback = None;
+        self.preserve_pending = false;
         self.size = new_size;
-        self.gl_ctx
-            .borrow_mut()
-            .resize_swap_chain(self.swap_chain_id, new_size.cast());
+        {
+            let mut ctx = self.gl_ctx.borrow_mut();
+            if self.preserve_tex_size != new_size {
+                if let Some(tex) = self.preserve_tex.take() {
+                    ctx.delete_texture(tex);
+                }
+                self.preserve_tex_size = Size2D::zero();
+            }
+            ctx.resize_swap_chain(self.swap_chain_id, new_size.cast());
+        }
         self.pending_clear = Some([0.0, 0.0, 0.0, 0.0]);
         self.gpu_state = GpuSurfaceState::Cleared;
         self.is_opaque = false;
@@ -1996,6 +2335,7 @@ impl GenericDrawTarget for SurfmanGLDrawTarget {
         if let Some(ref mut cpu) = self.cpu_fallback {
             cpu.clear_to_transparent_black();
         }
+        self.preserve_pending = false;
         self.pending_clear = Some([0.0, 0.0, 0.0, 0.0]);
         self.gpu_state = GpuSurfaceState::Cleared;
         self.is_opaque = false;
@@ -2006,7 +2346,13 @@ impl GenericDrawTarget for SurfmanGLDrawTarget {
         &self,
         ops: &mut malloc_size_of::MallocSizeOfOps,
     ) -> Option<Vec<CanvasStoreSizesPerType>> {
-        let gpu_bytes = self.size.width as usize * self.size.height as usize * 4 * 2;
+        let surface_bytes = self.size.width as usize * self.size.height as usize * 4;
+        let preserve_bytes = if self.preserve_tex.is_some() {
+            self.preserve_tex_size.width as usize * self.preserve_tex_size.height as usize * 4
+        } else {
+            0
+        };
+        let gpu_bytes = surface_bytes * 3 + preserve_bytes;
         let cpu_bytes: usize = self.cpu_fallback.as_ref().map_or(0, |cpu| {
             cpu.canvas_store_sizes(ops)
                 .into_iter()
@@ -2044,6 +2390,7 @@ impl GenericDrawTarget for SurfmanGLDrawTarget {
             if let Some(ref mut cpu) = self.cpu_fallback {
                 cpu.clear_to_transparent_black();
             }
+            self.preserve_pending = false;
             self.pending_clear = Some([0.0, 0.0, 0.0, 0.0]);
             self.gpu_state = GpuSurfaceState::Cleared;
             self.is_opaque = false;
@@ -2184,6 +2531,7 @@ impl GenericDrawTarget for SurfmanGLDrawTarget {
 
         if is_full {
             // Discarding prior GPU state avoids redundant work before replacing the whole surface.
+            self.preserve_pending = false;
             self.pending_clear = None;
             self.line_instances.clear();
             self.arc_instances.clear();
@@ -2439,6 +2787,7 @@ impl GenericDrawTarget for SurfmanGLDrawTarget {
                         rgba[2] * rgba[3],
                         rgba[3],
                     ];
+                    self.preserve_pending = false;
                     self.pending_clear = Some(premul);
                     self.is_opaque = rgba[3] >= 1.0;
                     self.gpu_state = if rgba[3] <= 0.0 {
@@ -2703,13 +3052,28 @@ impl GenericDrawTarget for SurfmanGLDrawTarget {
     fn image_descriptor_and_serializable_data(
         &mut self,
     ) -> (ImageDescriptor, SerializableImageData) {
-        let was_cleared = self.is_cleared();
-        self.flush_gpu_batches();
-
         if !self.has_swapped_once || self.dirty_since_present {
-            self.gl_ctx
-                .borrow_mut()
-                .swap_buffers(self.swap_chain_id, !was_cleared);
+            let was_cleared = self.is_cleared();
+            self.flush_gpu_batches();
+
+            {
+                let mut ctx = self.gl_ctx.borrow_mut();
+                if !was_cleared {
+                    if let Some(fbo) = ctx.ensure_attached(self.swap_chain_id) {
+                        ctx.copy_fbo_to_texture(
+                            fbo,
+                            self.size,
+                            &mut self.preserve_tex,
+                            &mut self.preserve_tex_size,
+                        );
+                        self.preserve_pending = self.preserve_tex.is_some();
+                    }
+                } else {
+                    self.preserve_pending = false;
+                }
+                ctx.swap_buffers(self.swap_chain_id);
+            }
+
             if was_cleared {
                 // Swap with PreserveBuffer::No left a recycled back buffer; clear lazily before next draw.
                 self.pending_clear = Some([0.0, 0.0, 0.0, 0.0]);
@@ -2909,5 +3273,376 @@ mod tests {
         );
         assert_eq!(full.is_full, 1.0);
         assert_eq!(full.is_fill, 1.0);
+    }
+
+    #[test]
+    fn surfman_gl_matches_vello_cpu_for_canvas_lines_arcs_preserve_and_resize() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use glow::HasContext as _;
+        use paint_api::{PainterSurfmanDetails, WebRenderExternalImageIdManager};
+        use pixels::{SnapshotAlphaMode, SnapshotPixelFormat};
+        use servo_canvas_traits::canvas::{
+            Canvas2DBusyMap, CanvasGradientStop, CompositionOptions, FillOrStrokeStyle, FillRule,
+            LineJoinStyle, LineOptions, LinearGradientStyle, Path,
+        };
+        use style::color::AbsoluteColor;
+        use surfman::Connection;
+        use surfman::chains::{SwapChainAPI, SwapChains, SwapChainsAPI};
+
+        use crate::backend::GenericDrawTarget;
+        use crate::vello_cpu_backend::VelloCPUDrawTarget;
+
+        use super::{PainterGLContext, SurfmanGLDrawTarget};
+
+        let Ok(connection) = Connection::new() else {
+            return;
+        };
+        let Ok(adapter) = connection
+            .create_software_adapter()
+            .or_else(|_| connection.create_adapter())
+        else {
+            return;
+        };
+        let swap_chains = SwapChains::new();
+        let busy_map = Canvas2DBusyMap::default();
+        let id_manager = WebRenderExternalImageIdManager::default();
+        let Ok(Some(gl_ctx)) = PainterGLContext::try_new(
+            PainterSurfmanDetails {
+                connection,
+                adapter,
+            },
+            swap_chains.clone(),
+            busy_map,
+            id_manager,
+            true,
+        ) else {
+            return;
+        };
+        let gl_ctx = Rc::new(RefCell::new(gl_ctx));
+
+        let read_premul_rgba = |snap: pixels::Snapshot| -> Vec<u8> {
+            let mut s = snap;
+            s.transform(
+                SnapshotAlphaMode::Transparent {
+                    premultiplied: true,
+                },
+                SnapshotPixelFormat::RGBA,
+            );
+            s.into()
+        };
+        let px_at = |buf: &[u8], w: u32, x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let assert_pixel_close = |label: &str, actual: [u8; 4], expected: [u8; 4], tol: u8| {
+            for c in 0..4 {
+                assert!(
+                    actual[c].abs_diff(expected[c]) <= tol,
+                    "{label}: channel {c} actual={actual:?} expected={expected:?} (tol={tol})"
+                );
+            }
+        };
+
+        // 1. Resize sequence mimicking MotionMark `Stage.initialize` (300x150 -> 400x150 -> 400x300)
+        //    and verifying zero stale wrong-size surfaces remain in `SwapChain`.
+        let mut gl = SurfmanGLDrawTarget::try_new(Size2D::new(300, 150), Rc::clone(&gl_ctx))
+            .expect("create initial GL target");
+        let _ = gl.image_descriptor_and_serializable_data();
+        gl.resize_and_clear(Size2D::new(400, 150));
+        let _ = gl.image_descriptor_and_serializable_data();
+        gl.resize_and_clear(Size2D::new(400, 300));
+        let _ = gl.image_descriptor_and_serializable_data();
+        {
+            let sc = swap_chains.get(gl.swap_chain_id).expect("swap chain");
+            assert_eq!(sc.size(), Size2D::new(400, 300));
+            let mut popped = Vec::new();
+            while let Some(surf) = sc.take_surface() {
+                let info = gl_ctx.borrow().device.surface_info(&surf);
+                assert_eq!(
+                    info.size,
+                    Size2D::new(400, 300),
+                    "leaked wrong-size surface in SwapChain after resize: {:?}",
+                    info.size
+                );
+                popped.push(surf);
+            }
+            assert!(
+                popped.len() >= 2,
+                "expected triple-buffered swap chain to hold >=2 available surfaces, got {}",
+                popped.len()
+            );
+            for surf in popped {
+                sc.recycle_surface(surf);
+            }
+        }
+
+        let size = Size2D::new(400u32, 300u32);
+        let mut cpu = VelloCPUDrawTarget::new(size);
+        let identity = Transform2D::identity();
+        let src_over = CompositionOptions {
+            alpha: 1.0,
+            composition_operation: super::CompositionOrBlending::Composition(
+                super::CompositionStyle::SourceOver,
+            ),
+        };
+        let mk_line_opts = |width: f64, cap_style: LineCapStyle| LineOptions {
+            width,
+            cap_style,
+            join_style: LineJoinStyle::Miter,
+            miter_limit: 10.0,
+            dash: Vec::new(),
+            dash_offset: 0.0,
+        };
+
+        // 2. MotionMark `Canvas Lines`: 4 stroked+filled+LinearGradient circles + radial Square-cap lines.
+        let full_rect = Rect::new(Point2D::zero(), Size2D::new(400.0f32, 300.0f32));
+        gl.clear_rect(&full_rect, identity);
+        cpu.clear_rect(&full_rect, identity);
+
+        let stroke_colors = [
+            AbsoluteColor::srgb_legacy(0xe0, 0x10, 0x40, 1.0),
+            AbsoluteColor::srgb_legacy(0x10, 0xc0, 0x30, 1.0),
+            AbsoluteColor::srgb_legacy(0x74, 0x4c, 0xba, 1.0),
+            AbsoluteColor::srgb_legacy(0xe0, 0x50, 0x10, 1.0),
+        ];
+        let fill_colors = [
+            AbsoluteColor::srgb_legacy(0x70, 0x05, 0x1d, 1.0),
+            AbsoluteColor::srgb_legacy(0x01, 0x61, 0x12, 1.0),
+            AbsoluteColor::srgb_legacy(0x2f, 0x0c, 0x6e, 1.0),
+            AbsoluteColor::srgb_legacy(0x70, 0x27, 0x01, 1.0),
+        ];
+        let circle_x = [70.0, 155.0, 245.0, 330.0];
+        let circle_y = [210.0, 90.0, 210.0, 90.0];
+        let radius = 42.0;
+        let grad = FillOrStrokeStyle::LinearGradient(LinearGradientStyle::new(
+            40.0,
+            20.0,
+            360.0,
+            280.0,
+            vec![
+                CanvasGradientStop {
+                    offset: 0.0,
+                    color: AbsoluteColor::srgb_legacy(48, 48, 96, 0.4),
+                },
+                CanvasGradientStop {
+                    offset: 1.0,
+                    color: AbsoluteColor::srgb_legacy(96, 96, 48, 0.4),
+                },
+            ],
+        ));
+        for i in 0..4 {
+            let mut path = Path::new();
+            path.arc(circle_x[i], circle_y[i], radius, 0.0, TAU, false)
+                .unwrap();
+            for dt_is_gl in [true, false] {
+                if dt_is_gl {
+                    gl.stroke(
+                        &path,
+                        FillOrStrokeStyle::Color(stroke_colors[i]),
+                        mk_line_opts(15.0, LineCapStyle::Square),
+                        src_over,
+                        identity,
+                    );
+                    gl.fill(
+                        &path,
+                        FillRule::Nonzero,
+                        FillOrStrokeStyle::Color(fill_colors[i]),
+                        src_over,
+                        identity,
+                    );
+                    gl.fill(&path, FillRule::Nonzero, grad.clone(), src_over, identity);
+                } else {
+                    cpu.stroke(
+                        &path,
+                        FillOrStrokeStyle::Color(stroke_colors[i]),
+                        mk_line_opts(15.0, LineCapStyle::Square),
+                        src_over,
+                        identity,
+                    );
+                    cpu.fill(
+                        &path,
+                        FillRule::Nonzero,
+                        FillOrStrokeStyle::Color(fill_colors[i]),
+                        src_over,
+                        identity,
+                    );
+                    cpu.fill(&path, FillRule::Nonzero, grad.clone(), src_over, identity);
+                }
+            }
+        }
+        for i in 0..48 {
+            let c = i % 4;
+            let theta = (i as f64) * 0.53;
+            let dir = if (i / 4) % 2 == 0 { 1.0 } else { -1.0 };
+            let len = 16.0 + ((i * 7) % 20) as f64;
+            let sx = circle_x[c] + radius * theta.cos();
+            let sy = circle_y[c] + radius * theta.sin();
+            let ex = sx + dir * len * theta.cos();
+            let ey = sy + dir * len * theta.sin();
+            let mut seg = Path::new();
+            seg.move_to(sx, sy);
+            seg.line_to(ex, ey);
+            let width = 3.0 + (i % 7) as f64;
+            gl.stroke(
+                &seg,
+                FillOrStrokeStyle::Color(stroke_colors[c]),
+                mk_line_opts(width, LineCapStyle::Square),
+                src_over,
+                identity,
+            );
+            cpu.stroke(
+                &seg,
+                FillOrStrokeStyle::Color(stroke_colors[c]),
+                mk_line_opts(width, LineCapStyle::Square),
+                src_over,
+                identity,
+            );
+        }
+
+        let gl_lines_px = read_premul_rgba(gl.snapshot());
+        let cpu_lines_px = read_premul_rgba(cpu.snapshot());
+        // Verify each circle center (proves solid fill + LinearGradient small_overlay_scratch offset).
+        for i in 0..4 {
+            let cx = circle_x[i] as u32;
+            let cy = circle_y[i] as u32;
+            assert_pixel_close(
+                &format!("Canvas Lines circle {i} center"),
+                px_at(&gl_lines_px, size.width, cx, cy),
+                px_at(&cpu_lines_px, size.width, cx, cy),
+                4,
+            );
+        }
+        let mut major_diff_pixels = 0usize;
+        for (a, b) in gl_lines_px.chunks_exact(4).zip(cpu_lines_px.chunks_exact(4)) {
+            let max_d = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+            if max_d > 32 {
+                major_diff_pixels += 1;
+            }
+        }
+        assert!(
+            major_diff_pixels < (size.width * size.height) as usize / 50,
+            "Canvas Lines GL vs CPU diverged on {major_diff_pixels} pixels (>2%)"
+        );
+
+        // 3. MotionMark `Canvas Arcs`: >180deg Butt-cap arc near 360deg (no opposite-side slit)
+        //    + CW/CCW `lineTo+arc+lineTo` PieWedge directly on GPU.
+        gl.clear_rect(&full_rect, identity);
+        cpu.clear_rect(&full_rect, identity);
+
+        let mut near_full = Path::new();
+        near_full.arc(100.0, 150.0, 60.0, 0.0, 6.27, false).unwrap();
+        let red = AbsoluteColor::srgb_legacy(224, 16, 64, 1.0);
+        gl.stroke(
+            &near_full,
+            FillOrStrokeStyle::Color(red),
+            mk_line_opts(16.0, LineCapStyle::Butt),
+            src_over,
+            identity,
+        );
+        cpu.stroke(
+            &near_full,
+            FillOrStrokeStyle::Color(red),
+            mk_line_opts(16.0, LineCapStyle::Butt),
+            src_over,
+            identity,
+        );
+
+        let green = AbsoluteColor::srgb_legacy(16, 192, 48, 1.0);
+        let mut wedge = Path::new();
+        wedge.line_to(270.0, 150.0);
+        wedge.arc(270.0, 150.0, 65.0, 0.3, 4.4, false).unwrap();
+        wedge.line_to(270.0, 150.0);
+        gl.fill(&wedge, FillRule::Nonzero, FillOrStrokeStyle::Color(green), src_over, identity);
+        cpu.fill(&wedge, FillRule::Nonzero, FillOrStrokeStyle::Color(green), src_over, identity);
+
+        let orange = AbsoluteColor::srgb_legacy(224, 80, 16, 1.0);
+        let mut ccw_wedge = Path::new();
+        ccw_wedge.line_to(350.0, 70.0);
+        ccw_wedge.arc(350.0, 70.0, 45.0, 1.8, 0.2, true).unwrap();
+        ccw_wedge.line_to(350.0, 70.0);
+        gl.fill(&ccw_wedge, FillRule::Nonzero, FillOrStrokeStyle::Color(orange), src_over, identity);
+        cpu.fill(&ccw_wedge, FillRule::Nonzero, FillOrStrokeStyle::Color(orange), src_over, identity);
+        // Verify both CW and CCW pie wedges stayed on GPU batch without flushing to CPU.
+        assert_eq!(gl.gpu_state, super::GpuSurfaceState::GpuActive);
+
+        let gl_arcs_px = read_premul_rgba(gl.snapshot());
+        let cpu_arcs_px = read_premul_rgba(cpu.snapshot());
+        // Opposite side of the 359.2deg arc `(cx - R, cy) = (40, 150)` must be solid red (no slit!).
+        assert_pixel_close(
+            "359.2deg Butt-cap opposite side (no slit)",
+            px_at(&gl_arcs_px, size.width, 40, 150),
+            px_at(&cpu_arcs_px, size.width, 40, 150),
+            2,
+        );
+        // Interior of the >180deg CW pie wedge `(270, 185)` must be solid green.
+        assert_pixel_close(
+            "CW PieWedge interior",
+            px_at(&gl_arcs_px, size.width, 270, 185),
+            px_at(&cpu_arcs_px, size.width, 270, 185),
+            2,
+        );
+        // Interior of the CCW pie wedge `(365, 92)` (angle ~1.0 rad) must be solid orange.
+        assert_pixel_close(
+            "CCW PieWedge interior",
+            px_at(&gl_arcs_px, size.width, 365, 92),
+            px_at(&cpu_arcs_px, size.width, 365, 92),
+            2,
+        );
+        let mut arc_diff_pixels = 0usize;
+        for (a, b) in gl_arcs_px.chunks_exact(4).zip(cpu_arcs_px.chunks_exact(4)) {
+            let max_d = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+            if max_d > 32 {
+                arc_diff_pixels += 1;
+            }
+        }
+        assert!(
+            arc_diff_pixels < (size.width * size.height) as usize / 100,
+            "Canvas Arcs GL vs CPU diverged on {arc_diff_pixels} pixels (>1%)"
+        );
+        println!(
+            "Mesa GL vs VelloCPU verified: Canvas Lines major_diff={major_diff_pixels}/{} px, Canvas Arcs major_diff={arc_diff_pixels}/{} px",
+            size.width * size.height,
+            size.width * size.height
+        );
+
+        // 4. Cross-frame preservation via `preserve_tex` + `PreserveBuffer::No` swap,
+        //    and discarding preservation on full `clearRect`.
+        gl.clear_rect(&full_rect, identity);
+        gl.fill_rect(
+            &Rect::new(Point2D::new(20.0, 20.0), Size2D::new(40.0, 40.0)),
+            FillOrStrokeStyle::Color(red),
+            src_over,
+            identity,
+        );
+        let _ = gl.image_descriptor_and_serializable_data();
+        // Frame 2: incremental draw WITHOUT clearRect must keep Frame 1's red square.
+        gl.fill_rect(
+            &Rect::new(Point2D::new(100.0, 20.0), Size2D::new(40.0, 40.0)),
+            FillOrStrokeStyle::Color(green),
+            src_over,
+            identity,
+        );
+        let preserved_px = read_premul_rgba(gl.snapshot());
+        assert_pixel_close("Frame 1 red preserved", px_at(&preserved_px, size.width, 40, 40), [224, 16, 64, 255], 2);
+        assert_pixel_close("Frame 2 green drawn", px_at(&preserved_px, size.width, 120, 40), [16, 192, 48, 255], 2);
+
+        // Frame 3: full clearRect discards preserve_pending and clears prior squares.
+        let _ = gl.image_descriptor_and_serializable_data();
+        gl.clear_rect(&full_rect, identity);
+        let blue = AbsoluteColor::srgb_legacy(20, 80, 240, 1.0);
+        gl.fill_rect(
+            &Rect::new(Point2D::new(200.0, 20.0), Size2D::new(40.0, 40.0)),
+            FillOrStrokeStyle::Color(blue),
+            src_over,
+            identity,
+        );
+        let cleared_px = read_premul_rgba(gl.snapshot());
+        assert_pixel_close("Frame 3 red cleared", px_at(&cleared_px, size.width, 40, 40), [0, 0, 0, 0], 0);
+        assert_pixel_close("Frame 3 blue drawn", px_at(&cleared_px, size.width, 220, 40), [20, 80, 240, 255], 2);
+
+        let gl_err = unsafe { gl_ctx.borrow().gl.get_error() };
+        assert_eq!(gl_err, glow::NO_ERROR, "unexpected GL error: {gl_err:#x}");
     }
 }

@@ -80,6 +80,31 @@ pub(crate) fn dynamic_property_key_id(
     (1u64 << 62) | (pipe_bits << 32) | (slot_bits << 2) | tag_bits
 }
 
+/// Returns `true` if `transform` is a pure 2D scale/translation matrix, matching
+/// WebRender's `MatrixHelpers::is_2d_scale_translation` tolerance (`1.0 / 4096.0`)
+/// with an additional finiteness check on the 2D components so WebRender's
+/// `ReferenceFrameKind::Transform { is_2d_scale_translation: true }` assertion can never fire.
+#[inline]
+pub(crate) fn is_2d_scale_translation_transform(transform: &LayoutTransform) -> bool {
+    const NEARLY_ZERO: f32 = 1.0 / 4096.0;
+    transform.m11.is_finite() &&
+        transform.m22.is_finite() &&
+        transform.m41.is_finite() &&
+        transform.m42.is_finite() &&
+        (transform.m33 - 1.0).abs() < NEARLY_ZERO &&
+        (transform.m44 - 1.0).abs() < NEARLY_ZERO &&
+        transform.m12.abs() < NEARLY_ZERO &&
+        transform.m13.abs() < NEARLY_ZERO &&
+        transform.m14.abs() < NEARLY_ZERO &&
+        transform.m21.abs() < NEARLY_ZERO &&
+        transform.m23.abs() < NEARLY_ZERO &&
+        transform.m24.abs() < NEARLY_ZERO &&
+        transform.m31.abs() < NEARLY_ZERO &&
+        transform.m32.abs() < NEARLY_ZERO &&
+        transform.m34.abs() < NEARLY_ZERO &&
+        transform.m43.abs() < NEARLY_ZERO
+}
+
 #[derive(Clone, Copy, Debug, MallocSizeOf)]
 pub(crate) struct DynamicTransformBinding {
     pub scroll_tree_node_id: ScrollTreeNodeId,
@@ -88,6 +113,11 @@ pub(crate) struct DynamicTransformBinding {
     /// (`overflow: auto | scroll`, or a user-scrollable root viewport), meaning a transform
     /// change on this element could affect visible scrollbar geometry.
     pub has_scrollable_overflow_ancestor: bool,
+    /// True if the WebRender reference frame was emitted with
+    /// `ReferenceFrameKind::Transform { is_2d_scale_translation: true, .. }`.
+    /// WebRender asserts that dynamic updates to such frames remain 2D scale/translation
+    /// matrices, so any transition to a general transform must rebuild the stacking context tree.
+    pub is_2d_scale_translation: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, MallocSizeOf)]
@@ -927,11 +957,19 @@ impl BoxFragment {
             if entry.transform.is_some() {
                 entry.ambiguous_transform = true;
             } else {
+                let is_2d_scale_translation = matches!(
+                    reference_frame_data.kind,
+                    wr::ReferenceFrameKind::Transform {
+                        is_2d_scale_translation: true,
+                        ..
+                    }
+                );
                 entry.transform = Some(DynamicTransformBinding {
                     scroll_tree_node_id: new_spatial_id,
                     key,
                     has_scrollable_overflow_ancestor: containing_block
                         .scroll_container_can_show_scrollbars,
+                    is_2d_scale_translation,
                 });
             }
         }
@@ -1584,11 +1622,12 @@ impl BoxFragment {
         let relative_border_rect = self.border_rect();
         let border_rect = relative_border_rect.translate(containing_block_rect.origin.to_vector());
         let transform = self.calculate_transform_matrix(&border_rect)?;
+        let is_2d_scale_translation = is_2d_scale_translation_transform(&transform);
         Some(ReferenceFrameData {
             origin: border_rect.origin,
             transform,
             kind: wr::ReferenceFrameKind::Transform {
-                is_2d_scale_translation: false,
+                is_2d_scale_translation,
                 should_snap: false,
                 // WebRender ignores this value, so it doesn't matter what it is set to.
                 paired_with_perspective: false,

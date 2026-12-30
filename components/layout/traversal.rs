@@ -73,6 +73,30 @@ impl<'a> DynamicPropertyTracker<'a> {
         self.can_skip_stacking_context_rebuild = false;
     }
 
+    /// Returns `true` if `classify_repaired_element` needs to inspect this element's style
+    /// diff. When Level 1 (`can_use_dynamic_properties_only`) is already disabled and no
+    /// newly-animated opacity/background-color registration is in progress, `Repaint`-only
+    /// descendants (such as `table`/`tbody`/`tr`/`td` inheriting `color` in MotionMark `Design`)
+    /// cannot affect `can_skip_stacking_context_rebuild` or emit transform updates, so we avoid
+    /// cloning `old_style`, querying pseudo boxes, and inspecting fragments on every descendant.
+    #[inline]
+    pub(crate) fn needs_classification(&self, on_element: LayoutDamage) -> bool {
+        if self.bindings.is_none() {
+            return false;
+        }
+        self.can_use_dynamic_properties_only ||
+            !self.newly_animated_opacity_nodes.is_empty() ||
+            !self.newly_animated_background_color_nodes.is_empty() ||
+            (self.can_skip_stacking_context_rebuild &&
+                on_element.intersects(
+                    LayoutDamage::Relayout |
+                        LayoutDamage::DescendantHasBoxDamage |
+                        LayoutDamage::DescendantCollectedAsLayoutRoot |
+                        LayoutDamage::RecalculateOverflow |
+                        LayoutDamage::RebuildStackingContextTree,
+                ))
+    }
+
     #[expect(unsafe_code)]
     fn classify_repaired_element(
         &mut self,
@@ -113,7 +137,16 @@ impl<'a> DynamicPropertyTracker<'a> {
             self.newly_animated_background_color_nodes.push(node_opaque);
         }
 
-        if !self.can_skip_stacking_context_rebuild && !self.can_use_dynamic_properties_only {
+        let needs_sc_or_overflow_check = on_element.intersects(
+            LayoutDamage::Relayout |
+                LayoutDamage::DescendantHasBoxDamage |
+                LayoutDamage::DescendantCollectedAsLayoutRoot |
+                LayoutDamage::RecalculateOverflow |
+                LayoutDamage::RebuildStackingContextTree,
+        );
+        if !self.can_use_dynamic_properties_only &&
+            (!self.can_skip_stacking_context_rebuild || !needs_sc_or_overflow_check)
+        {
             return;
         }
 
@@ -204,7 +237,10 @@ impl<'a> DynamicPropertyTracker<'a> {
                 self.invalidate_all();
                 return;
             };
-            if !new_transform.is_invertible() {
+            if !new_transform.is_invertible() ||
+                (tf_binding.is_2d_scale_translation &&
+                    !display_list::is_2d_scale_translation_transform(&new_transform))
+            {
                 self.invalidate_all();
                 return;
             }
@@ -1114,16 +1150,20 @@ impl<'a> ElementDamageSet<'a> {
         // we run fragment tree layout, we need to update any preserved layout data
         // structures' style references.
         if !self.on_element.is_empty() && !will_rebuild_box {
-            let old_style = self.node.with_layout_box_base(|base| base.style.clone());
-            let has_pseudo_boxes = self.node.has_pseudo_boxes();
-            self.node.repair_style(&layout_context.style_context);
-            dynamic_tracker.classify_repaired_element(
-                self.node,
-                &layout_context.style_context,
-                self.on_element,
-                old_style,
-                has_pseudo_boxes,
-            );
+            if dynamic_tracker.needs_classification(self.on_element) {
+                let old_style = self.node.with_layout_box_base(|base| base.style.clone());
+                let has_pseudo_boxes = self.node.has_pseudo_boxes();
+                self.node.repair_style(&layout_context.style_context);
+                dynamic_tracker.classify_repaired_element(
+                    self.node,
+                    &layout_context.style_context,
+                    self.on_element,
+                    old_style,
+                    has_pseudo_boxes,
+                );
+            } else {
+                self.node.repair_style(&layout_context.style_context);
+            }
         }
 
         // Inline `<svg>` elements serialize computed CSS properties (such as inherited `fill`,

@@ -243,6 +243,12 @@ impl Path {
             return;
         }
 
+        // Step 2. If the object's path has no subpaths, then ensure there is a subpath for (x, y).
+        if self.0.elements().is_empty() {
+            self.move_to(x, y);
+            return;
+        }
+
         let next_hint = match (self.0.elements(), self.1) {
             ([PathEl::MoveTo(p0)], None) => Some(SimplePathHint::Line {
                 x0: p0.x,
@@ -280,9 +286,6 @@ impl Path {
             ) if (x - cx).abs() < 1e-6 && (y - cy).abs() < 1e-6 => Some(wedge),
             _ => None,
         };
-
-        // Step 2. If the object's path has no subpaths, then ensure there is a subpath for (x, y).
-        self.ensure_there_is_a_subpath(x, y);
 
         // Step 3. Otherwise, connect the last point in the subpath to the given point (x, y) using a straight line,
         // and then add the given point (x, y) to the subpath.
@@ -1625,6 +1628,53 @@ mod tests {
         // Extra line_to away from center invalidates PieWedge.
         wedge_b.line_to(99.0, 99.0);
         assert_eq!(wedge_b.simple_hint(), None);
+
+        // 4b. Pie wedge pattern C (MotionMark `Canvas Arcs`):
+        //     beginPath(); lineTo(cx, cy); arc(cx, cy, r, start, end, ccw); lineTo(cx, cy);
+        for (ccw, start, end, expected_sweep) in [
+            (false, 0.25, 1.75, 1.5),
+            (true, 1.75, 0.25, -1.5),
+            (false, 0.5, 5.8, 5.3),
+            (true, 0.5, 5.8, -(TAU - 5.3)),
+        ] {
+            let mut wedge_c = Path::new();
+            wedge_c.line_to(80.0, 90.0);
+            assert_eq!(wedge_c.as_bez_path().elements().len(), 1);
+            assert_eq!(wedge_c.simple_hint(), None);
+            wedge_c.arc(80.0, 90.0, 35.0, start, end, ccw).unwrap();
+            assert!(
+                matches!(
+                    wedge_c.simple_hint(),
+                    Some(SimplePathHint::PieWedge { cx, cy, radius, sweep, .. })
+                        if (cx - 80.0).abs() < 1e-12
+                        && (cy - 90.0).abs() < 1e-12
+                        && (radius - 35.0).abs() < 1e-12
+                        && (sweep - expected_sweep).abs() < 1e-6
+                ),
+                "expected PieWedge after arc (ccw={ccw}), got {:?}",
+                wedge_c.simple_hint()
+            );
+            wedge_c.line_to(80.0, 90.0);
+            assert!(
+                matches!(wedge_c.simple_hint(), Some(SimplePathHint::PieWedge { .. })),
+                "expected PieWedge after closing line_to (ccw={ccw}), got {:?}",
+                wedge_c.simple_hint()
+            );
+        }
+
+        // Empty-path lineTo followed by second lineTo produces SimplePathHint::Line.
+        let mut line_from_empty = Path::new();
+        line_from_empty.line_to(3.0, 4.0);
+        line_from_empty.line_to(13.0, 24.0);
+        assert_eq!(
+            line_from_empty.simple_hint(),
+            Some(SimplePathHint::Line {
+                x0: 3.0,
+                y0: 4.0,
+                x1: 13.0,
+                y1: 24.0,
+            })
+        );
 
         // 5. Partial circular arc cubic radial accuracy (< 0.1px even at large radii).
         let (cx, cy, r) = (100.0, 100.0, 250.0);

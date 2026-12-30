@@ -19,7 +19,7 @@ use flate2::read::GzDecoder;
 use html5ever::{LocalName, Namespace, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
-use layout_api::SVGElementData;
+use layout_api::{BoxAreaType, SVGElementData};
 use net_traits::request::{Destination, InternalRequest, RequestBuilder, RequestId, RequestMode};
 use net_traits::{FetchMetadata, NetworkError, ResourceFetchTiming};
 use resvg::usvg::roxmltree;
@@ -780,6 +780,9 @@ struct SvgSerializeContext<'a> {
     root_svg: &'a SVGSVGElement,
     document: &'a Document,
     saw_text: bool,
+    root_layout_content_size: Option<(f32, f32)>,
+    root_synthetic_width: Option<f32>,
+    root_synthetic_height: Option<f32>,
     use_targets: Vec<DomRoot<Node>>,
     external_inlines: Vec<ExternalInlineEntry>,
     decls_buf: String,
@@ -798,6 +801,14 @@ pub(crate) struct SVGSVGElement {
     /// Kept separate from `cached_serialized_data_url` so layout keeps rendering the previous
     /// rasterized frame while re-serialization and re-rasterization proceed.
     dirty_for_serialization: Cell<bool>,
+    /// Set when root sizing/viewport attributes (`width`, `height`, `viewBox`,
+    /// `preserveAspectRatio`) change so serialization bypasses the in-place pixel-only fast
+    /// path and refreshes `VectorImage.metadata` and layout's DPR-scaled rasterization size.
+    needs_metadata_refresh: Cell<bool>,
+    /// Synthetic root `width`/`height` last emitted for viewBox-less CSS-sized `<svg>` roots,
+    /// tracked so CSS/layout box resizes trigger a metadata refresh.
+    last_root_synthetic_width: Cell<Option<f32>>,
+    last_root_synthetic_height: Cell<Option<f32>>,
     /// Tracks whether the subtree may contain `<text>`/`<tspan>`/`<textPath>` elements so
     /// non-text SVGs skip font property formatting during single-pass serialization.
     subtree_may_have_text: Cell<bool>,
@@ -826,6 +837,9 @@ impl SVGSVGElement {
             serialization_generation: Cell::new(0),
             viewbox_ratio: Default::default(),
             dirty_for_serialization: Cell::new(false),
+            needs_metadata_refresh: Cell::new(false),
+            last_root_synthetic_width: Cell::new(None),
+            last_root_synthetic_height: Cell::new(None),
             subtree_may_have_text: Cell::new(true),
             last_serialized_len: Cell::new(256),
             cached_serialized_data_url: Default::default(),
@@ -1045,12 +1059,41 @@ impl SVGSVGElement {
         let root_node = self.upcast::<Node>();
         let root_el = self.upcast::<Element>();
         let document = root_node.owner_doc_unrooted(no_gc);
+        let owner_window = self.owner_window();
 
-        let root_has_xlink_ns = root_el.attrs().borrow().iter().any(|attr| {
-            attr.namespace() == &ns!(xmlns) && attr.local_name() == &local_name!("xlink")
-        });
+        let (root_has_xlink_ns, root_has_viewbox, root_has_width, root_has_height) = {
+            let attrs = root_el.attrs().borrow();
+            let mut has_xlink = false;
+            let mut has_viewbox = false;
+            let mut has_width = false;
+            let mut has_height = false;
+            for attr in attrs.iter() {
+                let attr_ns = attr.namespace();
+                let local = attr.local_name();
+                if *attr_ns == ns!(xmlns) && *local == local_name!("xlink") {
+                    has_xlink = true;
+                } else if *attr_ns == ns!() {
+                    if *local == local_name!("viewBox") {
+                        has_viewbox = true;
+                    } else if *local == local_name!("width") {
+                        has_width = true;
+                    } else if *local == local_name!("height") {
+                        has_height = true;
+                    }
+                }
+            }
+            (has_xlink, has_viewbox, has_width, has_height)
+        };
         let add_xlink_ns = !root_has_xlink_ns;
         let has_text = self.subtree_may_have_text.get();
+        let root_layout_content_size = if !root_has_viewbox && (!root_has_width || !root_has_height)
+        {
+            owner_window
+                .box_area_query_without_reflow(root_node, BoxAreaType::Content, true)
+                .map(|rect| (rect.size.width.to_f32_px(), rect.size.height.to_f32_px()))
+        } else {
+            None
+        };
 
         let prev_len = self.last_serialized_len.get();
         let mut xml_source =
@@ -1059,6 +1102,9 @@ impl SVGSVGElement {
             root_svg: self,
             document: &document,
             saw_text: false,
+            root_layout_content_size,
+            root_synthetic_width: None,
+            root_synthetic_height: None,
             use_targets: Vec::new(),
             external_inlines: Vec::new(),
             decls_buf: String::with_capacity(128),
@@ -1079,11 +1125,15 @@ impl SVGSVGElement {
         self.subtree_may_have_text.set(ctx.saw_text);
         self.last_serialized_len.set(xml_source.len());
 
-        if self
-            .cached_serialized_data_url
-            .borrow()
-            .as_ref()
-            .is_some_and(Result::is_ok) &&
+        let synthetic_size_changed = ctx.root_synthetic_width != self.last_root_synthetic_width.get() ||
+            ctx.root_synthetic_height != self.last_root_synthetic_height.get();
+        let needs_metadata_refresh = self.needs_metadata_refresh.get() || synthetic_size_changed;
+
+        if !needs_metadata_refresh &&
+            self.cached_serialized_data_url
+                .borrow()
+                .as_ref()
+                .is_some_and(Result::is_ok) &&
             self.last_serialized_xml.borrow().as_deref() == Some(xml_source.as_str())
         {
             return false;
@@ -1094,7 +1144,6 @@ impl SVGSVGElement {
         let svg_uuid = self.uuid.get();
         let inline_url_str = format!("about:servo-inline-svg/{svg_uuid}/{generation}");
 
-        let owner_window = self.owner_window();
         let origin = owner_window.origin().immutable().clone();
         let prev_url = self
             .cached_serialized_data_url
@@ -1107,9 +1156,12 @@ impl SVGSVGElement {
         // have an established persistent WebRender `ImageKey`: offload both `usvg` XML parsing
         // and `resvg` rasterization to the ImageCache background pool and update the texture in
         // place without blocking `ScriptThread`, churning URLs, or triggering extra reflows.
-        if prev_url
-            .as_ref()
-            .is_some_and(|url| url.scheme() == "about") &&
+        // Bypass this fast path whenever root sizing/viewport metadata changed so `VectorImage`
+        // metadata and layout's DPR-scaled rasterization size refresh cleanly.
+        if !needs_metadata_refresh &&
+            prev_url
+                .as_ref()
+                .is_some_and(|url| url.scheme() == "about") &&
             owner_window
                 .image_cache()
                 .update_inline_svg_in_place(svg_uuid, xml_source.as_bytes().to_vec())
@@ -1137,6 +1189,10 @@ impl SVGSVGElement {
                     .image_cache()
                     .evict_completed_image(&old_url, &origin, &None);
             }
+            self.needs_metadata_refresh.set(false);
+            self.last_root_synthetic_width.set(ctx.root_synthetic_width);
+            self.last_root_synthetic_height
+                .set(ctx.root_synthetic_height);
             *self.cached_serialized_data_url.borrow_mut() = Some(Ok(inline_url));
             *self.last_serialized_xml.borrow_mut() = Some(xml_source);
             return true;
@@ -1149,12 +1205,19 @@ impl SVGSVGElement {
         let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
         match ServoUrl::parse(&data_url) {
             Ok(url) => {
+                self.needs_metadata_refresh.set(false);
+                self.last_root_synthetic_width.set(ctx.root_synthetic_width);
+                self.last_root_synthetic_height
+                    .set(ctx.root_synthetic_height);
                 *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url));
                 *self.last_serialized_xml.borrow_mut() = Some(xml_source);
                 true
             },
             Err(error) => {
                 error!("Unable to parse serialized SVG data url: {error}");
+                self.needs_metadata_refresh.set(false);
+                self.last_root_synthetic_width.set(None);
+                self.last_root_synthetic_height.set(None);
                 *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
                 *self.last_serialized_xml.borrow_mut() = None;
                 false
@@ -1250,10 +1313,15 @@ impl SVGSVGElement {
                             has_text,
                             attr_flags,
                             inline_flags,
+                            ctx.root_layout_content_size,
                             &mut ctx.decls_buf,
                         );
                         synthetic_width = w;
                         synthetic_height = h;
+                        if is_root_svg {
+                            ctx.root_synthetic_width = w;
+                            ctx.root_synthetic_height = h;
+                        }
                     }
 
                     let mut wrote_style_attr = false;
@@ -1465,6 +1533,7 @@ impl SVGSVGElement {
         has_text: bool,
         attr_flags: u32,
         inline_flags: u32,
+        root_layout_content_size: Option<(f32, f32)>,
         decls: &mut String,
     ) -> (Option<f32>, Option<f32>) {
         let current_color = style.slow_clone_color();
@@ -1917,26 +1986,39 @@ impl SVGSVGElement {
 
         if is_root_svg {
             // If the root `<svg>` has no `viewBox` and gets its size from CSS `width`/`height`
-            // (e.g. `<svg class="icon"><use href="#id"/></svg>`), propagate definite computed
-            // pixel dimensions onto the serialized root so `usvg` resolves percentage `<use>`/`<symbol>`
-            // viewports against the CSS box instead of its 100x100 default size.
+            // (e.g. `<svg class="icon"><use href="#id"/></svg>` or `#stage { width: 100%; height: 100% }`),
+            // propagate definite computed pixel dimensions — or the laid-out CSS content box when
+            // CSS uses percentages/`auto` — onto the serialized root so `usvg` uses the CSS
+            // viewport instead of its 100x100 default size.
             if (attr_flags & ATTR_VIEWBOX) == 0 {
                 let position = style.get_position();
-                if (attr_flags & ATTR_WIDTH) == 0 &&
-                    let GenericSize::LengthPercentage(ref lp) = position.width &&
-                    let UnpackedLengthPercentage::Length(len) = lp.0.unpack() &&
-                    len.px().is_finite() &&
-                    len.px() > 0.0
-                {
-                    synthetic_width = Some(len.px());
+                if (attr_flags & ATTR_WIDTH) == 0 {
+                    if let GenericSize::LengthPercentage(ref lp) = position.width &&
+                        let UnpackedLengthPercentage::Length(len) = lp.0.unpack() &&
+                        len.px().is_finite() &&
+                        len.px() > 0.0
+                    {
+                        synthetic_width = Some(len.px());
+                    } else if let Some((w, _)) = root_layout_content_size &&
+                        w.is_finite() &&
+                        w > 0.0
+                    {
+                        synthetic_width = Some(w);
+                    }
                 }
-                if (attr_flags & ATTR_HEIGHT) == 0 &&
-                    let GenericSize::LengthPercentage(ref lp) = position.height &&
-                    let UnpackedLengthPercentage::Length(len) = lp.0.unpack() &&
-                    len.px().is_finite() &&
-                    len.px() > 0.0
-                {
-                    synthetic_height = Some(len.px());
+                if (attr_flags & ATTR_HEIGHT) == 0 {
+                    if let GenericSize::LengthPercentage(ref lp) = position.height &&
+                        let UnpackedLengthPercentage::Length(len) = lp.0.unpack() &&
+                        len.px().is_finite() &&
+                        len.px() > 0.0
+                    {
+                        synthetic_height = Some(len.px());
+                    } else if let Some((_, h)) = root_layout_content_size &&
+                        h.is_finite() &&
+                        h > 0.0
+                    {
+                        synthetic_height = Some(h);
+                    }
                 }
             }
             // Servo's outer display list already applies CSS `opacity` on the root `<svg>`
@@ -1991,6 +2073,9 @@ impl SVGSVGElement {
 
     fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
         self.dirty_for_serialization.set(false);
+        self.needs_metadata_refresh.set(false);
+        self.last_root_synthetic_width.set(None);
+        self.last_root_synthetic_height.set(None);
         if self.cached_serialized_data_url.borrow().is_some() {
             self.evict_cached_image_entries();
             *self.cached_serialized_data_url.borrow_mut() = None;
@@ -2127,7 +2212,16 @@ impl VirtualMethods for SVGSVGElement {
             return;
         }
 
-        if attr.local_name() == &local_name!("viewBox") {
+        if attr.namespace() == &ns!() &&
+            matches!(
+                attr.local_name().as_ref(),
+                "width" | "height" | "viewBox" | "preserveAspectRatio"
+            )
+        {
+            self.needs_metadata_refresh.set(true);
+        }
+
+        if attr.namespace() == &ns!() && attr.local_name() == &local_name!("viewBox") {
             let ratio = match mutation {
                 AttributeMutation::Set(_) => {
                     let value = DOMString::from(&**attr.value());

@@ -17,6 +17,13 @@ use surfman::{Device, SurfaceTexture};
 #[cfg(feature = "webgl")]
 use webgl::webgl_thread::WebGLContextBusyMap;
 
+struct LockedCanvasBuffer {
+    surface_texture: SurfaceTexture,
+    gl_texture: u32,
+    size: Size2D<i32>,
+    lock_count: usize,
+}
+
 /// Bridge between WebRender's `ExternalImageHandler` and GPU Canvas 2D Surfman swap chains.
 ///
 /// Mirrors [`WebGLExternalImages`] with zero-copy `SurfaceTexture` import/release and
@@ -26,7 +33,7 @@ pub struct Canvas2DExternalImages {
     rendering_context: Rc<dyn RenderingContext>,
     swap_chains: SwapChains<CanvasId, Device>,
     busy_map: Canvas2DBusyMap,
-    locked_front_buffers: FxHashMap<CanvasId, SurfaceTexture>,
+    locked_front_buffers: FxHashMap<CanvasId, LockedCanvasBuffer>,
 }
 
 impl Canvas2DExternalImages {
@@ -45,36 +52,80 @@ impl Canvas2DExternalImages {
 
     fn lock_swap_chain(&mut self, id: CanvasId) -> Option<(u32, Size2D<i32>)> {
         debug!("... locking Canvas 2D front buffer for {id:?}");
+        // If WebRender locks the same Canvas 2D image more than once in a single frame
+        // (e.g. duplicated/tiled references), reuse the active SurfaceTexture rather than
+        // popping a second surface or overwriting and dropping the first SurfaceTexture.
+        if let Some(locked) = self.locked_front_buffers.get_mut(&id) {
+            locked.lock_count += 1;
+            return Some((locked.gl_texture, locked.size));
+        }
+
         if !self.busy_map.try_lock(id) {
             return None;
         }
-        let Some(front_buffer) = self
-            .swap_chains
-            .get(id)
-            .and_then(|swap_chain| swap_chain.take_surface())
-        else {
+        let Some(swap_chain) = self.swap_chains.get(id) else {
             self.busy_map.unlock(id);
             return None;
         };
 
-        let Some((surface_texture, gl_texture, size)) =
-            self.rendering_context.create_texture(front_buffer)
-        else {
+        let expected_size = swap_chain.size();
+        let mut mismatched = Vec::new();
+        let mut matched = None;
+        for _ in 0..8 {
+            let Some(front_buffer) = swap_chain.take_surface() else {
+                break;
+            };
+            let Some((surface_texture, gl_texture, size)) =
+                self.rendering_context.create_texture(front_buffer)
+            else {
+                break;
+            };
+            if expected_size.width > 0 && expected_size.height > 0 && size != expected_size {
+                if let Some(returned) = self.rendering_context.destroy_texture(surface_texture) {
+                    mismatched.push(returned);
+                }
+                continue;
+            }
+            matched = Some((surface_texture, gl_texture, size));
+            break;
+        }
+        for stale in mismatched {
+            swap_chain.recycle_surface(stale);
+        }
+
+        let Some((surface_texture, gl_texture, size)) = matched else {
             self.busy_map.unlock(id);
             return None;
         };
         debug!("... Canvas 2D surface texture is {surface_texture:?}");
 
-        self.locked_front_buffers.insert(id, surface_texture);
+        self.locked_front_buffers.insert(
+            id,
+            LockedCanvasBuffer {
+                surface_texture,
+                gl_texture,
+                size,
+                lock_count: 1,
+            },
+        );
         Some((gl_texture, size))
     }
 
     fn unlock_swap_chain(&mut self, id: CanvasId) {
-        if let Some(locked_front_buffer) = self.locked_front_buffers.remove(&id) {
-            debug!("... unlocking Canvas 2D front buffer {locked_front_buffer:?}");
+        if let Some(locked) = self.locked_front_buffers.get_mut(&id) {
+            if locked.lock_count > 1 {
+                locked.lock_count -= 1;
+                return;
+            }
+        }
+        if let Some(locked) = self.locked_front_buffers.remove(&id) {
+            debug!(
+                "... unlocking Canvas 2D front buffer {:?}",
+                locked.surface_texture
+            );
             if let Some(front_buffer) = self
                 .rendering_context
-                .destroy_texture(locked_front_buffer)
+                .destroy_texture(locked.surface_texture)
             {
                 if let Some(swap_chain) = self.swap_chains.get(id) {
                     swap_chain.recycle_surface(front_buffer);
